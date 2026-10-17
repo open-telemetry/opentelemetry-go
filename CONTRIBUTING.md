@@ -651,9 +651,8 @@ There are two known exceptions to this rule:
   - This package manages global state for all of opentelemetry-go. It needs to
   be a single package in order to ensure the uniqueness of the global state.
 - `go.opentelemetry.io/otel/internal/baggage`
-  - This package provides values in a `context.Context` that need to be
-  recognized by `go.opentelemetry.io/otel/baggage` and
-  `go.opentelemetry.io/otel/bridge/opentracing` but remain private.
+  - This package provides values in a `context.Context` that need to
+    be recognized by `go.opentelemetry.io/otel/baggage` but remain private.
 
 If you have duplicate code in multiple modules, make that code into a Go
 template stored in `go.opentelemetry.io/otel/internal/shared` and use [gotmpl]

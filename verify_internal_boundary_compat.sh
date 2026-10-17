@@ -16,9 +16,6 @@
 # every module in this repository, using a Go workspace, to catch a break in
 # a cross-module internal dependency before it ships rather than after.
 #
-# This already happened once: the root module's v1.47.0 release broke
-# compilation of bridge/opentracing v1.46.0 and earlier. See
-# https://github.com/open-telemetry/opentelemetry-go/issues/9199.
 #
 # To add a module to this check, add its import path to TARGETS. Its
 # released go.mod does not need any special handling: this script strips any
@@ -28,7 +25,6 @@
 set -euo pipefail
 
 TARGETS=(
-    "go.opentelemetry.io/otel/bridge/opentracing"
     "go.opentelemetry.io/otel/exporters/prometheus"
 )
 
