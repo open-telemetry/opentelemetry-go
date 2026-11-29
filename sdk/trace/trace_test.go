@@ -2037,6 +2037,69 @@ func TestAddEventsWithMoreAttributesThanLimit(t *testing.T) {
 	}
 }
 
+func TestEventAndLinkInvalidAttributesDropped(t *testing.T) {
+	attrs := []attribute.KeyValue{
+		{Key: "", Value: attribute.StringValue("empty key")},
+		attribute.String("k1", "v1"),
+		{},
+		attribute.String("k2", "v2"),
+	}
+
+	tests := []struct {
+		name        string
+		limit       int
+		wantAttrs   []attribute.KeyValue
+		wantDropped int
+	}{
+		{
+			name:        "Unlimited",
+			limit:       -1,
+			wantAttrs:   []attribute.KeyValue{attribute.String("k1", "v1"), attribute.String("k2", "v2")},
+			wantDropped: 2,
+		},
+		{
+			name:        "OverLimit",
+			limit:       1,
+			wantAttrs:   []attribute.KeyValue{attribute.String("k1", "v1")},
+			wantDropped: 3,
+		},
+		{
+			name:        "ZeroLimit",
+			limit:       0,
+			wantAttrs:   nil,
+			wantDropped: 4,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			te := NewTestExporter()
+			sl := NewSpanLimits()
+			sl.AttributePerEventCountLimit = tt.limit
+			sl.AttributePerLinkCountLimit = tt.limit
+			tp := NewTracerProvider(WithRawSpanLimits(sl), WithSyncer(te))
+
+			span := startSpan(tp, "InvalidEventAndLinkAttributes",
+				trace.WithLinks(trace.Link{SpanContext: sc, Attributes: attrs}))
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+			span.AddEvent("event", trace.WithAttributes(attrs...))
+			got, err := endSpan(te, span)
+			require.NoError(t, err)
+
+			require.Len(t, got.Events(), 1)
+			e := got.Events()[0]
+			assert.Equal(t, tt.wantAttrs, e.Attributes, "event attributes")
+			assert.Equal(t, tt.wantDropped, e.DroppedAttributeCount, "event dropped attributes")
+
+			require.Len(t, got.Links(), 2)
+			for i, l := range got.Links() {
+				assert.Equalf(t, tt.wantAttrs, l.Attributes, "link[%d] attributes", i)
+				assert.Equalf(t, tt.wantDropped, l.DroppedAttributeCount, "link[%d] dropped attributes", i)
+			}
+		})
+	}
+}
+
 type stateSampler struct {
 	prefix string
 	f      func(trace.TraceState) trace.TraceState
