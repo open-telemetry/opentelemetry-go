@@ -3381,3 +3381,23 @@ func BenchmarkTraceStart(b *testing.B) {
 		})
 	}
 }
+
+func TestSpanAddLinkCopiesAttributes(t *testing.T) {
+	tp := NewTracerProvider()
+	tr := tp.Tracer("test")
+
+	_, span := tr.Start(context.Background(), "test")
+	attrs := []attribute.KeyValue{{Key: "key", Value: attribute.StringValue("before")}}
+	span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+	// The caller owns the slice and may reuse it after AddLink returns.
+	attrs[0] = attribute.KeyValue{Key: "key", Value: attribute.StringValue("after")}
+	span.End()
+
+	snap := span.(*recordingSpan).snapshot()
+	if len(snap.Links()) != 1 {
+		t.Fatalf("links = %d, want 1", len(snap.Links()))
+	}
+	if got := snap.Links()[0].Attributes[0].Value.AsString(); got != "before" {
+		t.Errorf("recorded link attribute = %q, want %q", got, "before")
+	}
+}
