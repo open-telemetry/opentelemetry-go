@@ -3381,3 +3381,83 @@ func BenchmarkTraceStart(b *testing.B) {
 		})
 	}
 }
+
+func TestInvalidAttributesDroppedFromEventsAndLinks(t *testing.T) {
+	tp := NewTracerProvider()
+	tr := tp.Tracer("test")
+
+	_, span := tr.Start(context.Background(), "test")
+	invalid := attribute.KeyValue{Key: "", Value: attribute.StringValue("dropped")}
+	valid := attribute.KeyValue{Key: "key", Value: attribute.StringValue("kept")}
+
+	span.AddEvent("event", trace.WithAttributes(invalid, valid))
+	span.AddLink(trace.Link{
+		SpanContext: sc,
+		Attributes:  []attribute.KeyValue{invalid, valid},
+	})
+	span.End()
+
+	snap := span.(*recordingSpan).snapshot()
+
+	if got := snap.Events()[0].DroppedAttributeCount; got != 1 {
+		t.Errorf("event dropped attributes = %d, want 1", got)
+	}
+	if got := len(snap.Events()[0].Attributes); got != 1 {
+		t.Errorf("event attributes = %d, want 1", got)
+	}
+	if got := snap.Links()[0].DroppedAttributeCount; got != 1 {
+		t.Errorf("link dropped attributes = %d, want 1", got)
+	}
+	if got := len(snap.Links()[0].Attributes); got != 1 {
+		t.Errorf("link attributes = %d, want 1", got)
+	}
+}
+
+func TestInvalidAttributesDroppedFromEventAndLinkWithLimit(t *testing.T) {
+	invalid := attribute.KeyValue{Key: "", Value: attribute.StringValue("dropped")}
+	v1 := attribute.KeyValue{Key: "k1", Value: attribute.StringValue("v1")}
+	v2 := attribute.KeyValue{Key: "k2", Value: attribute.StringValue("v2")}
+
+	tests := []struct {
+		name        string
+		limit       int
+		wantDropped int
+		wantKept    int
+	}{
+		{name: "DropAll", limit: 0, wantDropped: 3, wantKept: 0},
+		{name: "KeepOne", limit: 1, wantDropped: 2, wantKept: 1},
+		{name: "NoLimit", limit: -1, wantDropped: 1, wantKept: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			limits := NewSpanLimits()
+			limits.AttributePerEventCountLimit = tt.limit
+			limits.AttributePerLinkCountLimit = tt.limit
+			tp := NewTracerProvider(WithRawSpanLimits(limits))
+
+			_, span := tp.Tracer("test").Start(context.Background(), "test")
+			span.AddEvent("event", trace.WithAttributes(invalid, v1, v2))
+			span.AddLink(trace.Link{
+				SpanContext: sc,
+				Attributes:  []attribute.KeyValue{invalid, v1, v2},
+			})
+			span.End()
+
+			snap := span.(*recordingSpan).snapshot()
+			event, link := snap.Events()[0], snap.Links()[0]
+			if got := event.DroppedAttributeCount; got != tt.wantDropped {
+				t.Errorf("event dropped attributes = %d, want %d", got, tt.wantDropped)
+			}
+			if got := len(event.Attributes); got != tt.wantKept {
+				t.Errorf("event attributes = %d, want %d", got, tt.wantKept)
+			}
+			if got := link.DroppedAttributeCount; got != tt.wantDropped {
+				t.Errorf("link dropped attributes = %d, want %d", got, tt.wantDropped)
+			}
+			if got := len(link.Attributes); got != tt.wantKept {
+				t.Errorf("link attributes = %d, want %d", got, tt.wantKept)
+			}
+		})
+	}
+}

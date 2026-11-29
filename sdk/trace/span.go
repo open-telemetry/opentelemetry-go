@@ -553,17 +553,29 @@ func (s *recordingSpan) addEvent(name string, o ...trace.EventOption) {
 		c.Attributes(),
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
 	)
-	e := Event{Name: name, Attributes: attrs, Time: c.Timestamp()}
+	// Invalid attributes are dropped and counted, the same as SetAttributes.
+	// The event config owns this slice, so compact it in place.
+	dropped, kept := 0, 0
+	for _, a := range attrs {
+		if !a.Valid() {
+			dropped++
+			continue
+		}
+		attrs[kept] = a
+		kept++
+	}
+	attrs = attrs[:kept]
+	e := Event{Name: name, Attributes: attrs, Time: c.Timestamp(), DroppedAttributeCount: dropped}
 
 	// Discard attributes over limit.
 	limit := s.tracer.provider.spanLimits.AttributePerEventCountLimit
 	if limit == 0 {
 		// Drop all attributes.
-		e.DroppedAttributeCount = len(e.Attributes)
+		e.DroppedAttributeCount += len(e.Attributes)
 		e.Attributes = nil
 	} else if limit > 0 && len(e.Attributes) > limit {
 		// Drop over capacity.
-		e.DroppedAttributeCount = len(e.Attributes) - limit
+		e.DroppedAttributeCount += len(e.Attributes) - limit
 		e.Attributes = e.Attributes[:limit]
 	}
 
@@ -732,22 +744,28 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 		return
 	}
 
-	attrs, _, _ := attrnorm.KeyValuesDedupLimitDepth(
+	normalized, _, _ := attrnorm.KeyValuesDedupLimitDepth(
 		link.Attributes,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
 	)
-	l := Link{SpanContext: link.SpanContext, Attributes: attrs}
-
-	// Discard attributes over limit.
+	// The caller owns link.Attributes and is free to reuse or modify it after
+	// this call, so copy the attributes that are kept. Invalid attributes and
+	// those over the limit are dropped and counted while copying, so a large
+	// input under a small limit is not copied in full first.
 	limit := s.tracer.provider.spanLimits.AttributePerLinkCountLimit
-	if limit == 0 {
-		// Drop all attributes.
-		l.DroppedAttributeCount = len(l.Attributes)
-		l.Attributes = nil
-	} else if limit > 0 && len(l.Attributes) > limit {
-		l.DroppedAttributeCount = len(l.Attributes) - limit
-		l.Attributes = l.Attributes[:limit]
+	var attrs []attribute.KeyValue
+	dropped := 0
+	for _, a := range normalized {
+		switch {
+		case !a.Valid():
+			dropped++
+		case limit == 0 || (limit > 0 && len(attrs) >= limit):
+			dropped++
+		default:
+			attrs = append(attrs, a)
+		}
 	}
+	l := Link{SpanContext: link.SpanContext, Attributes: attrs, DroppedAttributeCount: dropped}
 
 	s.links.add(l)
 }
