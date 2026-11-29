@@ -727,14 +727,19 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 // addLink records link. If arena is non-nil, the retained attributes are
 // copied into its spare capacity instead of a new allocation.
 func (s *recordingSpan) addLink(link trace.Link, arena *[]attribute.KeyValue) {
-	if !link.SpanContext.IsValid() && len(link.Attributes) == 0 &&
-		link.SpanContext.TraceState().Len() == 0 {
+	if !isRecordedLink(link) {
 		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.isRecording() {
+		return
+	}
+
+	if s.links.capacity == 0 {
+		// The queue discards every link; only count it.
+		s.links.add(Link{})
 		return
 	}
 
@@ -938,20 +943,62 @@ type Status struct {
 	Description string
 }
 
-// linkAttributeArena returns an empty slice with room for the attributes that
-// addLink retains from links, so they share a single allocation.
-func (s *recordingSpan) linkAttributeArena(links []trace.Link) []attribute.KeyValue {
+// isRecordedLink reports whether link is kept rather than discarded as empty.
+func isRecordedLink(link trace.Link) bool {
+	return link.SpanContext.IsValid() || len(link.Attributes) > 0 ||
+		link.SpanContext.TraceState().Len() > 0
+}
+
+// addStartLinks records the links passed to Start. The span is not yet
+// visible to other goroutines, so links the queue would evict are only
+// counted, and the attributes of the others share a single allocation.
+func (s *recordingSpan) addStartLinks(links []trace.Link) {
+	if len(links) == 0 {
+		return
+	}
+
+	recorded := 0
+	for _, l := range links {
+		if isRecordedLink(l) {
+			recorded++
+		}
+	}
+	evicted := 0
+	if c := s.links.capacity; c >= 0 && recorded > c {
+		evicted = recorded - c
+	}
+
 	limit := s.tracer.provider.spanLimits.AttributePerLinkCountLimit
 	var n int
+	skip := evicted
 	for _, l := range links {
+		if !isRecordedLink(l) {
+			continue
+		}
+		if skip > 0 {
+			skip--
+			continue
+		}
 		c := len(l.Attributes)
 		if limit >= 0 && c > limit {
 			c = limit
 		}
 		n += c
 	}
-	if n == 0 {
-		return nil
+	var arena []attribute.KeyValue
+	if n > 0 {
+		arena = make([]attribute.KeyValue, 0, n)
 	}
-	return make([]attribute.KeyValue, 0, n)
+
+	skip = evicted
+	for _, l := range links {
+		if skip > 0 && isRecordedLink(l) {
+			skip--
+			s.mu.Lock()
+			s.links.add(Link{})
+			s.mu.Unlock()
+			continue
+		}
+		s.addLink(l, &arena)
+	}
 }

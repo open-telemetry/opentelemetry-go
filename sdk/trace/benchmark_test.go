@@ -156,6 +156,36 @@ func BenchmarkSpanSetAttributesOverCapacity(b *testing.B) {
 	}
 }
 
+func BenchmarkSpanAddLink(b *testing.B) {
+	tp := sdktrace.NewTracerProvider()
+	tracer := tp.Tracer("BenchmarkSpanAddLink")
+	ctx := b.Context()
+
+	const count = 8
+	attrs := make([]attribute.KeyValue, 8)
+	for i := range attrs {
+		attrs[i] = attribute.Int(fmt.Sprintf("key-%d", i), i)
+	}
+	link := trace.Link{
+		SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID: [16]byte{0x01},
+			SpanID:  [8]byte{0x01},
+		}),
+		Attributes: attrs,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		_, span := tracer.Start(ctx, "/foo")
+		for range count {
+			span.AddLink(link)
+		}
+		span.End()
+	}
+}
+
 func BenchmarkStartEndSpan(b *testing.B) {
 	traceBenchmark(b, "Benchmark StartEndSpan", func(b *testing.B, t trace.Tracer) {
 		ctx := b.Context()

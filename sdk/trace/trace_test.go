@@ -2527,7 +2527,9 @@ func TestLinkAttributesDoNotAliasCallerSlice(t *testing.T) {
 			sl := NewSpanLimits()
 			sl.AttributePerLinkCountLimit = tc.limit
 			te := NewTestExporter()
-			tp := NewTracerProvider(WithSpanLimits(sl), WithSyncer(te))
+			// WithSpanLimits would replace the negative (unlimited) limit with
+			// the default.
+			tp := NewTracerProvider(WithRawSpanLimits(sl), WithSyncer(te))
 
 			// nil and empty attribute slices are equivalent.
 			equalAttrs := func(want, got []attribute.KeyValue, msgAndArgs ...any) {
@@ -2600,6 +2602,90 @@ func TestLinkAttributesDoNotAliasCallerSlice(t *testing.T) {
 			for i := range got {
 				equalAttrs(want[i], got[i].Attributes, "link %d", i)
 			}
+		})
+	}
+}
+
+func TestStartLinksOverLinkCountLimit(t *testing.T) {
+	link := func(key string) trace.Link {
+		return trace.Link{
+			SpanContext: sc,
+			Attributes:  []attribute.KeyValue{attribute.String(key, "v")},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		limit       int
+		links       []trace.Link
+		wantKeys    []string
+		wantDropped int
+	}{
+		{
+			name:        "keeps newest",
+			limit:       2,
+			links:       []trace.Link{link("a"), link("b"), link("c"), link("d")},
+			wantKeys:    []string{"c", "d"},
+			wantDropped: 2,
+		},
+		{
+			name:        "empty links are not counted",
+			limit:       2,
+			links:       []trace.Link{link("a"), {}, link("b"), {}, link("c")},
+			wantKeys:    []string{"b", "c"},
+			wantDropped: 1,
+		},
+		{
+			name:        "under limit",
+			limit:       3,
+			links:       []trace.Link{link("a"), link("b")},
+			wantKeys:    []string{"a", "b"},
+			wantDropped: 0,
+		},
+		{
+			name:        "zero capacity",
+			limit:       0,
+			links:       []trace.Link{link("a"), link("b")},
+			wantKeys:    nil,
+			wantDropped: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sl := NewSpanLimits()
+			sl.LinkCountLimit = tc.limit
+			te := NewTestExporter()
+			tp := NewTracerProvider(WithRawSpanLimits(sl), WithSyncer(te))
+
+			_, span := tp.Tracer("test").Start(t.Context(), "span", trace.WithLinks(tc.links...))
+			// AddLink must honor the same limit.
+			span.AddLink(link("z"))
+			span.End()
+
+			require.Equal(t, 1, te.Len())
+			got := te.Spans()[0]
+
+			wantKeys := tc.wantKeys
+			wantDropped := tc.wantDropped
+			if tc.limit == 0 {
+				wantDropped++
+			} else {
+				// The AddLink link evicts the oldest remaining link when full.
+				if len(wantKeys) == tc.limit {
+					wantKeys = wantKeys[1:]
+					wantDropped++
+				}
+				wantKeys = append(slices.Clone(wantKeys), "z")
+			}
+
+			var gotKeys []string
+			for _, l := range got.Links() {
+				require.Len(t, l.Attributes, 1)
+				gotKeys = append(gotKeys, string(l.Attributes[0].Key))
+			}
+			assert.Equal(t, wantKeys, gotKeys)
+			assert.Equal(t, wantDropped, got.DroppedLinks())
 		})
 	}
 }
