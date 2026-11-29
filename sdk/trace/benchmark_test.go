@@ -321,9 +321,7 @@ func BenchmarkSpanAddEventWithAttributes(b *testing.B) {
 	}
 	traceBenchmark(b, "Benchmark AddEvent With Attributes", func(b *testing.B, t trace.Tracer) {
 		ctx := b.Context()
-		b.ResetTimer()
-
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			_, span := t.Start(ctx, "/foo")
 			span.AddEvent("event", trace.WithAttributes(attrs...))
 			span.End()
@@ -346,9 +344,7 @@ func BenchmarkSpanAddLinkWithAttributes(b *testing.B) {
 	}
 	traceBenchmark(b, "Benchmark AddLink With Attributes", func(b *testing.B, t trace.Tracer) {
 		ctx := b.Context()
-		b.ResetTimer()
-
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			_, span := t.Start(ctx, "/foo")
 			span.AddLink(link)
 			span.End()
