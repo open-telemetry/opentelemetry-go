@@ -11,6 +11,9 @@ on:
       - main
     paths:
       - ".github/workflows/markdown.yml"
+      - ".markdownlint.yaml" 
+      - ".markdownlint-cli2.yaml"
+      - ".markdownlintignore"
 
 # Declare default permissions as read only.
 permissions: read-all
