@@ -33,13 +33,13 @@ func TestGetContainerIDFromLine(t *testing.T) {
 	}{
 		{
 			name:                "with suffix",
-			line:                "13:name=systemd:/podruntime/docker/kubepods/ac679f8a8319c8cf7d38e1adf263bc08d23.aaaa",
-			expectedContainerID: "ac679f8a8319c8cf7d38e1adf263bc08d23",
+			line:                "13:name=systemd:/podruntime/docker/kubepods/ac679f8a8319c8cf7d38e1adf263bc08d234d1e7b0c9a2f3e5d6c8b7a9f0e1d2.aaaa",
+			expectedContainerID: "ac679f8a8319c8cf7d38e1adf263bc08d234d1e7b0c9a2f3e5d6c8b7a9f0e1d2",
 		},
 		{
 			name:                "with prefix and suffix",
-			line:                "13:name=systemd:/podruntime/docker/kubepods/crio-dc679f8a8319c8cf7d38e1adf263bc08d23.stuff",
-			expectedContainerID: "dc679f8a8319c8cf7d38e1adf263bc08d23",
+			line:                "13:name=systemd:/podruntime/docker/kubepods/crio-dc679f8a8319c8cf7d38e1adf263bc08d234d1e7b0c9a2f3e5d6c8b7a9f0e1d2.stuff",
+			expectedContainerID: "dc679f8a8319c8cf7d38e1adf263bc08d234d1e7b0c9a2f3e5d6c8b7a9f0e1d2",
 		},
 		{
 			name:                "no prefix and suffix",
@@ -55,6 +55,26 @@ func TestGetContainerIDFromLine(t *testing.T) {
 			name:                "with colon",
 			line:                " 13:name=systemd:/kuberuntime/containerd/kubepods-pod872d2066_00ef_48ea_a7d8_51b18b72d739:cri-containerd:e857a4bf05a69080a759574949d7a0e69572e27647800fa7faff6a05a8332aa1",
 			expectedContainerID: "e857a4bf05a69080a759574949d7a0e69572e27647800fa7faff6a05a8332aa1",
+		},
+		{
+			name: "systemd session scope",
+			line: "0::/user.slice/user-1000.slice/session-48.scope",
+		},
+		{
+			name: "systemd user slice",
+			line: "0::/user.slice/user-1000.slice",
+		},
+		{
+			name: "systemd user service",
+			line: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-firefox-4242.scope",
+		},
+		{
+			name: "hex string shorter than 64 characters",
+			line: "13:name=systemd:/podruntime/docker/kubepods/ac679f8a8319c8cf7d38e1adf263bc08d23",
+		},
+		{
+			name: "hex string longer than 64 characters",
+			line: "13:name=systemd:/pod/d86d75589bf6cc254f3e2cc29debdf85dde404998aa128997a819ff991827356ab",
 		},
 		{
 			name: "invalid hex string",
@@ -87,10 +107,10 @@ func TestGetContainerIDFromReader(t *testing.T) {
 		{
 			name: "multiple lines",
 			reader: strings.NewReader(`//
-1:name=systemd:/podruntime/docker/kubepods/docker-dc579f8a8319c8cf7d38e1adf263bc08d23
-1:name=systemd:/podruntime/docker/kubepods/docker-dc579f8a8319c8cf7d38e1adf263bc08d24
+1:name=systemd:/podruntime/docker/kubepods/docker-dc579f8a8319c8cf7d38e1adf263bc08d234d1e7b0c9a2f3e5d6c8b7a9f0e1d2
+1:name=systemd:/podruntime/docker/kubepods/docker-dc579f8a8319c8cf7d38e1adf263bc08d244d1e7b0c9a2f3e5d6c8b7a9f0e1d2
 `),
-			expectedContainerID: "dc579f8a8319c8cf7d38e1adf263bc08d23",
+			expectedContainerID: "dc579f8a8319c8cf7d38e1adf263bc08d234d1e7b0c9a2f3e5d6c8b7a9f0e1d2",
 		},
 		{
 			name: "no container id",
@@ -134,8 +154,8 @@ func TestGetContainerIDFromCGroup(t *testing.T) {
 		},
 		{
 			name:                "cgroup file",
-			content:             "1:name=systemd:/podruntime/docker/kubepods/docker-dc579f8a8319c8cf7d38e1adf263bc08d23",
-			expectedContainerID: "dc579f8a8319c8cf7d38e1adf263bc08d23",
+			content:             "1:name=systemd:/podruntime/docker/kubepods/docker-dc579f8a8319c8cf7d38e1adf263bc08d234d1e7b0c9a2f3e5d6c8b7a9f0e1d2",
+			expectedContainerID: "dc579f8a8319c8cf7d38e1adf263bc08d234d1e7b0c9a2f3e5d6c8b7a9f0e1d2",
 		},
 	}
 

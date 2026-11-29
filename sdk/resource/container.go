@@ -17,8 +17,12 @@ import (
 type containerIDProvider func() (string, error)
 
 var (
-	containerID         containerIDProvider = getContainerIDFromCGroup
-	cgroupContainerIDRe                     = regexp.MustCompile(`^.*/(?:.*[-:])?([0-9a-f]+)(?:\.|\s*$)`)
+	containerID containerIDProvider = getContainerIDFromCGroup
+	// Container runtimes name cgroups with the full 64 hex character
+	// container ID. Matching shorter hex strings would report identifiers
+	// such as the systemd session number in "session-2.scope" as the
+	// container ID on hosts that are not containers.
+	cgroupContainerIDRe = regexp.MustCompile(`^.*/(?:.*[-:])?([0-9a-f]{64})(?:\.|\s*$)`)
 )
 
 type cgroupContainerIDDetector struct{}
