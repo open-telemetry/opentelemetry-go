@@ -71,7 +71,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
-- Drop invalid attributes from span event and span link attributes and count them in `DroppedAttributeCount` in `go.opentelemetry.io/otel/sdk/trace`, matching the existing handling of span attributes.
+- Drop invalid attributes from span event and span link attributes and count them in `DroppedAttributeCount` in `go.opentelemetry.io/otel/sdk/trace`, matching the existing handling of span attributes. (#9625)
 - Record `otel.sdk.processor.log.processed` with `error.type="queue_full"` synchronously when `BatchProcessor.OnEmit` drops a log record due to a full queue in `go.opentelemetry.io/otel/sdk/log`. (#9524)
 - Fix `Set.Equivalent` and `Hasher.Distinct` in `go.opentelemetry.io/otel/attribute` returning the same `Distinct` for different attributes when adjacent strings or nested slices and maps share a boundary, such as `[]string{"ab", "c"}` and `[]string{"a", "bc"}`.
   This prevented those attribute sets from being kept as separate metric streams in `go.opentelemetry.io/otel/sdk/metric`. (#9508)
