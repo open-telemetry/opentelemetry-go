@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2463,6 +2464,141 @@ func TestSpanAddLink(t *testing.T) {
 
 			if diff := cmpDiff(got, tc.want); diff != "" {
 				t.Errorf("-got +want %s", diff)
+			}
+		})
+	}
+}
+
+func TestLinkAttributesDoNotAliasCallerSlice(t *testing.T) {
+	dupMap := attribute.Map("m", attribute.String("a", "1"), attribute.String("a", "2"))
+
+	tests := []struct {
+		name  string
+		limit int
+		// attrs are the caller-owned attribute slices, one per start link.
+		attrs [][]attribute.KeyValue
+		// want is the expected number of retained attributes per start link.
+		want []int
+	}{
+		{
+			name:  "unlimited",
+			limit: -1,
+			attrs: [][]attribute.KeyValue{
+				{attribute.String("a", "1"), attribute.String("b", "2")},
+				{attribute.String("c", "3")},
+				{attribute.String("d", "4"), attribute.String("e", "5"), attribute.String("f", "6")},
+			},
+			want: []int{2, 1, 3},
+		},
+		{
+			name:  "limited",
+			limit: 1,
+			attrs: [][]attribute.KeyValue{
+				{attribute.String("a", "1"), attribute.String("b", "2")},
+				{attribute.String("c", "3")},
+				{attribute.String("d", "4"), attribute.String("e", "5")},
+			},
+			want: []int{1, 1, 1},
+		},
+		{
+			name:  "normalized",
+			limit: -1,
+			attrs: [][]attribute.KeyValue{
+				{dupMap, attribute.String("a", "1")},
+				{attribute.String("b", "2")},
+			},
+			want: []int{2, 1},
+		},
+		{
+			name:  "empty links mixed in",
+			limit: -1,
+			attrs: [][]attribute.KeyValue{
+				nil,
+				{attribute.String("a", "1")},
+				{},
+				{attribute.String("b", "2")},
+			},
+			want: []int{0, 1, 0, 1},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sl := NewSpanLimits()
+			sl.AttributePerLinkCountLimit = tc.limit
+			te := NewTestExporter()
+			tp := NewTracerProvider(WithSpanLimits(sl), WithSyncer(te))
+
+			// nil and empty attribute slices are equivalent.
+			equalAttrs := func(want, got []attribute.KeyValue, msgAndArgs ...any) {
+				t.Helper()
+				if len(want) == 0 {
+					assert.Empty(t, got, msgAndArgs...)
+					return
+				}
+				assert.Equal(t, want, got, msgAndArgs...)
+			}
+
+			// retained is what a link must look like given the span limits.
+			retained := func(in []attribute.KeyValue) []attribute.KeyValue {
+				out := slices.Clone(in)
+				if tc.limit >= 0 && len(out) > tc.limit {
+					out = out[:tc.limit]
+				}
+				if len(out) == 0 {
+					return nil
+				}
+				return out
+			}
+
+			links := make([]trace.Link, len(tc.attrs))
+			wantStart := make([][]attribute.KeyValue, len(tc.attrs))
+			for i, a := range tc.attrs {
+				links[i] = trace.Link{SpanContext: sc, Attributes: a}
+				wantStart[i] = retained(a)
+			}
+			addBuf := []attribute.KeyValue{attribute.String("add", "v")}
+			wantAdd := retained(addBuf)
+
+			_, span := tp.Tracer("test").Start(t.Context(), "span", trace.WithLinks(links...))
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: addBuf})
+
+			// The caller reuses its buffers after handing them to the SDK.
+			mutated := attribute.String("k", "MUTATED")
+			for _, a := range tc.attrs {
+				for i := range a {
+					a[i] = mutated
+				}
+			}
+			addBuf[0] = mutated
+			span.End()
+
+			require.Equal(t, 1, te.Len())
+			got := te.Spans()[0].Links()
+			require.Len(t, got, len(tc.attrs)+1)
+
+			for i := range tc.attrs {
+				assert.Len(t, got[i].Attributes, tc.want[i], "link %d", i)
+				assert.NotContains(t, got[i].Attributes, mutated, "link %d", i)
+				if tc.name != "normalized" || i != 0 {
+					// Dedup rewrites map values, so only isolation is checked
+					// for the normalized link.
+					equalAttrs(wantStart[i], got[i].Attributes, "link %d", i)
+				}
+			}
+			equalAttrs(wantAdd, got[len(tc.attrs)].Attributes, "AddLink link")
+
+			// Growing a link's attributes must not overwrite its neighbor.
+			want := make([][]attribute.KeyValue, len(got))
+			grown := slices.Clone(got)
+			for i := range got {
+				want[i] = slices.Clone(got[i].Attributes)
+			}
+			for i := range grown {
+				grown[i].Attributes = append(grown[i].Attributes, attribute.String("x", "y"))
+			}
+			for i := range got {
+				equalAttrs(want[i], got[i].Attributes, "link %d", i)
 			}
 		})
 	}

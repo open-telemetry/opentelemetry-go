@@ -721,6 +721,12 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 	if s == nil {
 		return
 	}
+	s.addLink(link, nil)
+}
+
+// addLink records link. If arena is non-nil, the retained attributes are
+// copied into its spare capacity instead of a new allocation.
+func (s *recordingSpan) addLink(link trace.Link, arena *[]attribute.KeyValue) {
 	if !link.SpanContext.IsValid() && len(link.Attributes) == 0 &&
 		link.SpanContext.TraceState().Len() == 0 {
 		return
@@ -747,6 +753,19 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 	} else if limit > 0 && len(l.Attributes) > limit {
 		l.DroppedAttributeCount = len(l.Attributes) - limit
 		l.Attributes = l.Attributes[:limit]
+	}
+
+	// Normalization returns the caller's slice unchanged when nothing needs
+	// normalizing. Copy it so later modifications by the caller are not
+	// visible in the span.
+	if len(l.Attributes) > 0 && &l.Attributes[0] == &link.Attributes[0] {
+		if arena != nil && cap(*arena)-len(*arena) >= len(l.Attributes) {
+			start := len(*arena)
+			*arena = append(*arena, l.Attributes...)
+			l.Attributes = (*arena)[start:len(*arena):len(*arena)]
+		} else {
+			l.Attributes = slices.Clone(l.Attributes)
+		}
 	}
 
 	s.links.add(l)
@@ -917,4 +936,22 @@ type Status struct {
 	// Description is a user hint about why that status was set. It is only
 	// applicable when Code is Error.
 	Description string
+}
+
+// linkAttributeArena returns an empty slice with room for the attributes that
+// addLink retains from links, so they share a single allocation.
+func (s *recordingSpan) linkAttributeArena(links []trace.Link) []attribute.KeyValue {
+	limit := s.tracer.provider.spanLimits.AttributePerLinkCountLimit
+	var n int
+	for _, l := range links {
+		c := len(l.Attributes)
+		if limit >= 0 && c > limit {
+			c = limit
+		}
+		n += c
+	}
+	if n == 0 {
+		return nil
+	}
+	return make([]attribute.KeyValue, 0, n)
 }

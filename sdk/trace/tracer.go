@@ -167,8 +167,10 @@ func (tr *tracer) newRecordingSpan(
 		tracer:      tr,
 	}
 
-	for _, l := range config.Links() {
-		s.AddLink(l)
+	links := config.Links()
+	arena := s.linkAttributeArena(links)
+	for _, l := range links {
+		s.addLink(l, &arena)
 	}
 
 	s.SetAttributes(sr.Attributes...)
