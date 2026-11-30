@@ -235,6 +235,10 @@ func (i *bindableAdd[N]) bind(attrs []attribute.KeyValue) boundAdd[N] {
 	}
 }
 
+// boundAdd holds the measurement state for a bound synchronous instrument.
+// measures holds every stream's Measure (used by Enabled and when record-time
+// attributes are passed); boundMeasures and fallbackMeasures partition those
+// streams by binding support (used by addBound).
 type boundAdd[N int64 | float64] struct {
 	boundMeasures    []aggregate.BoundMeasure[N]
 	fallbackMeasures []aggregate.Measure[N]
