@@ -71,6 +71,8 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
+- Fix the OTLP retry `MaxElapsedTime` check in the `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`, `otlptracehttp`, `otlpmetric/otlpmetricgrpc`, `otlpmetrichttp`, `otlplog/otlploggrpc` and `otlploghttp` modules to include the backoff delay,
+  so a retry that cannot fit in the retry budget is abandoned before waiting. (#9632)
 - Record `otel.sdk.processor.log.processed` with `error.type="queue_full"` synchronously when `BatchProcessor.OnEmit` drops a log record due to a full queue in `go.opentelemetry.io/otel/sdk/log`. (#9524)
 - Fix `Set.Equivalent` and `Hasher.Distinct` in `go.opentelemetry.io/otel/attribute` returning the same `Distinct` for different attributes when adjacent strings or nested slices and maps share a boundary, such as `[]string{"ab", "c"}` and `[]string{"a", "bc"}`.
   This prevented those attribute sets from being kept as separate metric streams in `go.opentelemetry.io/otel/sdk/metric`. (#9508)
