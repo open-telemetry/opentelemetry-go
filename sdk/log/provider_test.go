@@ -904,22 +904,28 @@ func TestLoggerProviderShutdownConcurrentSafe(t *testing.T) {
 }
 
 func BenchmarkLoggerProviderLogger(b *testing.B) {
-	p := NewLoggerProvider()
-	names := make([]string, b.N)
-	for i := 0; i < b.N; i++ {
+	const batchSize = 4096
+	var names [batchSize]string
+	for i := range names {
 		names[i] = fmt.Sprintf("%d logger", i)
 	}
 
-	b.ResetTimer()
+	p := NewLoggerProvider()
+	var loggers [batchSize]log.Logger
+	i := 0
 	b.ReportAllocs()
-
-	loggers := make([]log.Logger, b.N)
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
+		// Bound cache growth while measuring one Logger call per iteration.
+		if i == batchSize {
+			runtime.KeepAlive(&loggers)
+			clear(loggers[:])
+			p = NewLoggerProvider()
+			i = 0
+		}
 		loggers[i] = p.Logger(names[i])
+		i++
 	}
-
-	b.StopTimer()
-	loggers[0].Enabled(b.Context(), log.EnabledParameters{})
+	runtime.KeepAlive(&loggers)
 }
 
 func BenchmarkLoggerProviderCachedLogger(b *testing.B) {
