@@ -502,9 +502,15 @@ func convDuration(s string) (time.Duration, error) {
 // the OTLP TLS environment variables. This will load both the root CAs and
 // certificates used for mTLS.
 //
+// The client certificate and key are resolved independently: for each, the
+// signal-specific environment variable takes precedence over the generic one.
+// Setting only one of the pair is reported as an error through the OTel
+// ErrorHandler.
+//
 // If a configured filepath is invalid or does not point to a valid TLS file, an
 // error is passed to the OTel ErrorHandler and no TLS configuration is
-// provided.
+// provided. A lone client certificate or key is reported separately, so a valid
+// root CA configuration is still used.
 func loadEnvTLS[T *tls.Config]() resolver[T] {
 	return func(s setting[T]) setting[T] {
 		if s.Set {
@@ -514,11 +520,8 @@ func loadEnvTLS[T *tls.Config]() resolver[T] {
 
 		var rootCAs *x509.CertPool
 		var err error
-		for _, key := range envTLSCert {
-			if v := os.Getenv(key); v != "" {
-				rootCAs, err = loadCertPool(v)
-				break
-			}
+		if v := firstEnvValue(envTLSCert); v != "" {
+			rootCAs, err = loadCertPool(v)
 		}
 
 		var certs []tls.Certificate
@@ -528,6 +531,10 @@ func loadEnvTLS[T *tls.Config]() resolver[T] {
 			var e error
 			certs, e = loadCertificates(cert, key)
 			err = errors.Join(err, e)
+		} else if cert != "" || key != "" {
+			otel.Handle(errors.New(
+				"failed to load TLS client certificate: both certificate and key are required",
+			))
 		}
 
 		if err != nil {

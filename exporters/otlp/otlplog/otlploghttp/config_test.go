@@ -773,6 +773,7 @@ func TestLoadEnvTLSClientCertKeyResolvedIndependently(t *testing.T) {
 		index := map[string][]byte{
 			"cert_path":    []byte(weakCertificate),
 			"key_path":     []byte(weakPrivateKey),
+			"ca_path":      []byte(weakCertificate),
 			"invalid_cert": []byte("invalid certificate file."),
 			"invalid_key":  []byte("invalid key file."),
 		}
@@ -791,6 +792,7 @@ func TestLoadEnvTLSClientCertKeyResolvedIndependently(t *testing.T) {
 		name    string
 		envars  map[string]string
 		wantSet bool
+		wantCA  bool
 		errs    []string
 	}{
 		{
@@ -829,6 +831,41 @@ func TestLoadEnvTLSClientCertKeyResolvedIndependently(t *testing.T) {
 			wantSet: false,
 			errs:    []string{"failed to load TLS"},
 		},
+		{
+			name: "MissingCertificateFile",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": "missing_cert",
+				"OTEL_EXPORTER_OTLP_CLIENT_KEY":         "key_path",
+			},
+			wantSet: false,
+			errs:    []string{"failed to load TLS"},
+		},
+		{
+			name: "LogsCertificateWithoutKey",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE": "cert_path",
+			},
+			wantSet: false,
+			errs:    []string{"both certificate and key are required"},
+		},
+		{
+			name: "GenericKeyWithoutCertificate",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_CLIENT_KEY": "key_path",
+			},
+			wantSet: false,
+			errs:    []string{"both certificate and key are required"},
+		},
+		{
+			name: "LoneKeyKeepsRootCA",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_CERTIFICATE": "ca_path",
+				"OTEL_EXPORTER_OTLP_CLIENT_KEY":  "key_path",
+			},
+			wantSet: true,
+			wantCA:  true,
+			errs:    []string{"both certificate and key are required"},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -845,8 +882,18 @@ func TestLoadEnvTLSClientCertKeyResolvedIndependently(t *testing.T) {
 
 			c := newConfig(nil)
 			assert.Equal(t, tc.wantSet, c.tlsCfg.Set)
-			if tc.wantSet {
+			switch {
+			case tc.wantCA:
+				require.NotNil(t, c.tlsCfg.Value)
+				assert.Empty(t, c.tlsCfg.Value.Certificates)
+				assert.NotNil(t, c.tlsCfg.Value.RootCAs)
+			case tc.wantSet:
 				assert.Equal(t, wantTLS, c.tlsCfg.Value)
+			}
+			if len(tc.errs) == 0 {
+				assert.NoError(t, got)
+			} else {
+				require.Error(t, got)
 			}
 			for _, e := range tc.errs {
 				assert.Contains(t, got.Error(), e)
