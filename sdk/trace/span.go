@@ -564,6 +564,9 @@ func (s *recordingSpan) addEvent(name string, o ...trace.EventOption) {
 		attrs[kept] = a
 		kept++
 	}
+	// The queue copy is shallow, so clear what was dropped to let the values be
+	// garbage-collected.
+	clear(attrs[kept:])
 	attrs = attrs[:kept]
 	e := Event{Name: name, Attributes: attrs, Time: c.Timestamp(), DroppedAttributeCount: dropped}
 
