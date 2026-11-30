@@ -6,11 +6,13 @@ package log
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
@@ -23,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/noop"
+	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/resource"
 )
 
@@ -642,6 +645,13 @@ func TestLoggerProviderLogger(t *testing.T) {
 		assert.IsType(t, noop.Logger{}, l)
 	})
 
+	t.Run("ZeroValueProvider", func(t *testing.T) {
+		var p LoggerProvider
+		l := p.Logger("scope")
+		require.NotNil(t, l)
+		require.Same(t, l, p.Logger("scope"))
+	})
+
 	t.Run("SameLoggers", func(t *testing.T) {
 		p := NewLoggerProvider()
 
@@ -669,6 +679,54 @@ func TestLoggerProviderLogger(t *testing.T) {
 		assert.Same(t, l1, l4)
 		assert.Same(t, l2, l5)
 	})
+}
+
+func TestLoggerProviderReleasesLoggers(t *testing.T) {
+	proc := newProcessor("test")
+	p := NewLoggerProvider(WithProcessor(proc))
+	live := p.Logger("scope")
+	const batchSize = 128
+
+	for batch := range 3 {
+		var discarded [batchSize]struct {
+			scope instrumentation.Scope
+			ptr   weak.Pointer[logger]
+		}
+		for i := range discarded {
+			opt := log.WithInstrumentationAttributes(attribute.Int("instance", batch*batchSize+i))
+			l := p.Logger("scope", opt).(*logger)
+			discarded[i].scope = l.instrumentationScope
+			discarded[i].ptr = weak.Make(l)
+		}
+
+		// Weak pointers may take more than one GC cycle to clear. Bound the
+		// number of cycles so a retained logger fails the test.
+		cleared := 0
+		for range 5 {
+			runtime.GC()
+			for cleared < batchSize && discarded[cleared].ptr.Value() == nil {
+				cleared++
+			}
+			if cleared == batchSize {
+				break
+			}
+		}
+		require.Equal(t, batchSize, cleared, "discarded logger %d in batch %d is still reachable", cleared, batch)
+
+		for i := range p.loggerCacheMissesUntilSweep {
+			p.Logger(fmt.Sprintf("sweep-%d-%d", batch, i))
+		}
+		for _, entry := range discarded {
+			require.NotContains(t, p.loggers, entry.scope)
+		}
+
+		require.Same(t, live, p.Logger("scope"))
+	}
+
+	require.True(t, live.Enabled(t.Context(), log.EnabledParameters{}))
+	live.Emit(t.Context(), log.Record{})
+	require.Len(t, proc.records, 1)
+	require.Equal(t, "scope", proc.records[0].InstrumentationScope().Name)
 }
 
 func TestLoggerProviderShutdown(t *testing.T) {
@@ -862,6 +920,17 @@ func BenchmarkLoggerProviderLogger(b *testing.B) {
 
 	b.StopTimer()
 	loggers[0].Enabled(b.Context(), log.EnabledParameters{})
+}
+
+func BenchmarkLoggerProviderCachedLogger(b *testing.B) {
+	p := NewLoggerProvider()
+	l := p.Logger("scope")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		p.Logger("scope")
+	}
+	runtime.KeepAlive(l)
 }
 
 type testExperimentalOption struct {
