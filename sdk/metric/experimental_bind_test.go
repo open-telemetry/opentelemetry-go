@@ -358,3 +358,80 @@ func TestExperimentalBindConstruction(t *testing.T) {
 		})
 	}
 }
+
+func TestExperimentalBindRecordingAndFallback(t *testing.T) {
+	reader := NewManualReader()
+	provider := NewMeterProvider(
+		WithReader(reader),
+		WithView(
+			NewView(Instrument{Name: "requests"}, Stream{Name: "requests.sum"}),
+			NewView(
+				Instrument{Name: "requests"},
+				Stream{
+					Name:        "requests.hist",
+					Aggregation: AggregationExplicitBucketHistogram{Boundaries: []float64{10}},
+				},
+			),
+		),
+		testBindOption(true),
+	)
+	t.Cleanup(func() { assert.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context()))) })
+
+	counter, err := provider.Meter("test").Int64Counter("requests")
+	require.NoError(t, err)
+	binder, ok := counter.(metricx.Int64CounterBinder)
+	require.True(t, ok)
+
+	ctx := t.Context()
+	routeOrders := attribute.String("route", "/orders")
+	routeHealth := attribute.String("route", "/health")
+	status200 := attribute.String("status", "200")
+	status201 := attribute.String("status", "201")
+
+	// Unbound recording on a bind-enabled counter.
+	counter.Add(ctx, 1, api.WithAttributes(routeOrders))
+
+	// Bound recording covering attribute-free, empty option, and extra attribute merge paths.
+	bound := binder.Bind(routeOrders)
+	bound.Add(ctx, 2)
+	bound.Add(ctx, 3, api.WithAttributes())
+	bound.Add(ctx, 4, api.WithAttributes(routeHealth, status200))
+
+	// Empty-bound handle with record-time attributes.
+	emptyBound := binder.Bind()
+	emptyBound.Add(ctx, 5, api.WithAttributes(status201))
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(ctx, &rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+	require.Len(t, rm.ScopeMetrics[0].Metrics, 2)
+
+	byName := make(map[string]metricdata.Metrics, 2)
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		byName[m.Name] = m
+	}
+
+	sum, ok := byName["requests.sum"].Data.(metricdata.Sum[int64])
+	require.True(t, ok)
+	gotSum := make(map[attribute.Set]int64, len(sum.DataPoints))
+	for _, dp := range sum.DataPoints {
+		gotSum[dp.Attributes] = dp.Value
+	}
+	assert.Equal(t, map[attribute.Set]int64{
+		attribute.NewSet(routeOrders):            6,
+		attribute.NewSet(routeHealth, status200): 4,
+		attribute.NewSet(status201):              5,
+	}, gotSum)
+
+	hist, ok := byName["requests.hist"].Data.(metricdata.Histogram[int64])
+	require.True(t, ok)
+	gotHist := make(map[attribute.Set]int64, len(hist.DataPoints))
+	for _, dp := range hist.DataPoints {
+		gotHist[dp.Attributes] = dp.Sum
+	}
+	assert.Equal(t, map[attribute.Set]int64{
+		attribute.NewSet(routeOrders):            6,
+		attribute.NewSet(routeHealth, status200): 4,
+		attribute.NewSet(status201):              5,
+	}, gotHist)
+}
