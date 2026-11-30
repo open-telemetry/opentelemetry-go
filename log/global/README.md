@@ -6,8 +6,4 @@
 
 Starting with Logs API v1.48.0, this package is available as a separate compatibility module.
 v1.48.0 is its only planned release.
-If you still import this package, add the module when upgrading the Logs API:
-
-```sh
-go get go.opentelemetry.io/otel/log/global@v1.48.0
-```
+If you still import this package, run `go mod tidy` after upgrading the Logs API to record the compatibility module and its checksums.
