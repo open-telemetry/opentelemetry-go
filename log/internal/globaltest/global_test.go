@@ -15,6 +15,6 @@ import (
 func TestGlobalLoggerProviderCompatibility(t *testing.T) {
 	// nolint:staticcheck // Verify the deprecated API forwards to otel.
 	if got, want := global.GetLoggerProvider(), otel.GetLoggerProvider(); got != want {
-		t.Fatalf("global.GetLoggerProvider() = %v, want %v", got, want)
+		t.Errorf("global.GetLoggerProvider() = %v, want %v", got, want)
 	}
 }
