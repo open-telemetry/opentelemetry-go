@@ -139,6 +139,23 @@ func lookupBindableAdd[N int64 | float64, I any](
 	return res, validateInstrumentName(inst.Name)
 }
 
+func (i *inserter[N]) newBoundStreamAggregation(
+	builder aggregate.Builder[N],
+	agg Aggregation,
+	kind InstrumentKind,
+) (streamAggregation[N], error) {
+	_, isSum := agg.(AggregationSum)
+	if isSum && (kind == InstrumentKindCounter || kind == InstrumentKindUpDownCounter) {
+		sum := builder.BoundSum(kind == InstrumentKindCounter)
+		return streamAggregation[N]{
+			measure: sum.Measure,
+			compute: sum.ComputeAggregation,
+			bind:    sum.Bind,
+		}, nil
+	}
+	return i.newStreamAggregation(builder, agg, kind)
+}
+
 // newBindableAdd adapts the SDK pipeline resolver to bound-capable
 // aggregations. Streams supporting binding populate binders; other compatible
 // streams populate fallbackMeasures so bound instruments continue to record
@@ -154,29 +171,12 @@ func newBindableAdd[N int64 | float64](
 		err error
 	)
 	for _, i := range r.inserters {
-		newAggregation := func(
-			builder aggregate.Builder[N],
-			agg Aggregation,
-			kind InstrumentKind,
-		) (streamAggregation[N], error) {
-			if kind == InstrumentKindCounter || kind == InstrumentKindUpDownCounter {
-				if _, ok := agg.(AggregationSum); ok {
-					sum := builder.BoundSum(kind == InstrumentKindCounter)
-					return streamAggregation[N]{
-						measure: sum.Measure,
-						compute: sum.ComputeAggregation,
-						bind:    sum.Bind,
-					}, nil
-				}
-			}
-			return i.newStreamAggregation(builder, agg, kind)
-		}
 		e := i.forEachStream(streamConfig[N]{
 			inst:              id,
 			allowedKeys:       allowedKeys,
 			optIn:             optIn,
 			readerAggregation: i.readerDefaultAggregation(id.Kind),
-			newAggregation:    newAggregation,
+			newAggregation:    i.newBoundStreamAggregation,
 			yield: func(agg aggVal[N]) {
 				b.measures = append(b.measures, agg.Measure)
 				if agg.Bind != nil {
