@@ -11,10 +11,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+
+	"go.opentelemetry.io/otel/internal/global"
 )
 
 const WeakKey = `
@@ -607,4 +611,22 @@ func TestStringToHeader(t *testing.T) {
 			assert.Equal(t, tt.want, stringToHeader(tt.value))
 		})
 	}
+}
+
+func TestStringToHeaderDoesNotLogValues(t *testing.T) {
+	var output strings.Builder
+	origLogger := global.GetLogger()
+	t.Cleanup(func() { global.SetLogger(origLogger) })
+	global.SetLogger(funcr.New(func(_, args string) {
+		output.WriteString(args)
+	}, funcr.Options{Verbosity: 1}))
+
+	// OTEL_EXPORTER_OTLP_HEADERS is how OTLP credentials are configured, so a
+	// malformed element must not put the value in the diagnostic output.
+	const secret = "AbCd%ZZ-token"
+	stringToHeader("authorization=Bearer " + secret)
+	stringToHeader("authorization: Bearer " + secret)
+
+	assert.NotContains(t, output.String(), secret)
+	assert.Contains(t, output.String(), "authorization")
 }

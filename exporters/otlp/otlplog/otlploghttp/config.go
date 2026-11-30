@@ -547,7 +547,10 @@ func getenv[T any](keys []string, conv func(string) (T, error)) resolver[T] {
 					s.Set = true
 					break
 				}
-				otel.Handle(fmt.Errorf("invalid %s value %s: %w", key, vStr, err))
+				// The raw value is omitted because envHeaders carries
+				// credentials. Every conv reports the offending input itself
+				// when it is not sensitive.
+				otel.Handle(fmt.Errorf("invalid %s value: %w", key, err))
 			}
 		}
 		return s
@@ -654,7 +657,10 @@ func convHeaders(s string) (map[string]string, error) {
 	for header := range strings.SplitSeq(s, ",") {
 		rawKey, rawVal, found := strings.Cut(header, "=")
 		if !found {
-			err = errors.Join(err, fmt.Errorf("invalid header: %s", header))
+			// OTEL_EXPORTER_OTLP_HEADERS carries credentials. Without a "="
+			// there is no validated key to report, and the element itself may
+			// be a secret, so nothing from it is included.
+			err = errors.Join(err, errors.New("invalid header: missing \"=\""))
 			continue
 		}
 
@@ -670,7 +676,8 @@ func convHeaders(s string) (map[string]string, error) {
 		// whitespace is preserved as data.
 		escVal, e := url.PathUnescape(strings.TrimSpace(rawVal))
 		if e != nil {
-			err = errors.Join(err, fmt.Errorf("invalid header value: %s", rawVal))
+			// Report the key only. The value is credential material.
+			err = errors.Join(err, fmt.Errorf("invalid value for header %s", key))
 			continue
 		}
 		val := escVal

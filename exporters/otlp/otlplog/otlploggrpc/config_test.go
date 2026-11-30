@@ -361,13 +361,13 @@ func TestNewConfig(t *testing.T) {
 				retryCfg: newSetting(defaultRetryCfg),
 			},
 			errs: []string{
-				`invalid OTEL_EXPORTER_OTLP_LOGS_ENDPOINT value %invalid: parse "%invalid": invalid URL escape "%in"`,
+				`invalid OTEL_EXPORTER_OTLP_LOGS_ENDPOINT value: parse "%invalid": invalid URL escape "%in"`,
 				`failed to load TLS:`,
 				`certificate not added`,
 				`tls: failed to find any PEM data in certificate input`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_HEADERS value invalid key=value: invalid header key: invalid key`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_COMPRESSION value xz: unknown compression: xz`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_TIMEOUT value 100 seconds: strconv.Atoi: parsing "100 seconds": invalid syntax`,
+				`invalid OTEL_EXPORTER_OTLP_LOGS_HEADERS value: invalid header key: invalid key`,
+				`invalid OTEL_EXPORTER_OTLP_LOGS_COMPRESSION value: unknown compression: xz`,
+				`invalid OTEL_EXPORTER_OTLP_LOGS_TIMEOUT value: strconv.Atoi: parsing "100 seconds": invalid syntax`,
 			},
 		},
 		{
@@ -839,5 +839,26 @@ func TestConvCompressionIsCaseInsensitive(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("convCompression(%q) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestEnvHeadersDoNotLeakValues(t *testing.T) {
+	var handled []error
+	orig := otel.GetErrorHandler()
+	t.Cleanup(func() { otel.SetErrorHandler(orig) })
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(e error) {
+		handled = append(handled, e)
+	}))
+
+	// OTEL_EXPORTER_OTLP_HEADERS is how OTLP credentials are configured, so a
+	// malformed element must not put any value in the reported error.
+	const secret = "AbCd%ZZ-token"
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "api-key=Bearer "+secret+",authorization: Bearer "+secret)
+	newConfig(nil)
+
+	require.NotEmpty(t, handled)
+	for _, err := range handled {
+		assert.NotContains(t, err.Error(), secret)
+		assert.Contains(t, err.Error(), "api-key")
 	}
 }

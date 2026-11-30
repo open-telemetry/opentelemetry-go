@@ -172,7 +172,10 @@ func stringToHeader(value string) map[string]string {
 	for _, header := range headersPairs {
 		n, v, found := strings.Cut(header, "=")
 		if !found {
-			global.Error(errors.New("missing '="), "parse headers", "input", header)
+			// OTEL_EXPORTER_OTLP_HEADERS carries credentials. Without a "="
+			// there is no validated key to report, and the element itself may
+			// be a secret, so nothing from it is logged.
+			global.Error(errors.New("missing '="), "parse headers")
 			continue
 		}
 
@@ -187,7 +190,8 @@ func stringToHeader(value string) map[string]string {
 		// Only decode the value.
 		value, err := url.PathUnescape(v)
 		if err != nil {
-			global.Error(err, "escape header value", "value", v)
+			// Report the key only. The value is credential material.
+			global.Error(err, "escape header value", "key", trimmedName)
 			continue
 		}
 		trimmedValue := strings.TrimSpace(value)
