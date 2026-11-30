@@ -4,9 +4,13 @@
 package metric
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 func TestAggregationErr(t *testing.T) {
@@ -43,6 +47,17 @@ func TestAggregationErr(t *testing.T) {
 		assert.ErrorIs(t, AggregationExplicitBucketHistogram{
 			Boundaries: []float64{0, 1, 2, 1, 3, 4},
 		}.err(), errAgg)
+
+		for _, bounds := range [][]float64{
+			{math.NaN()},
+			{math.NaN(), 1},
+			{1, math.NaN(), 10},
+			{1, 10, math.NaN()},
+		} {
+			assert.ErrorIs(t, AggregationExplicitBucketHistogram{
+				Boundaries: bounds,
+			}.err(), errHist)
+		}
 	})
 
 	t.Run("ExponentialHistogramOperation", func(t *testing.T) {
@@ -98,4 +113,26 @@ func TestExplicitBucketHistogramDeepCopy(t *testing.T) {
 	cpH := h.copy().(AggregationExplicitBucketHistogram)
 	b[0] = orig + 1
 	assert.Equal(t, orig, cpH.Boundaries[0], "changing the underlying slice data should not affect the copy")
+}
+
+func TestExplicitBucketHistogramNaNBoundariesFallback(t *testing.T) {
+	r := NewManualReader()
+	mp := NewMeterProvider(WithReader(r))
+	defer func() { _ = mp.Shutdown(t.Context()) }()
+
+	h, err := mp.Meter("m").Float64Histogram(
+		"h",
+		metric.WithExplicitBucketBoundaries(1, math.NaN(), 10),
+	)
+	require.ErrorIs(t, err, errHist)
+
+	h.Record(t.Context(), 1.5)
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, r.Collect(t.Context(), &rm))
+
+	require.Len(t, rm.ScopeMetrics, 1)
+	require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
+	data := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Histogram[float64])
+	defaultBounds := DefaultAggregationSelector(InstrumentKindHistogram).(AggregationExplicitBucketHistogram).Boundaries
+	assert.Equal(t, defaultBounds, data.DataPoints[0].Bounds)
 }
