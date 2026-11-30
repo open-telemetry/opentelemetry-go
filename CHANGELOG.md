@@ -161,7 +161,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 ### Removed
 
 - ⚠️ **Breaking Change:** Remove the deprecated `go.opentelemetry.io/otel/log/global` package.
-  Use `Logger`, `GetLoggerProvider`, and `SetLoggerProvider` from `go.opentelemetry.io/otel` instead.
+  Use `Logger`, `GetLoggerProvider`, and `SetLoggerProvider` from `go.opentelemetry.io/otel` instead. (#9634)
 - Remove the experimental `WithUnsafeAttributes` option from `go.opentelemetry.io/otel/metric/x`.
 - Remove the deprecated `WithoutUnits` and `WithoutCounterSuffixes` options in `go.opentelemetry.io/otel/exporters/prometheus`.
   Use `WithTranslationStrategy` instead. (#9275)
