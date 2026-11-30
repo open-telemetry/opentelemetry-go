@@ -71,7 +71,13 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
-- Fix the OTLP retry `MaxElapsedTime` check in the `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`, `otlptracehttp`, `otlpmetric/otlpmetricgrpc`, `otlpmetrichttp`, `otlplog/otlploggrpc` and `otlploghttp` modules to include the backoff delay,
+- Fix the OTLP retry `MaxElapsedTime` check to include the backoff delay in
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc`,
+  and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`,
   so a retry that cannot fit in the retry budget is abandoned before waiting. (#9632)
 - Record `otel.sdk.processor.log.processed` with `error.type="queue_full"` synchronously when `BatchProcessor.OnEmit` drops a log record due to a full queue in `go.opentelemetry.io/otel/sdk/log`. (#9524)
 - Fix `Set.Equivalent` and `Hasher.Distinct` in `go.opentelemetry.io/otel/attribute` returning the same `Distinct` for different attributes when adjacent strings or nested slices and maps share a boundary, such as `[]string{"ab", "c"}` and `[]string{"a", "bc"}`.
