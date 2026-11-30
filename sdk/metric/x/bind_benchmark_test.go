@@ -20,6 +20,7 @@ func BenchmarkInt64CounterBind(b *testing.B) {
 	attrs := []attribute.KeyValue{attribute.String("route", "/orders")}
 	attrSet := attribute.NewSet(attrs...)
 	addOpts := []metric.AddOption{metric.WithAttributeSet(attrSet)}
+	extraOpts := []metric.AddOption{metric.WithAttributeSet(attribute.NewSet(attribute.String("status", "200")))}
 
 	temporalities := []struct {
 		name     string
@@ -92,6 +93,25 @@ func BenchmarkInt64CounterBind(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					bound.Add(b.Context(), 1)
+				}
+			})
+
+			b.Run("bound-extra-attrs", func(b *testing.B) {
+				reader := sdkmetric.NewManualReader(sdkmetric.WithTemporalitySelector(temp.selector))
+				provider := sdkmetric.NewMeterProvider(
+					sdkmetricx.WithBinding(),
+					sdkmetric.WithReader(reader),
+					sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter),
+				)
+				b.Cleanup(func() { _ = provider.Shutdown(context.WithoutCancel(b.Context())) })
+				counter, err := provider.Meter("bench").Int64Counter("requests")
+				if err != nil {
+					b.Fatal(err)
+				}
+				bound := counter.(metricx.Int64CounterBinder).Bind(attrs...)
+				b.ReportAllocs()
+				for b.Loop() {
+					bound.Add(b.Context(), 1, extraOpts...)
 				}
 			})
 		})
