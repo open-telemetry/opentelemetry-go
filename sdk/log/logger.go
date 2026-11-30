@@ -188,7 +188,7 @@ func (l *logger) newRecord(ctx context.Context, r log.Record) Record {
 			remaining = newRecord.attributeCountLimit - newRecord.AttributesLen()
 		}
 		if !hasExceptionMessage {
-			if msg := err.Error(); msg != "" {
+			if msg := callOnError(err, err.Error); msg != "" {
 				if hasLimit && remaining <= n {
 					dropped := 1
 					if !hasExceptionType {
@@ -223,9 +223,23 @@ func (l *logger) newRecord(ctx context.Context, r log.Record) Record {
 	return newRecord
 }
 
+// callOnError returns the result of f, a call to a method of err. If f panics
+// and err is a typed nil pointer, it returns an empty string. Other panics are
+// propagated.
+func callOnError(err error, f func() string) (s string) {
+	defer func() {
+		if r := recover(); r != nil {
+			if v := reflect.ValueOf(err); v.Kind() != reflect.Pointer || !v.IsNil() {
+				panic(r)
+			}
+		}
+	}()
+	return f()
+}
+
 func errorType(err error) string {
 	if et, ok := err.(interface{ ErrorType() string }); ok {
-		if s := et.ErrorType(); s != "" {
+		if s := callOnError(err, et.ErrorType); s != "" {
 			return s
 		}
 	}

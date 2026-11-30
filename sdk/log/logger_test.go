@@ -629,6 +629,88 @@ func TestNewRecordAddsExceptionAttrs(t *testing.T) {
 	})
 }
 
+type ptrRecvErr struct{ msg string }
+
+func (e *ptrRecvErr) Error() string { return e.msg }
+
+type ptrRecvErrType struct{ typ string }
+
+func (*ptrRecvErrType) Error() string       { return "boom" }
+func (e *ptrRecvErrType) ErrorType() string { return e.typ }
+
+type valueRecvErr struct{}
+
+func (valueRecvErr) Error() string { return "boom" }
+
+type nilSafeErr struct{}
+
+func (*nilSafeErr) Error() string { return "nil-safe" }
+
+type panicErr struct{}
+
+func (panicErr) Error() string { panic("boom") }
+
+func TestNewRecordTypedNilError(t *testing.T) {
+	const pkg = "*log."
+	testcases := []struct {
+		name string
+		err  error
+		want []attribute.KeyValue
+	}{
+		{
+			name: "pointer receiver Error",
+			err:  (*ptrRecvErr)(nil),
+			want: []attribute.KeyValue{exceptionTypeKey.String(pkg + "ptrRecvErr")},
+		},
+		{
+			name: "pointer receiver ErrorType",
+			err:  (*ptrRecvErrType)(nil),
+			want: []attribute.KeyValue{
+				exceptionMessageKey.String("boom"),
+				exceptionTypeKey.String(pkg + "ptrRecvErrType"),
+			},
+		},
+		{
+			name: "value receiver Error",
+			err:  (*valueRecvErr)(nil),
+			want: []attribute.KeyValue{exceptionTypeKey.String(pkg + "valueRecvErr")},
+		},
+		{
+			name: "nil-safe Error",
+			err:  (*nilSafeErr)(nil),
+			want: []attribute.KeyValue{
+				exceptionMessageKey.String("nil-safe"),
+				exceptionTypeKey.String(pkg + "nilSafeErr"),
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newLogger(NewLoggerProvider(), instrumentation.Scope{})
+			var r log.Record
+			r.SetErr(tc.err)
+
+			var got []attribute.KeyValue
+			require.NotPanics(t, func() {
+				rec := l.newRecord(t.Context(), r)
+				rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+					got = append(got, kv)
+					return true
+				})
+			})
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("other panics propagate", func(t *testing.T) {
+		l := newLogger(NewLoggerProvider(), instrumentation.Scope{})
+		var r log.Record
+		r.SetErr(panicErr{})
+		assert.PanicsWithValue(t, "boom", func() { l.newRecord(t.Context(), r) })
+	})
+}
+
 func TestErrorType(t *testing.T) {
 	t.Run("UsesErrorTypeMethod", func(t *testing.T) {
 		err := &errWithType{msg: "boom", typ: "custom.type"}
