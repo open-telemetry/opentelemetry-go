@@ -4,6 +4,7 @@
 package metric
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -43,6 +44,15 @@ func TestAggregationErr(t *testing.T) {
 		assert.ErrorIs(t, AggregationExplicitBucketHistogram{
 			Boundaries: []float64{0, 1, 2, 1, 3, 4},
 		}.err(), errAgg)
+
+		for _, b := range [][]float64{
+			{math.NaN()},
+			{math.NaN(), 1},
+			{1, math.NaN(), 10},
+			{1, math.NaN()},
+		} {
+			assert.ErrorIs(t, AggregationExplicitBucketHistogram{Boundaries: b}.err(), errAgg, "boundaries %v", b)
+		}
 	})
 
 	t.Run("ExponentialHistogramOperation", func(t *testing.T) {
