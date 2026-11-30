@@ -33,72 +33,40 @@ func newBindMeter(base metric.Meter, m *meter) metric.Meter {
 
 func (m *bindMeter) Int64Counter(name string, options ...metric.Int64CounterOption) (metric.Int64Counter, error) {
 	cfg := metric.NewInt64CounterConfig(options...)
-	counter, err := m.int64Counters.Lookup(instID{
+	inst := Instrument{
 		Name:        name,
 		Description: cfg.Description(),
 		Unit:        cfg.Unit(),
 		Kind:        InstrumentKindCounter,
-	}, func() (metric.Int64Counter, error) {
-		inst := Instrument{
-			Name:        name,
-			Description: cfg.Description(),
-			Unit:        cfg.Unit(),
-			Kind:        InstrumentKindCounter,
-			Scope:       m.meter.scope,
-		}
-		measures, binders, fallbackMeasures, err := bindAggregators(
-			m.meter.int64Resolver,
-			inst,
-			defaultAttributes(options),
-			isOptIn(options),
-		)
-		return &bindInt64Counter{
-			bindableAdd: bindableAdd[int64]{
-				measures:         measures,
-				binders:          binders,
-				fallbackMeasures: fallbackMeasures,
-			},
-		}, err
-	})
-	if err != nil {
-		return counter, err
+		Scope:       m.meter.scope,
 	}
-	return counter, validateInstrumentName(name)
+	return lookupBindableAdd(
+		&m.int64Counters,
+		m.meter.int64Resolver,
+		inst,
+		defaultAttributes(options),
+		isOptIn(options),
+		func(b bindableAdd[int64]) metric.Int64Counter { return &bindInt64Counter{bindableAdd: b} },
+	)
 }
 
 func (m *bindMeter) Float64Counter(name string, options ...metric.Float64CounterOption) (metric.Float64Counter, error) {
 	cfg := metric.NewFloat64CounterConfig(options...)
-	counter, err := m.float64Counters.Lookup(instID{
+	inst := Instrument{
 		Name:        name,
 		Description: cfg.Description(),
 		Unit:        cfg.Unit(),
 		Kind:        InstrumentKindCounter,
-	}, func() (metric.Float64Counter, error) {
-		inst := Instrument{
-			Name:        name,
-			Description: cfg.Description(),
-			Unit:        cfg.Unit(),
-			Kind:        InstrumentKindCounter,
-			Scope:       m.meter.scope,
-		}
-		measures, binders, fallbackMeasures, err := bindAggregators(
-			m.meter.float64Resolver,
-			inst,
-			defaultAttributes(options),
-			isOptIn(options),
-		)
-		return &bindFloat64Counter{
-			bindableAdd: bindableAdd[float64]{
-				measures:         measures,
-				binders:          binders,
-				fallbackMeasures: fallbackMeasures,
-			},
-		}, err
-	})
-	if err != nil {
-		return counter, err
+		Scope:       m.meter.scope,
 	}
-	return counter, validateInstrumentName(name)
+	return lookupBindableAdd(
+		&m.float64Counters,
+		m.meter.float64Resolver,
+		inst,
+		defaultAttributes(options),
+		isOptIn(options),
+		func(b bindableAdd[float64]) metric.Float64Counter { return &bindFloat64Counter{bindableAdd: b} },
+	)
 }
 
 func (m *bindMeter) Int64UpDownCounter(
@@ -106,37 +74,21 @@ func (m *bindMeter) Int64UpDownCounter(
 	options ...metric.Int64UpDownCounterOption,
 ) (metric.Int64UpDownCounter, error) {
 	cfg := metric.NewInt64UpDownCounterConfig(options...)
-	counter, err := m.int64UpDownCounters.Lookup(instID{
+	inst := Instrument{
 		Name:        name,
 		Description: cfg.Description(),
 		Unit:        cfg.Unit(),
 		Kind:        InstrumentKindUpDownCounter,
-	}, func() (metric.Int64UpDownCounter, error) {
-		inst := Instrument{
-			Name:        name,
-			Description: cfg.Description(),
-			Unit:        cfg.Unit(),
-			Kind:        InstrumentKindUpDownCounter,
-			Scope:       m.meter.scope,
-		}
-		measures, binders, fallbackMeasures, err := bindAggregators(
-			m.meter.int64Resolver,
-			inst,
-			defaultAttributes(options),
-			isOptIn(options),
-		)
-		return &bindInt64UpDownCounter{
-			bindableAdd: bindableAdd[int64]{
-				measures:         measures,
-				binders:          binders,
-				fallbackMeasures: fallbackMeasures,
-			},
-		}, err
-	})
-	if err != nil {
-		return counter, err
+		Scope:       m.meter.scope,
 	}
-	return counter, validateInstrumentName(name)
+	return lookupBindableAdd(
+		&m.int64UpDownCounters,
+		m.meter.int64Resolver,
+		inst,
+		defaultAttributes(options),
+		isOptIn(options),
+		func(b bindableAdd[int64]) metric.Int64UpDownCounter { return &bindInt64UpDownCounter{bindableAdd: b} },
+	)
 }
 
 func (m *bindMeter) Float64UpDownCounter(
@@ -144,64 +96,72 @@ func (m *bindMeter) Float64UpDownCounter(
 	options ...metric.Float64UpDownCounterOption,
 ) (metric.Float64UpDownCounter, error) {
 	cfg := metric.NewFloat64UpDownCounterConfig(options...)
-	counter, err := m.float64UpDownCounters.Lookup(instID{
+	inst := Instrument{
 		Name:        name,
 		Description: cfg.Description(),
 		Unit:        cfg.Unit(),
 		Kind:        InstrumentKindUpDownCounter,
-	}, func() (metric.Float64UpDownCounter, error) {
-		inst := Instrument{
-			Name:        name,
-			Description: cfg.Description(),
-			Unit:        cfg.Unit(),
-			Kind:        InstrumentKindUpDownCounter,
-			Scope:       m.meter.scope,
-		}
-		measures, binders, fallbackMeasures, err := bindAggregators(
-			m.meter.float64Resolver,
-			inst,
-			defaultAttributes(options),
-			isOptIn(options),
-		)
-		return &bindFloat64UpDownCounter{
-			bindableAdd: bindableAdd[float64]{
-				measures:         measures,
-				binders:          binders,
-				fallbackMeasures: fallbackMeasures,
-			},
-		}, err
-	})
-	if err != nil {
-		return counter, err
+		Scope:       m.meter.scope,
 	}
-	return counter, validateInstrumentName(name)
+	return lookupBindableAdd(
+		&m.float64UpDownCounters,
+		m.meter.float64Resolver,
+		inst,
+		defaultAttributes(options),
+		isOptIn(options),
+		func(b bindableAdd[float64]) metric.Float64UpDownCounter {
+			return &bindFloat64UpDownCounter{bindableAdd: b}
+		},
+	)
 }
 
-// bindAggregators adapts the SDK pipeline resolver to bound-capable
+func lookupBindableAdd[N int64 | float64, I any](
+	c *cacheWithErr[instID, I],
+	r resolver[N],
+	inst Instrument,
+	allowedKeys []attribute.Key,
+	optIn bool,
+	wrap func(bindableAdd[N]) I,
+) (I, error) {
+	id := instID{
+		Name:        inst.Name,
+		Description: inst.Description,
+		Unit:        inst.Unit,
+		Kind:        inst.Kind,
+	}
+	res, err := c.Lookup(id, func() (I, error) {
+		b, err := newBindableAdd(r, inst, allowedKeys, optIn)
+		return wrap(b), err
+	})
+	if err != nil {
+		return res, err
+	}
+	return res, validateInstrumentName(inst.Name)
+}
+
+// newBindableAdd adapts the SDK pipeline resolver to bound-capable
 // aggregations. Streams supporting binding populate binders; other compatible
 // streams populate fallbackMeasures so bound instruments continue to record
 // their pre-bound attributes into every resolved stream.
-func bindAggregators[N int64 | float64](
+func newBindableAdd[N int64 | float64](
 	r resolver[N],
 	id Instrument,
 	allowedKeys []attribute.Key,
 	optIn bool,
-) ([]aggregate.Measure[N], []aggregate.Binder[N], []aggregate.Measure[N], error) {
+) (bindableAdd[N], error) {
 	var (
-		measures         []aggregate.Measure[N]
-		binders          []aggregate.Binder[N]
-		fallbackMeasures []aggregate.Measure[N]
-		err              error
+		b   bindableAdd[N]
+		err error
 	)
 	for _, i := range r.inserters {
 		newAggregation := func(
-			b aggregate.Builder[N],
+			builder aggregate.Builder[N],
 			agg Aggregation,
 			kind InstrumentKind,
 		) (streamAggregation[N], error) {
 			if kind == InstrumentKindCounter || kind == InstrumentKindUpDownCounter {
 				if _, ok := agg.(AggregationSum); ok {
-					sum := b.BoundSum(kind == InstrumentKindCounter)
+					sum := builder.BoundSum(kind == InstrumentKindCounter)
 					return streamAggregation[N]{
 						measure: sum.Measure,
 						compute: sum.ComputeAggregation,
@@ -209,7 +169,7 @@ func bindAggregators[N int64 | float64](
 					}, nil
 				}
 			}
-			return i.newStreamAggregation(b, agg, kind)
+			return i.newStreamAggregation(builder, agg, kind)
 		}
 		e := i.forEachStream(streamConfig[N]{
 			inst:              id,
@@ -218,11 +178,11 @@ func bindAggregators[N int64 | float64](
 			readerAggregation: i.readerDefaultAggregation(id.Kind),
 			newAggregation:    newAggregation,
 			yield: func(agg aggVal[N]) {
-				measures = append(measures, agg.Measure)
+				b.measures = append(b.measures, agg.Measure)
 				if agg.Bind != nil {
-					binders = append(binders, agg.Bind)
+					b.binders = append(b.binders, agg.Bind)
 				} else {
-					fallbackMeasures = append(fallbackMeasures, agg.Measure)
+					b.fallbackMeasures = append(b.fallbackMeasures, agg.Measure)
 				}
 			},
 		})
@@ -230,7 +190,7 @@ func bindAggregators[N int64 | float64](
 			err = errors.Join(err, e)
 		}
 	}
-	return measures, binders, fallbackMeasures, err
+	return b, err
 }
 
 type bindableAdd[N int64 | float64] struct {
