@@ -155,6 +155,8 @@ type Reader interface {
 - `ManualReader` supports on-demand collection in tests and custom pull pipelines, omits `ForceFlush`, and shuts down its attached producers on `Shutdown`.
 - `PeriodicReader` runs a single background goroutine ticking on `WithInterval` (default `60s`) with per-cycle `WithTimeout` (default `30s`), deferring default `OTEL_PROFILES_EXPORT_INTERVAL` and `OTEL_PROFILES_EXPORT_TIMEOUT` parsing until those environment variables are formalized upstream. Its `ForceFlush` method triggers an immediate collect-and-export cycle and resets the ticker. `Shutdown` stops the loop, runs one final collect-and-export cycle, shuts down reader-attached producers, and shuts down the `Exporter`.
 
+Calling `PeriodicReader.Collect` directly gathers profiles into `rp` without exporting them (matching `sdk/metric.PeriodicReader.Collect`). Even with a single reader and producer, a direct `Collect` call advances stateful producer intervals such as allocation deltas and CPU windows, so the next scheduled export or `ForceFlush` will not include that interval. Call `ForceFlush` instead when you want immediate collection and export.
+
 ## Exporter and OTLP transport
 
 ```go
