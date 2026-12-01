@@ -169,7 +169,7 @@ type Exporter interface {
 }
 ```
 
-Implementations must honor `ctx` cancellation and deadlines and must not retain `rp` after `Export` returns.
+Implementations must honor `ctx` cancellation and deadlines, must not retain `rp` after `Export` returns, and are responsible for enforcing outbound request size limits.
 
 Both `otlpprofilehttp` and `otlpprofilegrpc` generate their `internal/transform` package from a single shared `gotmpl` template (`internal/shared/otlp/otlpprofile/transform/profile.go.tmpl`), parameterized by `protoRoot` (`go.opentelemetry.io/proto/slim/otlp` for HTTP and `go.opentelemetry.io/proto/otlp` for gRPC):
 
@@ -178,6 +178,15 @@ Both `otlpprofilehttp` and `otlpprofilegrpc` generate their `internal/transform`
 - `otlpprofilegrpc` sends `otlp-profiles-development-version: 1` gRPC metadata and supports TLS/mTLS, gzip, `RetryInfo` throttling, partial-success reporting, and the same 64 MiB default max request size.
 - As an explicit exception to deferring unformalized `OTEL_PROFILES_*` SDK variables, both OTLP exporters read `OTEL_EXPORTER_OTLP_PROFILES_*` with fallback to `OTEL_EXPORTER_OTLP_*` from `v0.0.0`, following the uniform `OTEL_EXPORTER_OTLP_<SIGNAL>_*` convention used by all OTLP exporters in this repository. Signal-selection variables such as `OTEL_PROFILES_EXPORTER` are out of scope for `sdk/profile`, matching `sdk/trace`, `sdk/metric`, and `sdk/log` (exporter selection by environment variable belongs in auto-configuration modules such as `autoexport`).
 - Both OTLP exporters include `internal/observ` self-observability metrics from `v0.0.0`, gated behind `OTEL_GO_X_OBSERVABILITY` to match the other OTLP exporters.
+
+## Limits
+
+To bound memory and payload sizes against high-cardinality labels, dynamic binary mappings, or oversized inputs without corrupting call stacks:
+
+- pprof decoding (`sdk/profile/internal/pprof`): caps decompressed pprof payloads at `64 MiB` (`1 MiB` max pooled decompression buffer), caps `BuildIDCache` at `256` entries (clearing on overflow), and skips ELF `SHT_NOTE` sections larger than `64 KiB`.
+- Attributes (SDK collection boundary): caps profile-level and sample-level attributes at `128` and nested map/slice attribute depth at `64` (matching `sdk/trace` and `sdk/log` defaults). Excess profile attributes increment `Profile.DroppedAttributesCount`; excess sample attributes are dropped silently because OTLP `Sample` has no dropped-attribute counter. Configurable attribute limits can follow once standardized upstream.
+- Samples and locations: `sdk/profile` does not enforce separate per-profile sample or location counts, because silently truncating locations breaks stack traces and dropping tail samples skews profile proportions. Instead, the `64 MiB` pprof decompression cap bounds decoded `RuntimeProducer` output, and exporters bound serialized request sizes.
+- Exporters: implementations must enforce request size bounds. Both `otlpprofilehttp` and `otlpprofilegrpc` default to a `64 MiB` max serialized request size (checked via `proto.Size` before sending), and `otlpprofilehttp` caps decompressed responses at `4 MiB`.
 
 ## Trace context correlation
 
