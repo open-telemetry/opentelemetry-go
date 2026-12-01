@@ -68,8 +68,8 @@ Instrument names should ...
 
   - Not be empty.
   - Have an ASCII letter as their first character.
-  - Have any character after the first be an ASCII letter, ASCII digit, ‘_’, ‘.’,
-    ‘-’, or ‘/’.
+  - Have every character after the first be an ASCII letter, ASCII digit,
+    ‘_’, ‘.’, ‘-’, or ‘/’.
   - Have a maximum length of 255 characters.
 
 To ensure compatibility with observability platforms, all instruments created
