@@ -5,6 +5,7 @@ go 1.26.0
 require (
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/otel v1.47.0
+	go.opentelemetry.io/otel/log/global v1.48.0
 )
 
 require (
@@ -22,3 +23,5 @@ replace go.opentelemetry.io/otel/metric => ../metric
 replace go.opentelemetry.io/otel => ../
 
 replace go.opentelemetry.io/otel/trace => ../trace
+
+replace go.opentelemetry.io/otel/log/global => ./global
