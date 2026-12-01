@@ -27,16 +27,27 @@ type atomicCounter[N int64 | float64] struct {
 	nInt atomic.Int64
 }
 
-// load returns the current value. The caller must ensure all calls to add have
-// returned prior to calling load.
+// load returns the current value. It is safe to call concurrently with add.
+//
+// For a float64 counter the integer and fractional portions live in separate
+// words, so a single pass over them could pair portions that were read at
+// different times and report a total that was never recorded. load instead
+// reads both words twice and retries until neither changed, which means the
+// pair it returns was in place together when the second read of the words
+// started. Adds are never blocked by load.
 func (n *atomicCounter[N]) load() (value N) {
 	switch any(value).(type) {
 	case int64:
 		value = N(n.nInt.Load())
 	case float64:
-		fval := math.Float64frombits(n.nFloatBits.Load())
-		ival := n.nInt.Load()
-		value = N(fval + float64(ival))
+		for {
+			ival := n.nInt.Load()
+			fbits := n.nFloatBits.Load()
+			if ival == n.nInt.Load() && fbits == n.nFloatBits.Load() {
+				value = N(math.Float64frombits(fbits) + float64(ival))
+				break
+			}
+		}
 	default:
 		panic("unsupported type")
 	}
