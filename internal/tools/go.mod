@@ -12,7 +12,7 @@ require (
 	go.opentelemetry.io/build-tools/gotmpl v0.31.0
 	go.opentelemetry.io/build-tools/multimod v0.31.0
 	golang.org/x/exp v0.0.0-20261128033645-f63ec7c7eed0
-	golang.org/x/tools v0.53.1-0.20261129163654-9aeae957707f
+	golang.org/x/tools v0.53.1-0.20261130225650-ddc11b0ffe2a
 	golang.org/x/vuln v1.10.0
 )
 
