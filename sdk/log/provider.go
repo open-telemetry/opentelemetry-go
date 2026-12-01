@@ -167,6 +167,13 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 		return l
 	}
 
+	// Float64 slice attributes containing NaN can make a scope unequal to
+	// itself. Skip caching it because lookup and deletion would always miss.
+	// See https://github.com/open-telemetry/opentelemetry-go/issues/9643.
+	if scope != scope { //nolint:gocritic,revive // This comparison can be true for NaN.
+		return newLogger(p, scope)
+	}
+
 	if p.loggers == nil {
 		// Initialize the cache lazily so the zero-value provider can create loggers.
 		p.loggers = make(map[instrumentation.Scope]weak.Pointer[logger])

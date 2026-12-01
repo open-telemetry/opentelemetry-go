@@ -6,6 +6,7 @@ package log
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"strconv"
 	"sync"
@@ -650,6 +651,28 @@ func TestLoggerProviderLogger(t *testing.T) {
 		l := p.Logger("scope")
 		require.NotNil(t, l)
 		require.Same(t, l, p.Logger("scope"))
+	})
+
+	t.Run("UncacheableScope", func(t *testing.T) {
+		proc := newProcessor("test")
+		p := NewLoggerProvider(WithProcessor(proc))
+		// A NaN in a float64 slice makes the scope compare unequal to itself.
+		// See https://github.com/open-telemetry/opentelemetry-go/issues/9643.
+		opt := log.WithInstrumentationAttributes(attribute.Float64Slice("measurements", []float64{math.NaN()}))
+		for range 2 {
+			p.Logger("scope", opt).Emit(t.Context(), log.Record{})
+		}
+		require.Len(t, proc.records, 2)
+		for _, record := range proc.records {
+			scope := record.InstrumentationScope()
+			require.Equal(t, "scope", scope.Name)
+			value, ok := scope.Attributes.Value("measurements")
+			require.True(t, ok)
+			measurements := value.AsFloat64Slice()
+			require.Len(t, measurements, 1)
+			require.True(t, math.IsNaN(measurements[0]))
+		}
+		require.Empty(t, p.loggers)
 	})
 
 	t.Run("SameLoggers", func(t *testing.T) {
