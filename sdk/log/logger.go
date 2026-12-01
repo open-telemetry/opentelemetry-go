@@ -168,17 +168,19 @@ func (l *logger) newRecord(ctx context.Context, r log.Record) Record {
 	// one at a time makes de-duplication index every attribute already
 	// added, which is quadratic in the number of attributes.
 	var hasExceptionMessage, hasExceptionType bool
-	retained := r.AttributesLen()
-	if newRecord.hasAttributeCountLimit() {
-		retained = min(retained, newRecord.attributeCountLimit)
-	}
-	if retained <= attributesBufferSize {
-		var stack [attributesBufferSize]attribute.KeyValue
-		_, hasExceptionMessage, hasExceptionType = addRecordAttrs(&newRecord, &r, stack[:0])
-	} else {
-		buf := getUnique()
-		*buf, hasExceptionMessage, hasExceptionType = addRecordAttrs(&newRecord, &r, *buf)
-		putUnique(buf)
+	if r.AttributesLen() > 0 {
+		retained := r.AttributesLen()
+		if newRecord.hasAttributeCountLimit() {
+			retained = min(retained, newRecord.attributeCountLimit)
+		}
+		if retained <= attributesBufferSize {
+			var stack [attributesBufferSize]attribute.KeyValue
+			_, hasExceptionMessage, hasExceptionType = addRecordAttrs(&newRecord, &r, stack[:0])
+		} else {
+			buf := getUnique()
+			*buf, hasExceptionMessage, hasExceptionType = addRecordAttrs(&newRecord, &r, *buf)
+			putUnique(buf)
+		}
 	}
 
 	// Avoid inspecting the error for attributes when the caller has

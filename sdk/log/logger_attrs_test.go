@@ -297,6 +297,21 @@ func BenchmarkLoggerEmitAttributes(b *testing.B) {
 	}
 }
 
+// BenchmarkLoggerEmitNoAttributes emits a record without attributes, which
+// must not pay for the attribute de-duplication scratch space.
+func BenchmarkLoggerEmitNoAttributes(b *testing.B) {
+	discard := newProcessor("discard")
+	discard.onEmitFunc = func(context.Context, *Record) error { return nil }
+	logger := NewLoggerProvider(WithProcessor(discard)).Logger(b.Name())
+	record := apiRecord()
+
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		logger.Emit(ctx, record)
+	}
+}
+
 // BenchmarkLoggerEmitAttributesFewRetained emits records with many attributes
 // of which few are retained. The scratch space used should depend on the
 // retained attributes, not the input.
