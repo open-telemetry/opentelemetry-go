@@ -19,9 +19,10 @@ type containerIDProvider func() (string, error)
 var (
 	containerID containerIDProvider = getContainerIDFromCGroup
 	// Container runtimes name cgroups with the full 64 hex character
-	// container ID. Matching shorter hex strings would report identifiers
-	// such as the systemd session number in "session-2.scope" as the
-	// container ID on hosts that are not containers.
+	// container ID, so only that form is matched. Shorter hex strings, such as
+	// the session number in "session-2.scope", are not container IDs.
+	// Semantic conventions allow abbreviated IDs, but those never appear in
+	// cgroup paths.
 	cgroupContainerIDRe = regexp.MustCompile(`^.*/(?:.*[-:])?([0-9a-f]{64})(?:\.|\s*$)`)
 )
 
