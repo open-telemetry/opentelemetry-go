@@ -752,6 +752,43 @@ func TestLoggerProviderReleasesLoggers(t *testing.T) {
 	require.Equal(t, "scope", proc.records[0].InstrumentationScope().Name)
 }
 
+func TestLoggerProviderSweepRebuildsBelowQuarterOccupancy(t *testing.T) {
+	const peak = 64
+	p := NewLoggerProvider()
+	p.loggersMu.Lock()
+	defer p.loggersMu.Unlock()
+
+	live := newLogger(p, instrumentation.Scope{Name: "live"})
+	ptr := weak.Make(live)
+	original := make(map[instrumentation.Scope]weak.Pointer[logger], peak)
+	var scopes [peak]instrumentation.Scope
+	for i := range scopes {
+		scopes[i].Name = strconv.Itoa(i)
+		original[scopes[i]] = ptr
+	}
+	p.loggers = original
+
+	// Changes made through the original map reach the cache until it rebuilds.
+	previous := peak
+	for _, remaining := range []int{peak - 1, peak / 4, peak/4 - 1} {
+		for _, scope := range scopes[remaining:previous] {
+			original[scope] = weak.Pointer[logger]{}
+		}
+		p.sweepLoggers()
+		require.Len(t, p.loggers, remaining, "cache size after sweeping")
+		previous = remaining
+	}
+	delete(original, scopes[0])
+	require.Same(t, live, p.loggers[scopes[0]].Value())
+
+	// The rebuilt cache starts with a new peak size.
+	rebuilt := p.loggers
+	p.sweepLoggers()
+	delete(rebuilt, scopes[0])
+	require.NotContains(t, p.loggers, scopes[0])
+	runtime.KeepAlive(live)
+}
+
 func TestLoggerProviderShutdown(t *testing.T) {
 	t.Run("Once", func(t *testing.T) {
 		proc := newProcessor("")
