@@ -1372,11 +1372,12 @@ func testExpoHistConcurrentSafeEdgeCases[N int64 | float64](temporality metricda
 
 			ctx := t.Context()
 			const numGoroutines = 10
-			const numCycles = 2
+			const numCycles = 3
 			// Step outward from the center bins (shifts 4, 5, 3, 6, 2, 7, 1, 8, 0, 9 -> bins 3, 4, 2, 5, 1, 6, 0, 7, -1, 8)
 			// so bounds expand incrementally across power-of-2 capacity thresholds (1 -> 2 -> 4 -> 8 -> 16).
-			// Running a second cycle after comp() exercises tryRecord's length == 0 CAS path and in-capacity CAS
-			// expansion on pre-warmed counts after delta.reset() (clear()).
+			// Running three cycles exercises tryRecord's length == 0 CAS path and in-capacity CAS expansion on
+			// pre-warmed cumulative counts after delta.reset() (clear()): cycle 1 warms points[0], cycle 2 warms
+			// points[1], and cycle 3 reuses the cleared points[0] buffer.
 			order := [10]int{4, 5, 3, 6, 2, 7, 1, 8, 0, 9}
 			dest := new(metricdata.Aggregation)
 
