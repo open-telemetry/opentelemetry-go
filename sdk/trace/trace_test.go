@@ -1312,6 +1312,80 @@ func TestRecordErrorAllowsReentrantErrorFormatting(t *testing.T) {
 	}
 }
 
+type ptrRecvError struct{ msg string }
+
+func (e *ptrRecvError) Error() string { return e.msg }
+
+type valueRecvError struct{}
+
+func (valueRecvError) Error() string { return "boom" }
+
+type nilSafeError struct{}
+
+func (*nilSafeError) Error() string { return "nil-safe" }
+
+type panicError struct{}
+
+func (panicError) Error() string { panic("boom") }
+
+func TestRecordErrorTypedNil(t *testing.T) {
+	const pkg = "*trace."
+	testcases := []struct {
+		name string
+		err  error
+		want []attribute.KeyValue
+	}{
+		{
+			name: "pointer receiver Error",
+			err:  (*ptrRecvError)(nil),
+			want: []attribute.KeyValue{semconv.ExceptionType(pkg + "ptrRecvError")},
+		},
+		{
+			name: "value receiver Error",
+			err:  (*valueRecvError)(nil),
+			want: []attribute.KeyValue{semconv.ExceptionType(pkg + "valueRecvError")},
+		},
+		{
+			name: "nil-safe Error",
+			err:  (*nilSafeError)(nil),
+			want: []attribute.KeyValue{
+				semconv.ExceptionType(pkg + "nilSafeError"),
+				semconv.ExceptionMessage("nil-safe"),
+			},
+		},
+		{
+			name: "empty message",
+			err:  &ptrRecvError{},
+			want: []attribute.KeyValue{
+				semconv.ExceptionType(pkg + "ptrRecvError"),
+				semconv.ExceptionMessage(""),
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			te := NewTestExporter()
+			tp := NewTracerProvider(WithSyncer(te), WithResource(resource.Empty()))
+			_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+
+			require.NotPanics(t, func() { span.RecordError(tc.err) })
+			span.End()
+
+			got := te.Spans()
+			require.Len(t, got, 1)
+			require.Len(t, got[0].events, 1)
+			assert.Equal(t, tc.want, got[0].events[0].Attributes)
+		})
+	}
+
+	t.Run("other panics propagate", func(t *testing.T) {
+		tp := NewTracerProvider()
+		_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+		assert.PanicsWithValue(t, "boom", func() { span.RecordError(panicError{}) })
+	})
+}
+
 func TestRecordErrorAfterEnd(t *testing.T) {
 	te := NewTestExporter()
 	tp := NewTracerProvider(WithSyncer(te), WithResource(resource.Empty()))

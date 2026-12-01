@@ -498,10 +498,15 @@ func (s *recordingSpan) RecordError(err error, opts ...trace.EventOption) {
 		return
 	}
 
-	opts = append(opts, trace.WithAttributes(
+	msg, ok := errorMessage(err)
+	attrs := []attribute.KeyValue{
 		semconv.ExceptionType(typeStr(err)),
-		semconv.ExceptionMessage(err.Error()),
-	))
+		semconv.ExceptionMessage(msg),
+	}
+	if !ok {
+		attrs = attrs[:1]
+	}
+	opts = append(opts, trace.WithAttributes(attrs...))
 
 	c := trace.NewEventConfig(opts...)
 	if c.StackTrace() {
@@ -511,6 +516,19 @@ func (s *recordingSpan) RecordError(err error, opts ...trace.EventOption) {
 	}
 
 	s.AddEvent(semconv.ExceptionEventName, opts...)
+}
+
+// errorMessage returns the result of err.Error(). If it panics and err is a
+// typed nil pointer, ok is false. Other panics are propagated.
+func errorMessage(err error) (msg string, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if v := reflect.ValueOf(err); v.Kind() != reflect.Pointer || !v.IsNil() {
+				panic(r)
+			}
+		}
+	}()
+	return err.Error(), true
 }
 
 func typeStr(i any) string {
