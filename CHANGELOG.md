@@ -34,6 +34,9 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Changed
 
+- Move `go.opentelemetry.io/otel/log/global` from the Logs API to a deprecated compatibility module with a single planned release, v1.48.0.
+  To keep using the existing import, run `go mod tidy` after upgrading the Logs API to record the compatibility module and its checksums.
+  To migrate, use `Logger`, `GetLoggerProvider`, and `SetLoggerProvider` from `go.opentelemetry.io/otel`. (#9639)
 - Rename `rpc.response.status_code` to `rpc.status_code` in experimental self-observability metrics emitted by
   `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc`,
   `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`, and
