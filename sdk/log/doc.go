@@ -35,6 +35,10 @@ the experimental features.
 See [go.opentelemetry.io/otel/log] for more information about
 the OpenTelemetry Logs API.
 
+Use this SDK with the Log API to bridge an existing logging library to
+OpenTelemetry. Available log bridges are listed in the
+[OpenTelemetry registry](https://opentelemetry.io/ecosystem/registry/?language=go&component=log-bridge).
+
 # Environment Variables
 
 The following environment variables can be used for configuration.
