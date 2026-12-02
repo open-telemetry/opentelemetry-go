@@ -247,9 +247,9 @@ func TestMaxElapsedTime(t *testing.T) {
 }
 
 func TestMaxElapsedTimeIncludesBackoff(t *testing.T) {
-	// The backoff delay is greater than the throttle delay (zero) and does not
-	// fit in the remaining retry budget. The retry must be abandoned before
-	// waiting instead of waiting past MaxElapsedTime and retrying.
+	// Throttle is zero, so the backoff alone determines the delay. It doesn't
+	// fit in the remaining budget, so the retry must be abandoned before
+	// waiting instead of waiting past `MaxElapsedTime` and retrying.
 	waitErr := errors.New("wait should not be called")
 	origWait := waitFunc
 	waitFunc = func(context.Context, time.Duration) error { return waitErr }
