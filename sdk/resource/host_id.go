@@ -32,15 +32,20 @@ type hostIDReaderBSD struct {
 }
 
 // read attempts to read the machine-id from /etc/hostid.
+// Empty files and empty command output are treated as not found.
 // If not found it will execute: /bin/kenv -q smbios.system.uuid.
 // If neither location yields an id an error will be returned.
 func (r *hostIDReaderBSD) read() (string, error) {
 	if result, err := r.readFile("/etc/hostid"); err == nil {
-		return strings.TrimSpace(result), nil
+		if id := strings.TrimSpace(result); id != "" {
+			return id, nil
+		}
 	}
 
 	if result, err := r.execCommand("/bin/kenv", "-q", "smbios.system.uuid"); err == nil {
-		return strings.TrimSpace(result), nil
+		if id := strings.TrimSpace(result); id != "" {
+			return id, nil
+		}
 	}
 
 	return "", errors.New("host id not found in: /etc/hostid or /bin/kenv")
@@ -78,15 +83,19 @@ type hostIDReaderLinux struct {
 }
 
 // read attempts to read the machine-id from /etc/machine-id followed by
-// /var/lib/dbus/machine-id. If neither location yields an ID an error will
-// be returned.
+// /var/lib/dbus/machine-id. Empty files are treated as not found. If neither
+// location yields an ID an error will be returned.
 func (r *hostIDReaderLinux) read() (string, error) {
 	if result, err := r.readFile("/etc/machine-id"); err == nil {
-		return strings.TrimSpace(result), nil
+		if id := strings.TrimSpace(result); id != "" {
+			return id, nil
+		}
 	}
 
 	if result, err := r.readFile("/var/lib/dbus/machine-id"); err == nil {
-		return strings.TrimSpace(result), nil
+		if id := strings.TrimSpace(result); id != "" {
+			return id, nil
+		}
 	}
 
 	return "", errors.New("host id not found in: /etc/machine-id or /var/lib/dbus/machine-id")

@@ -74,6 +74,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
+- Fall back to the next location when `/etc/machine-id`, `/var/lib/dbus/machine-id`, `/etc/hostid` or the `kenv` output is empty in `go.opentelemetry.io/otel/sdk/resource`, instead of reporting an empty `host.id`. (#9687)
 - Combine multiple `tracestate` header values via `ValuesGetter` in `TraceContext.Extract` in `go.opentelemetry.io/otel/propagation`. (#9581)
 - Ignore optional whitespace-only list-members when parsing `tracestate` headers in `ParseTraceState` in `go.opentelemetry.io/otel/trace`. (#9582)
 - Percent-encoded whitespace in `OTEL_EXPORTER_OTLP_*_HEADERS` environment values is now preserved by the `convHeaders` functions in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. (#9253)
