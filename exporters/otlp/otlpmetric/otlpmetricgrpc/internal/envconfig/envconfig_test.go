@@ -11,10 +11,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+	"go.opentelemetry.io/otel/internal/global"
 )
 
 const WeakKey = `
@@ -488,6 +491,20 @@ func TestWithTLSConfig(t *testing.T) {
 	assert.Equal(t, pool.Subjects(), option.TestTLS.RootCAs.Subjects())
 }
 
+// recordGlobalLogs captures the messages reported through the global logger for the duration of
+// the test.
+func recordGlobalLogs(t *testing.T) *strings.Builder {
+	t.Helper()
+	var output strings.Builder
+	previous := global.GetLogger()
+	global.SetLogger(funcr.New(func(_, message string) {
+		output.WriteString(message)
+		output.WriteByte('\n')
+	}, funcr.Options{Verbosity: 1}))
+	t.Cleanup(func() { global.SetLogger(previous) })
+	return &output
+}
+
 func TestWithClientCert(t *testing.T) {
 	cert, err := tls.X509KeyPair([]byte(WeakCertificate), []byte(WeakKey))
 	assert.NoError(t, err)
@@ -508,6 +525,8 @@ func TestWithClientCert(t *testing.T) {
 			ReadFile: readFile,
 		}
 	}
+
+	logs := recordGlobalLogs(t)
 
 	var option testOption
 	apply := func(r EnvOptionsReader) *tls.Config {
@@ -569,17 +588,25 @@ func TestWithClientCert(t *testing.T) {
 		assert.Equal(t, cert, cfg.Certificates[0])
 	}
 
-	// Only a client certificate is configured: nothing is applied.
+	// Only a client certificate is configured: nothing is applied and the incomplete
+	// configuration is reported.
 	cfg = apply(newReader(map[string]string{
 		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
 	}, weakFiles))
 	assert.Nil(t, cfg)
+	assert.Contains(t, logs.String(), "incomplete mTLS configuration")
+	assert.Contains(t, logs.String(), "both a client certificate and a client key are required")
+	logs.Reset()
 
-	// Only a client key is configured: nothing is applied.
+	// Only a client key is configured: nothing is applied and the incomplete configuration is
+	// reported.
 	cfg = apply(newReader(map[string]string{
 		"METRICS_CLIENT_KEY": "/signal/tls.key",
 	}, weakFiles))
 	assert.Nil(t, cfg)
+	assert.Contains(t, logs.String(), "incomplete mTLS configuration")
+	assert.Contains(t, logs.String(), "both a client certificate and a client key are required")
+	logs.Reset()
 
 	// Mismatched cert and key files: nothing is applied.
 	cfg = apply(newReader(map[string]string{
@@ -587,6 +614,7 @@ func TestWithClientCert(t *testing.T) {
 		"CLIENT_KEY":         "/generic/tls.crt",
 	}, weakFiles))
 	assert.Nil(t, cfg)
+	logs.Reset()
 
 	// Read failures: nothing is applied.
 	cfg = apply(newReader(map[string]string{
@@ -596,9 +624,11 @@ func TestWithClientCert(t *testing.T) {
 		return nil, errors.New("oops")
 	}))
 	assert.Nil(t, cfg)
+	logs.Reset()
 
-	// No environment variables are configured: nothing is applied.
+	// No environment variables are configured: nothing is applied and nothing is reported.
 	assert.Nil(t, apply(newReader(nil, weakFiles)))
+	assert.Empty(t, logs.String())
 }
 
 func TestWithClientCertMixedTier(t *testing.T) {
