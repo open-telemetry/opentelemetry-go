@@ -748,6 +748,23 @@ func TestTruncateString(t *testing.T) {
 			},
 		},
 
+		// A non-ASCII rune or invalid byte after an ASCII prefix, so the
+		// scan resumes after the prefix.
+		{
+			name: "ASCIIPrefixThenNonASCII",
+			groups: []group{
+				{64, strings.Repeat("a", 63) + "😊z", strings.Repeat("a", 63) + "😊"},
+				{64, strings.Repeat("a", 63) + "😊", strings.Repeat("a", 63) + "😊"},
+				{10, "abcdefghij😊", "abcdefghij"},
+				{11, "abcdefghij😊k", "abcdefghij😊"},
+				{3, "ab\xffcdef", "abc"},
+				{3, "ab\xff\xffcdef", "abc"},
+				{64, strings.Repeat("a", 70) + "\xff" + "b", strings.Repeat("a", 64)},
+				{64, "\xff" + strings.Repeat("a", 65), strings.Repeat("a", 64)},
+				{64, strings.Repeat("a", 20) + "\xff" + strings.Repeat("a", 60), strings.Repeat("a", 64)},
+			},
+		},
+
 		// Edge case: truncation happens with ASCII characters only
 		{
 			name: "ASCIIOnly",
@@ -1141,10 +1158,19 @@ func BenchmarkTruncateStringSlice(b *testing.B) {
 		}{
 			{name: "Fitting", size: limit},
 			{name: "NearLimit", size: limit + 1},
+			{name: "Mixed", size: -1},
+			{name: "Invalid", size: -2},
 		} {
 			inputs := make([]string, n)
 			for i := range inputs {
-				inputs[i] = strings.Repeat("a", tc.size)
+				switch tc.size {
+				case -1:
+					inputs[i] = strings.Repeat("a", limit-1) + "😊z"
+				case -2:
+					inputs[i] = "\xff" + strings.Repeat("a", limit+1)
+				default:
+					inputs[i] = strings.Repeat("a", tc.size)
+				}
 			}
 			value := attribute.StringSliceValue(inputs)
 			b.Run(fmt.Sprintf("%d/%s", n, tc.name), func(b *testing.B) {

@@ -454,20 +454,23 @@ func truncateShared(limit int, s string) (string, bool) {
 	i := 0
 	for limit-i >= 8 {
 		if binary.LittleEndian.Uint64([]byte(s[i:i+8]))&0x8080808080808080 != 0 {
-			return truncateUTF8Shared(limit, s)
+			return truncateUTF8Shared(limit, s, i)
 		}
 		i += 8
 	}
 	for i < limit {
 		if s[i] >= utf8.RuneSelf {
-			return truncateUTF8Shared(limit, s)
+			return truncateUTF8Shared(limit, s, i)
 		}
 		i++
 	}
 	return s[:limit], true
 }
 
-func truncateUTF8Shared(limit int, s string) (string, bool) {
+// truncateUTF8Shared handles strings that truncateShared could not truncate on
+// the ASCII fast path. The caller guarantees that s[:ascii] is all ASCII, so
+// scanning resumes at ascii with ascii characters already counted.
+func truncateUTF8Shared(limit int, s string, ascii int) (string, bool) {
 	// This prioritizes performance in the following order based on the most
 	// common expected use cases.
 	//
@@ -481,8 +484,9 @@ func truncateUTF8Shared(limit int, s string) (string, bool) {
 
 	// Optimistically, assume all valid UTF-8.
 	var b strings.Builder
-	count := 0
-	for i, c := range s {
+	count := ascii
+	for off, c := range s[ascii:] {
+		i := ascii + off
 		if c != utf8.RuneError {
 			count++
 			if count > limit {
@@ -530,12 +534,15 @@ func truncateUTF8Shared(limit int, s string) (string, bool) {
 	// count includes its runes. Skip malformed bytes without counting them
 	// while copying the remaining valid runes up to the limit.
 	for i := 0; i < len(s) && count < limit; {
-		c := s[i]
-		if c < utf8.RuneSelf {
-			// Optimization for single byte runes (common case).
-			_ = b.WriteByte(c)
-			i++
-			count++
+		if s[i] < utf8.RuneSelf {
+			// Copy a run of single byte runes (common case) at once.
+			j := i + 1
+			for j < len(s) && s[j] < utf8.RuneSelf && count+(j-i) < limit {
+				j++
+			}
+			_, _ = b.WriteString(s[i:j])
+			count += j - i
+			i = j
 			continue
 		}
 
