@@ -74,6 +74,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
+- Keep a data point attribute instead of dropping the metric when it shares its name with a resource attribute added by `WithResourceAsConstantLabels` in `go.opentelemetry.io/otel/exporters/prometheus`. (#9673)
 - Ignore optional whitespace-only list-members when parsing `tracestate` headers in `ParseTraceState` in `go.opentelemetry.io/otel/trace`. (#9582)
 - Percent-encoded whitespace in `OTEL_EXPORTER_OTLP_*_HEADERS` environment values is now preserved by the `convHeaders` functions in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. (#9253)
 - Record `otel.sdk.processor.log.processed` with `error.type="queue_full"` synchronously when `BatchProcessor.OnEmit` drops a log record due to a full queue in `go.opentelemetry.io/otel/sdk/log`. (#9524)

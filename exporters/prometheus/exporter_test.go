@@ -1711,6 +1711,72 @@ func TestCollectorWithResourceAsConstantLabelsConcurrentSafe(t *testing.T) {
 	wg.Wait()
 }
 
+func TestDataPointAttributeOverridesResourceConstantLabel(t *testing.T) {
+	// A data point attribute that shares its name with a resource attribute
+	// promoted to a constant label must not make Prometheus reject the metric.
+	tests := []struct {
+		name     string
+		strategy otlptranslator.TranslationStrategyOption
+		extra    int
+		hostKey  string
+		svcKey   string
+	}{
+		{"escaped", otlptranslator.UnderscoreEscapingWithSuffixes, 0, "host_name", "service_name"},
+		{"utf8", otlptranslator.NoUTF8EscapingWithSuffixes, 0, "host.name", "service.name"},
+		{
+			"many attributes",
+			otlptranslator.UnderscoreEscapingWithSuffixes,
+			maxLinearScanAttrs + 1,
+			"host_name",
+			"service_name",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			registry := prometheus.NewRegistry()
+			exporter, err := New(
+				WithRegisterer(registry),
+				WithTranslationStrategy(tt.strategy),
+				WithoutScopeInfo(),
+				WithoutTargetInfo(),
+				WithResourceAsConstantLabels(attribute.NewAllowKeysFilter("host.name", "service.name")),
+			)
+			require.NoError(t, err)
+
+			res := resource.NewSchemaless(
+				attribute.String("host.name", "resource-host"),
+				attribute.String("service.name", "checkout"),
+			)
+			provider := metric.NewMeterProvider(metric.WithReader(exporter), metric.WithResource(res))
+			t.Cleanup(func() {
+				assert.NoError(t, provider.Shutdown(ctx))
+			})
+
+			attrs := []attribute.KeyValue{attribute.String("host.name", "point-host")}
+			for i := range tt.extra {
+				attrs = append(attrs, attribute.Int(fmt.Sprintf("attr%03d", i), i))
+			}
+			cnt, err := provider.Meter("testmeter").Int64Counter("foo")
+			require.NoError(t, err)
+			cnt.Add(ctx, 1, otelmetric.WithAttributes(attrs...))
+
+			families, err := registry.Gather()
+			require.NoError(t, err)
+			require.Len(t, families, 1)
+			require.Len(t, families[0].GetMetric(), 1)
+
+			labels := make(map[string]string)
+			for _, l := range families[0].GetMetric()[0].GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			assert.Equal(t, "point-host", labels[tt.hostKey])
+			assert.Equal(t, "checkout", labels[tt.svcKey])
+			assert.Len(t, labels, len(attrs)+1)
+		})
+	}
+}
+
 func TestShutdownExporter(t *testing.T) {
 	var handledError error
 	eh := otel.ErrorHandlerFunc(func(e error) { handledError = errors.Join(handledError, e) })
