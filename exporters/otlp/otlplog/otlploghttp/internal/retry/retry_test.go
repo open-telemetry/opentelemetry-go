@@ -273,6 +273,33 @@ func TestMaxElapsedTimeIncludesBackoff(t *testing.T) {
 	assert.Equal(t, 1, count)
 }
 
+func TestMaxElapsedTimeIncludesThrottle(t *testing.T) {
+	// The backoff fits in the remaining budget, but the larger throttle does
+	// not. The delay is max(throttle, backoff), so the retry must be abandoned
+	// before waiting instead of waiting past `MaxElapsedTime` and retrying.
+	waitErr := errors.New("wait should not be called")
+	origWait := waitFunc
+	waitFunc = func(context.Context, time.Duration) error { return waitErr }
+	t.Cleanup(func() { waitFunc = origWait })
+
+	reqFunc := Config{
+		Enabled:         true,
+		InitialInterval: time.Millisecond,
+		MaxInterval:     time.Millisecond,
+		MaxElapsedTime:  10 * time.Millisecond,
+	}.RequestFunc(func(error) (bool, time.Duration) { return true, time.Second })
+
+	count := 0
+	err := reqFunc(t.Context(), func(context.Context) error {
+		count++
+		return assert.AnError
+	})
+
+	assert.ErrorContains(t, err, "max retry time would elapse")
+	assert.NotErrorIs(t, err, waitErr)
+	assert.Equal(t, 1, count)
+}
+
 func TestMaxElapsedTimeAllowsBackoffWithinBudget(t *testing.T) {
 	// A backoff delay that fits in the retry budget must still be waited for
 	// and the request retried.
