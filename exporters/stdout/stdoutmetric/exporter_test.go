@@ -201,6 +201,61 @@ func TestWithoutTimestampsDoesNotMutateInput(t *testing.T) {
 	assert.Equal(t, end, got.Time)
 }
 
+func TestWithoutTimestampsExponentialHistogram(t *testing.T) {
+	start := time.Unix(1, 0).UTC()
+	end := time.Unix(2, 0).UTC()
+	rm := &metricdata.ResourceMetrics{
+		ScopeMetrics: []metricdata.ScopeMetrics{{
+			Metrics: []metricdata.Metrics{{
+				Name: "latency",
+				Data: metricdata.ExponentialHistogram[float64]{
+					Temporality: metricdata.CumulativeTemporality,
+					DataPoints: []metricdata.ExponentialHistogramDataPoint[float64]{{
+						StartTime:      start,
+						Time:           end,
+						Count:          3,
+						Sum:            6,
+						Scale:          2,
+						ZeroCount:      1,
+						PositiveBucket: metricdata.ExponentialBucket{Offset: 1, Counts: []uint64{2}},
+					}},
+				},
+			}},
+		}},
+	}
+
+	var b bytes.Buffer
+	exp, err := stdoutmetric.New(
+		stdoutmetric.WithWriter(&b),
+		stdoutmetric.WithoutTimestamps(),
+	)
+	require.NoError(t, err)
+	require.NoError(t, exp.Export(t.Context(), rm))
+
+	var got struct {
+		ScopeMetrics []struct {
+			Metrics []struct {
+				Data struct {
+					DataPoints []map[string]any
+				}
+			}
+		}
+	}
+	require.NoError(t, json.Unmarshal(b.Bytes(), &got))
+	dp := got.ScopeMetrics[0].Metrics[0].Data.DataPoints[0]
+	assert.Equal(t, "0001-01-01T00:00:00Z", dp["StartTime"])
+	assert.Equal(t, "0001-01-01T00:00:00Z", dp["Time"])
+	assert.EqualValues(t, 3, dp["Count"])
+	assert.EqualValues(t, 6, dp["Sum"])
+	assert.EqualValues(t, 2, dp["Scale"])
+	assert.EqualValues(t, 1, dp["ZeroCount"])
+
+	// The input must be left untouched.
+	in := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.ExponentialHistogram[float64]).DataPoints[0]
+	assert.Equal(t, start, in.StartTime)
+	assert.Equal(t, end, in.Time)
+}
+
 func TestExporterNilWriterPreservesWriter(t *testing.T) {
 	var buf bytes.Buffer
 	exp, err := stdoutmetric.New(stdoutmetric.WithWriter(&buf), stdoutmetric.WithWriter(nil))

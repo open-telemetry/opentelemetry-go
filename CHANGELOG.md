@@ -74,6 +74,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
+- Redact the timestamps of exponential histogram data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - Combine multiple `tracestate` header values via `ValuesGetter` in `TraceContext.Extract` in `go.opentelemetry.io/otel/propagation`. (#9581)
 - Ignore optional whitespace-only list-members when parsing `tracestate` headers in `ParseTraceState` in `go.opentelemetry.io/otel/trace`. (#9582)
 - Percent-encoded whitespace in `OTEL_EXPORTER_OTLP_*_HEADERS` environment values is now preserved by the `convHeaders` functions in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. (#9253)
