@@ -188,6 +188,24 @@ func TestHashKVs(t *testing.T) {
 	}
 }
 
+func TestHashFloat64SliceCompatibility(t *testing.T) {
+	values := []float64{math.Float64frombits(0x7ff8000000000042), math.Copysign(0, -1), 0, math.Inf(1), 1.25}
+	for n := 0; n <= len(values); n++ {
+		t.Run(fmt.Sprintf("Len%d", n), func(t *testing.T) {
+			slice := values[:n]
+			want := xxhash.New().Uint64(float64SliceID).Uint64(uint64(len(slice)))
+			for _, value := range slice {
+				want = want.Float64(value)
+			}
+
+			got := hashValue(xxhash.New(), Float64SliceValue(slice)).Sum64()
+			if got != want.Sum64() {
+				t.Errorf("hash = %#x, want %#x", got, want.Sum64())
+			}
+		})
+	}
+}
+
 func TestHashValueMapOrdering(t *testing.T) {
 	tests := []struct {
 		name string

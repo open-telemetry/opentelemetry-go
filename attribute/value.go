@@ -158,7 +158,28 @@ func Float64Value(v float64) Value {
 // additional performance overhead. Prefer primitive values when
 // possible.
 func Float64SliceValue(v []float64) Value {
-	return Value{vtype: FLOAT64SLICE, slice: attribute.SliceValue(v)}
+	var bits any
+	switch len(v) {
+	case 0:
+		bits = [0]uint64{}
+	case 1:
+		bits = [1]uint64{math.Float64bits(v[0])}
+	case 2:
+		bits = [2]uint64{math.Float64bits(v[0]), math.Float64bits(v[1])}
+	case 3:
+		bits = [3]uint64{
+			math.Float64bits(v[0]),
+			math.Float64bits(v[1]),
+			math.Float64bits(v[2]),
+		}
+	default:
+		array := reflect.New(reflect.ArrayOf(len(v), reflect.TypeFor[uint64]())).Elem()
+		for i, value := range v {
+			array.Index(i).SetUint(math.Float64bits(value))
+		}
+		bits = array.Interface()
+	}
+	return Value{vtype: FLOAT64SLICE, slice: bits}
 }
 
 // StringValue returns a [Value] for a string value.
@@ -276,7 +297,30 @@ func (v Value) AsFloat64Slice() []float64 {
 }
 
 func (v Value) asFloat64Slice() []float64 {
-	return attribute.AsSlice[float64](v.slice)
+	switch bits := v.slice.(type) {
+	case [0]uint64:
+		return []float64{}
+	case [1]uint64:
+		return []float64{math.Float64frombits(bits[0])}
+	case [2]uint64:
+		return []float64{
+			math.Float64frombits(bits[0]),
+			math.Float64frombits(bits[1]),
+		}
+	case [3]uint64:
+		return []float64{
+			math.Float64frombits(bits[0]),
+			math.Float64frombits(bits[1]),
+			math.Float64frombits(bits[2]),
+		}
+	default:
+		array := reflect.ValueOf(v.slice)
+		values := make([]float64, array.Len())
+		for i := range values {
+			values[i] = math.Float64frombits(array.Index(i).Uint())
+		}
+		return values
+	}
 }
 
 // AsString returns the string value. Make sure that the Value's type
@@ -757,20 +801,20 @@ func formatFloat64(v float64) string {
 
 func formatFloat64SliceValue(v any) string {
 	switch vals := v.(type) {
-	case [0]float64:
+	case [0]uint64:
 		return "[]"
-	case [1]float64:
+	case [1]uint64:
 		return formatFloat64Slice(vals[:])
-	case [2]float64:
+	case [2]uint64:
 		return formatFloat64Slice(vals[:])
-	case [3]float64:
+	case [3]uint64:
 		return formatFloat64Slice(vals[:])
 	default:
 		return formatFloat64SliceReflect(v)
 	}
 }
 
-func formatFloat64Slice(vals []float64) string {
+func formatFloat64Slice(vals []uint64) string {
 	var b strings.Builder
 	appendFloat64Slice(&b, vals)
 	return b.String()
@@ -784,25 +828,26 @@ func formatFloat64SliceReflect(v any) string {
 
 func appendFloat64SliceValue(dst *strings.Builder, v any) {
 	switch vals := v.(type) {
-	case [0]float64:
+	case [0]uint64:
 		_, _ = dst.WriteString("[]")
-	case [1]float64:
+	case [1]uint64:
 		appendFloat64Slice(dst, vals[:])
-	case [2]float64:
+	case [2]uint64:
 		appendFloat64Slice(dst, vals[:])
-	case [3]float64:
+	case [3]uint64:
 		appendFloat64Slice(dst, vals[:])
 	default:
 		appendFloat64SliceReflect(dst, reflect.ValueOf(v))
 	}
 }
 
-func appendFloat64Slice(dst *strings.Builder, vals []float64) {
+func appendFloat64Slice(dst *strings.Builder, vals []uint64) {
 	dst.Grow(jsonArrayBracketsLen + len(vals)*(float64ArrayElemMaxLen+commaLen))
 	_ = dst.WriteByte('[')
 
 	var buf [float64ArrayElemMaxLen]byte
-	for i, val := range vals {
+	for i, bits := range vals {
+		val := math.Float64frombits(bits)
 		if i > 0 {
 			_ = dst.WriteByte(',')
 		}
@@ -832,7 +877,7 @@ func appendFloat64SliceReflect(dst *strings.Builder, rv reflect.Value) {
 		if i > 0 {
 			_ = dst.WriteByte(',')
 		}
-		val := rv.Index(i).Float()
+		val := math.Float64frombits(rv.Index(i).Uint())
 		switch {
 		case math.IsNaN(val):
 			_, _ = dst.WriteString(`"NaN"`)
