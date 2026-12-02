@@ -3382,22 +3382,86 @@ func BenchmarkTraceStart(b *testing.B) {
 	}
 }
 
-func TestSpanAddLinkCopiesAttributes(t *testing.T) {
-	tp := NewTracerProvider()
-	tr := tp.Tracer("test")
-
-	_, span := tr.Start(context.Background(), "test")
-	attrs := []attribute.KeyValue{{Key: "key", Value: attribute.StringValue("before")}}
-	span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
-	// The caller owns the slice and may reuse it after AddLink returns.
-	attrs[0] = attribute.KeyValue{Key: "key", Value: attribute.StringValue("after")}
-	span.End()
-
-	snap := span.(*recordingSpan).snapshot()
-	if len(snap.Links()) != 1 {
-		t.Fatalf("links = %d, want 1", len(snap.Links()))
+func TestSpanLinkCopiesAttributes(t *testing.T) {
+	newAttrs := func() []attribute.KeyValue {
+		return []attribute.KeyValue{
+			attribute.String("key", "before"),
+			attribute.String("other", "before"),
+		}
 	}
-	if got := snap.Links()[0].Attributes[0].Value.AsString(); got != "before" {
-		t.Errorf("recorded link attribute = %q, want %q", got, "before")
+
+	tests := []struct {
+		name        string
+		limit       int
+		record      func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span
+		wantAttrs   int
+		wantDropped int
+	}{
+		{
+			name:  "AddLink",
+			limit: -1,
+			record: func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span {
+				_, span := tr.Start(context.Background(), "test")
+				span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+				return span
+			},
+			wantAttrs: 2,
+		},
+		{
+			name:  "WithLinks",
+			limit: -1,
+			record: func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span {
+				_, span := tr.Start(
+					context.Background(), "test",
+					trace.WithLinks(trace.Link{SpanContext: sc, Attributes: attrs}),
+				)
+				return span
+			},
+			wantAttrs: 2,
+		},
+		{
+			name:  "AttributePerLinkCountLimit",
+			limit: 1,
+			record: func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span {
+				_, span := tr.Start(context.Background(), "test")
+				span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+				return span
+			},
+			wantAttrs:   1,
+			wantDropped: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+				AttributePerLinkCountLimit: tt.limit,
+				LinkCountLimit:             -1,
+			}))
+			attrs := newAttrs()
+			span := tt.record(tp.Tracer("test"), attrs)
+			// The caller owns the slice and may reuse it after the call returns.
+			for i := range attrs {
+				attrs[i] = attribute.String(string(attrs[i].Key), "after")
+			}
+			span.End()
+
+			links := span.(*recordingSpan).snapshot().Links()
+			if len(links) != 1 {
+				t.Fatalf("links = %d, want 1", len(links))
+			}
+			got := links[0]
+			if len(got.Attributes) != tt.wantAttrs {
+				t.Fatalf("attributes = %d, want %d", len(got.Attributes), tt.wantAttrs)
+			}
+			if got.DroppedAttributeCount != tt.wantDropped {
+				t.Errorf("dropped = %d, want %d", got.DroppedAttributeCount, tt.wantDropped)
+			}
+			for _, kv := range got.Attributes {
+				if v := kv.Value.AsString(); v != "before" {
+					t.Errorf("attribute %q = %q, want %q", kv.Key, v, "before")
+				}
+			}
+		})
 	}
 }
