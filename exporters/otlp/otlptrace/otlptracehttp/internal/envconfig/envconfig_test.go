@@ -589,6 +589,80 @@ func TestWithClientCert(t *testing.T) {
 		assert.Equal(t, cert, cfg.Certificates[0])
 	}
 
+	// A complete generic pair with a signal-specific certificate override: only the
+	// certificate is overridden, the key still comes from the generic tier.
+	read = nil
+	r = newReader(map[string]string{
+		"CLIENT_CERTIFICATE":         "/generic/tls.crt",
+		"CLIENT_KEY":                 "/generic/tls.key",
+		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
+	}, func(n string) ([]byte, error) {
+		read = append(read, n)
+		return weakFiles(n)
+	})
+	cfg = apply(r)
+	if assert.NotNil(t, cfg) {
+		assert.Equal(t, cert, cfg.Certificates[0])
+	}
+	assert.Equal(t, []string{"/signal/tls.crt", "/generic/tls.key"}, read)
+
+	// A complete generic pair with a signal-specific key override: only the key is
+	// overridden, the certificate still comes from the generic tier.
+	read = nil
+	r = newReader(map[string]string{
+		"CLIENT_CERTIFICATE": "/generic/tls.crt",
+		"CLIENT_KEY":         "/generic/tls.key",
+		"METRICS_CLIENT_KEY": "/signal/tls.key",
+	}, func(n string) ([]byte, error) {
+		read = append(read, n)
+		return weakFiles(n)
+	})
+	cfg = apply(r)
+	if assert.NotNil(t, cfg) {
+		assert.Equal(t, cert, cfg.Certificates[0])
+	}
+	assert.Equal(t, []string{"/generic/tls.crt", "/signal/tls.key"}, read)
+
+	// A selected signal-specific certificate override that cannot be read is reported
+	// as an error and must not fall back to the readable generic certificate.
+	read = nil
+	r = newReader(map[string]string{
+		"CLIENT_CERTIFICATE":         "/generic/tls.crt",
+		"CLIENT_KEY":                 "/generic/tls.key",
+		"METRICS_CLIENT_CERTIFICATE": "/signal/missing.crt",
+	}, func(n string) ([]byte, error) {
+		read = append(read, n)
+		if n == "/signal/missing.crt" {
+			return nil, errors.New("oops")
+		}
+		return weakFiles(n)
+	})
+	cfg = apply(r)
+	assert.Nil(t, cfg)
+	assert.Equal(t, []string{"/signal/missing.crt"}, read)
+	assert.Contains(t, logs.String(), "read tls client cert")
+	logs.Reset()
+
+	// A selected signal-specific key override that cannot be read is reported as an
+	// error and must not fall back to the readable generic key.
+	read = nil
+	r = newReader(map[string]string{
+		"CLIENT_CERTIFICATE": "/generic/tls.crt",
+		"CLIENT_KEY":         "/generic/tls.key",
+		"METRICS_CLIENT_KEY": "/signal/missing.key",
+	}, func(n string) ([]byte, error) {
+		read = append(read, n)
+		if n == "/signal/missing.key" {
+			return nil, errors.New("oops")
+		}
+		return weakFiles(n)
+	})
+	cfg = apply(r)
+	assert.Nil(t, cfg)
+	assert.Equal(t, []string{"/generic/tls.crt", "/signal/missing.key"}, read)
+	assert.Contains(t, logs.String(), "read tls client key")
+	logs.Reset()
+
 	// Only a client certificate is configured: nothing is applied and the incomplete
 	// configuration is reported.
 	cfg = apply(newReader(map[string]string{
