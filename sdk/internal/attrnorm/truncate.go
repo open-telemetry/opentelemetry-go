@@ -7,6 +7,7 @@
 package attrnorm
 
 import (
+	"encoding/binary"
 	"reflect"
 	"strings"
 	"unicode/utf8"
@@ -130,6 +131,12 @@ func truncateStrings(limit int, value attribute.Value, values []string) (attribu
 	var shared flagSet
 	size := 0
 	for i, s := range values {
+		if len(s) <= limit {
+			if truncated != nil {
+				truncated[i] = s
+			}
+			continue
+		}
 		newS, alias := truncateShared(limit, s)
 		if truncated != nil {
 			truncated[i] = newS
@@ -165,6 +172,12 @@ func truncateStringArray(limit int, value attribute.Value, values reflect.Value)
 	size := 0
 	for i := range values.Len() {
 		s := values.Index(i).String()
+		if len(s) <= limit {
+			if truncated != nil {
+				truncated[i] = s
+			}
+			continue
+		}
 		newS, alias := truncateShared(limit, s)
 		if truncated != nil {
 			truncated[i] = newS
@@ -245,14 +258,9 @@ func detachStrings(truncated []string, shared flagSet, size int) {
 	b.Grow(size)
 	for i, s := range truncated {
 		if shared.has(i) {
+			start := b.Len()
 			_, _ = b.WriteString(s)
-		}
-	}
-	buf := b.String()
-	for i, s := range truncated {
-		if shared.has(i) {
-			truncated[i] = buf[:len(s)]
-			buf = buf[len(s):]
+			truncated[i] = b.String()[start:]
 		}
 	}
 }
@@ -422,6 +430,13 @@ var stringType = reflect.TypeFor[string]()
 // If s already contains at most limit bytes, it is returned unchanged. No
 // invalid characters are removed.
 func truncate(limit int, s string) string {
+	if limit < 0 || len(s) <= limit {
+		return s
+	}
+	return truncateLong(limit, s)
+}
+
+func truncateLong(limit int, s string) string {
 	t, shared := truncateShared(limit, s)
 	if shared {
 		return strings.Clone(t)
@@ -433,6 +448,26 @@ func truncate(limit int, s string) string {
 // returned string is a prefix of s that shares its memory. The caller must copy
 // it before keeping it.
 func truncateShared(limit int, s string) (string, bool) {
+	if limit < 0 || len(s) <= limit {
+		return s, false
+	}
+	i := 0
+	for limit-i >= 8 {
+		if binary.LittleEndian.Uint64([]byte(s[i:i+8]))&0x8080808080808080 != 0 {
+			return truncateUTF8Shared(limit, s)
+		}
+		i += 8
+	}
+	for i < limit {
+		if s[i] >= utf8.RuneSelf {
+			return truncateUTF8Shared(limit, s)
+		}
+		i++
+	}
+	return s[:limit], true
+}
+
+func truncateUTF8Shared(limit int, s string) (string, bool) {
 	// This prioritizes performance in the following order based on the most
 	// common expected use cases.
 	//
