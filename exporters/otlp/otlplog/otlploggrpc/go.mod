@@ -19,7 +19,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0
 	go.opentelemetry.io/proto/otlp v1.11.0
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261130183617-828f6ef09496
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261201194521-28d205f37f71
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )
@@ -34,7 +34,7 @@ require (
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20261130183617-828f6ef09496 // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261201194521-28d205f37f71 // indirect
 )
 
 replace go.opentelemetry.io/otel => ../../../..
@@ -54,3 +54,5 @@ replace go.opentelemetry.io/otel/sdk/log/logtest => ../../../../sdk/log/logtest
 replace go.opentelemetry.io/otel/sdk/metric => ../../../../sdk/metric
 
 replace go.opentelemetry.io/otel/metric/x => ../../../../metric/x
+
+replace go.opentelemetry.io/otel/log/global => ../../../../log/global
