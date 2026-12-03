@@ -69,12 +69,26 @@ func TestGetContainerIDFromLine(t *testing.T) {
 			line: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-firefox-4242.scope",
 		},
 		{
-			name: "hex string shorter than 64 characters",
-			line: "13:name=systemd:/podruntime/docker/kubepods/ac679f8a8319c8cf7d38e1adf263bc08d23",
+			name:                "caller-chosen ID as the whole last path element",
+			line:                "0::/default/deadbeef",
+			expectedContainerID: "deadbeef",
 		},
 		{
-			name: "hex string longer than 64 characters",
-			line: "13:name=systemd:/pod/d86d75589bf6cc254f3e2cc29debdf85dde404998aa128997a819ff991827356ab",
+			name:                "caller-chosen ID with space",
+			line:                " 0::/default/deadbeef ",
+			expectedContainerID: "deadbeef",
+		},
+		{
+			name: "short hex string with prefix",
+			line: "13:name=systemd:/podruntime/docker/kubepods/docker-ac679f8a8319c8cf7d38e1adf263bc08d23",
+		},
+		{
+			name: "short hex string with suffix",
+			line: "13:name=systemd:/podruntime/docker/kubepods/ac679f8a8319c8cf7d38e1adf263bc08d23.scope",
+		},
+		{
+			name: "hex string longer than 64 characters with prefix and suffix",
+			line: "13:name=systemd:/pod/docker-d86d75589bf6cc254f3e2cc29debdf85dde404998aa128997a819ff991827356ab.scope",
 		},
 		{
 			name: "invalid hex string",
