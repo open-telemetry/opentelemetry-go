@@ -74,6 +74,13 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
+- Avoid duration overflow when checking `RetryConfig.MaxElapsedTime` against the selected retry delay in
+  `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`.
 - Reject a negative or unrepresentable timeout in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. A negative `WithTimeout` argument and a negative or overflowing `OTEL_EXPORTER_OTLP_*_TIMEOUT` value are ignored and reported through the error handler; the default timeout applies only when no other valid timeout is configured. (#9254)
 - Remove the leading `v` prefix from the self-observability instrumentation scope version in `go.opentelemetry.io/otel/exporters/stdout/stdoutlog` to match other exporters. (#9689)
 - Preserve percent-encoded surrounding whitespace in environment-configured header values in
