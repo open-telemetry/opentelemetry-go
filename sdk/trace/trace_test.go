@@ -2606,6 +2606,59 @@ func TestLinkAttributesDoNotAliasCallerSlice(t *testing.T) {
 	}
 }
 
+func TestAddLinkAttributesSnapshotAcrossCalls(t *testing.T) {
+	for _, limit := range []int{1, 3, 128} {
+		t.Run(fmt.Sprintf("LinkCountLimit=%d", limit), func(t *testing.T) {
+			sl := NewSpanLimits()
+			sl.LinkCountLimit = limit
+			sl.AttributePerLinkCountLimit = -1
+			te := NewTestExporter()
+			tp := NewTracerProvider(WithRawSpanLimits(sl), WithSyncer(te))
+			_, span := tp.Tracer("test").Start(t.Context(), "span")
+
+			// Mixed sizes, including one larger than the shared chunk size.
+			sizes := []int{1, 2, 5, 1, 3, 200, 1, 4, 2, 7, 1, 1, 6, 3, 2, 9}
+			want := make([][]attribute.KeyValue, len(sizes))
+			for i, n := range sizes {
+				buf := make([]attribute.KeyValue, n)
+				for j := range buf {
+					buf[j] = attribute.Int(fmt.Sprintf("k%d-%d", i, j), i*1000+j)
+				}
+				want[i] = slices.Clone(buf)
+				span.AddLink(trace.Link{SpanContext: sc, Attributes: buf})
+				// The caller reuses its buffer right away.
+				for j := range buf {
+					buf[j] = attribute.String("k", "MUTATED")
+				}
+			}
+			span.End()
+
+			require.Equal(t, 1, te.Len())
+			got := te.Spans()[0].Links()
+			kept := min(limit, len(sizes))
+			require.Len(t, got, kept)
+			assert.Equal(t, len(sizes)-kept, te.Spans()[0].DroppedLinks())
+
+			// The newest links survive, unmodified.
+			for i, l := range got {
+				assert.Equal(t, want[len(sizes)-kept+i], l.Attributes, "link %d", i)
+			}
+
+			// Growing one link's attributes must not overwrite another's.
+			snapshot := make([][]attribute.KeyValue, len(got))
+			for i, l := range got {
+				snapshot[i] = slices.Clone(l.Attributes)
+			}
+			for _, l := range got {
+				_ = append(l.Attributes, attribute.String("x", "y"))
+			}
+			for i, l := range got {
+				assert.Equal(t, snapshot[i], l.Attributes, "link %d", i)
+			}
+		})
+	}
+}
+
 func TestStartLinksOverLinkCountLimit(t *testing.T) {
 	link := func(key string) trace.Link {
 		return trace.Link{
