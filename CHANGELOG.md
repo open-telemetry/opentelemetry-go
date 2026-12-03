@@ -74,6 +74,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
+- Preserve `Attributes` and `Tracestate` from the wrapped root sampler when `AlwaysRecord` converts a `Drop` decision to `RecordOnly` in `go.opentelemetry.io/otel/sdk/trace`. (#9699)
 - Reject a negative or unrepresentable timeout in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. A negative `WithTimeout` argument and a negative or overflowing `OTEL_EXPORTER_OTLP_*_TIMEOUT` value are ignored and reported through the error handler; the default timeout applies only when no other valid timeout is configured. (#9254)
 - Remove the leading `v` prefix from the self-observability instrumentation scope version in `go.opentelemetry.io/otel/exporters/stdout/stdoutlog` to match other exporters. (#9689)
 - Preserve percent-encoded surrounding whitespace in environment-configured header values in
