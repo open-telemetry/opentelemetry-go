@@ -105,7 +105,9 @@ func (l *Set) Len() int {
 	return l.reflectValue().Len()
 }
 
-// Get returns the KeyValue at ordered position idx in this set.
+// Get returns the KeyValue at ordered position idx in this set. Valid indexes
+// follow the sorted key order, while an out-of-range index or a nil or empty
+// set yields a zero KeyValue and false.
 func (l *Set) Get(idx int) (KeyValue, bool) {
 	if l == nil || l.hash == 0 {
 		return KeyValue{}, false
@@ -196,7 +198,8 @@ func (l *Set) Equals(o *Set) bool {
 	return l.data == o.data
 }
 
-// Encoded returns the encoded form of this set, according to encoder.
+// Encoded returns the encoded form of this set, according to encoder. It
+// returns an empty string if the set or the encoder is nil.
 func (l *Set) Encoded(encoder Encoder) string {
 	if l == nil || encoder == nil {
 		return ""
@@ -206,19 +209,16 @@ func (l *Set) Encoded(encoder Encoder) string {
 }
 
 // NewSet returns a new Set. See the documentation for
-// NewSetWithSortableFiltered for more details.
-//
-// Except for empty sets, this method adds an additional allocation compared
-// with calls that include a Sortable.
+// [NewSetWithFiltered] for more details.
 func NewSet(kvs ...KeyValue) Set {
 	s, _ := NewSetWithFiltered(kvs, nil)
 	return s
 }
 
 // NewSetWithSortable returns a new Set. See the documentation for
-// NewSetWithSortableFiltered for more details.
+// [NewSetWithFiltered] for more details.
 //
-// This call includes a Sortable option as a memory optimization.
+// The Sortable argument is ignored.
 //
 // Deprecated: Use [NewSet] instead.
 func NewSetWithSortable(kvs []KeyValue, _ *Sortable) Set {
@@ -226,8 +226,17 @@ func NewSetWithSortable(kvs []KeyValue, _ *Sortable) Set {
 	return s
 }
 
-// NewSetWithFiltered returns a new Set. See the documentation for
-// NewSetWithSortableFiltered for more details.
+// NewSetWithFiltered returns a new Set.
+//
+// Duplicate keys are eliminated by taking the last value. This
+// re-orders the input slice so that unique last-values are contiguous
+// at the end of the slice.
+//
+// This ensures the following:
+//
+//   - Last-value-wins semantics
+//   - Caller sees the reordering, but doesn't lose values
+//   - Repeated calls preserve last-value-wins.
 //
 // This call includes a Filter to include/exclude attribute keys from the
 // return value. Excluded keys are returned as a slice of attribute values.
@@ -269,26 +278,11 @@ func NewSetWithFiltered(kvs []KeyValue, filter Filter) (Set, []KeyValue) {
 	return newSet(kvs), nil
 }
 
-// NewSetWithSortableFiltered returns a new Set.
+// NewSetWithSortableFiltered returns a new Set. See the documentation for
+// [NewSetWithFiltered] for more details.
 //
-// Duplicate keys are eliminated by taking the last value.  This
-// re-orders the input slice so that unique last-values are contiguous
-// at the end of the slice.
-//
-// This ensures the following:
-//
-// - Last-value-wins semantics
-// - Caller sees the reordering, but doesn't lose values
-// - Repeated call preserve last-value wins.
-//
-// Note that methods are defined on Set, although this returns Set. Callers
-// can avoid memory allocations by:
-//
-// - allocating a Sortable for use as a temporary in this method
-// - allocating a Set for storing the return value of this constructor.
-//
-// The second []KeyValue return value is a list of attributes that were
-// excluded by the Filter (if non-nil).
+// The Sortable argument is ignored. The second []KeyValue return value is a
+// list of attributes that were excluded by the Filter (if non-nil).
 //
 // Deprecated: Use [NewSetWithFiltered] instead.
 func NewSetWithSortableFiltered(kvs []KeyValue, _ *Sortable, filter Filter) (Set, []KeyValue) {
@@ -312,7 +306,10 @@ func filteredToFront(slice []KeyValue, keep Filter) int {
 }
 
 // Filter returns a filtered copy of this Set. See the documentation for
-// NewSetWithSortableFiltered for more details.
+// [NewSetWithFiltered] for more details.
+//
+// The second return value contains the key-value pairs that were removed. A
+// nil filter preserves the set and returns a nil slice.
 func (l *Set) Filter(re Filter) (Set, []KeyValue) {
 	if l == nil {
 		return emptySet, nil
