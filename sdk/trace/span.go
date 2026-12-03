@@ -393,6 +393,32 @@ func normAttr(attr attribute.KeyValue, depthLimit, lengthLimit int) attribute.Ke
 	return attrnorm.Truncate(lengthLimit, attr)
 }
 
+// dropInvalidAttrs returns attrs without invalid attributes and the number of
+// attributes removed. The original slice is returned when all attributes are
+// valid.
+func dropInvalidAttrs(attrs []attribute.KeyValue) ([]attribute.KeyValue, int) {
+	valid := 0
+	for _, a := range attrs {
+		if a.Valid() {
+			valid++
+		}
+	}
+	if valid == len(attrs) {
+		return attrs, 0
+	}
+	if valid == 0 {
+		return nil, len(attrs)
+	}
+
+	filtered := make([]attribute.KeyValue, 0, valid)
+	for _, a := range attrs {
+		if a.Valid() {
+			filtered = append(filtered, a)
+		}
+	}
+	return filtered, len(attrs) - valid
+}
+
 // End ends the span. This method does nothing if the span is already ended or
 // is not being recorded.
 //
@@ -549,8 +575,9 @@ func (s *recordingSpan) AddEvent(name string, o ...trace.EventOption) {
 // This method assumes s.mu.Lock is held by the caller.
 func (s *recordingSpan) addEvent(name string, o ...trace.EventOption) {
 	c := trace.NewEventConfig(o...)
-	attrs, _, _ := attrnorm.KeyValuesDedupLimitDepth(
-		c.Attributes(),
+	attrs, invalid := dropInvalidAttrs(c.Attributes())
+	attrs, _, _ = attrnorm.KeyValuesDedupLimitDepth(
+		attrs,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
 	)
 	e := Event{Name: name, Attributes: attrs, Time: c.Timestamp()}
@@ -566,6 +593,7 @@ func (s *recordingSpan) addEvent(name string, o ...trace.EventOption) {
 		e.DroppedAttributeCount = len(e.Attributes) - limit
 		e.Attributes = e.Attributes[:limit]
 	}
+	e.DroppedAttributeCount += invalid
 
 	s.events.add(e)
 }
@@ -732,8 +760,9 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 		return
 	}
 
-	attrs, _, _ := attrnorm.KeyValuesDedupLimitDepth(
-		link.Attributes,
+	attrs, invalid := dropInvalidAttrs(link.Attributes)
+	attrs, _, _ = attrnorm.KeyValuesDedupLimitDepth(
+		attrs,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
 	)
 	l := Link{SpanContext: link.SpanContext, Attributes: attrs}
@@ -748,6 +777,7 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 		l.DroppedAttributeCount = len(l.Attributes) - limit
 		l.Attributes = l.Attributes[:limit]
 	}
+	l.DroppedAttributeCount += invalid
 
 	s.links.add(l)
 }

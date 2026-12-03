@@ -312,6 +312,46 @@ func BenchmarkSpanWithEvents_WithTimestamp(b *testing.B) {
 	})
 }
 
+func BenchmarkSpanAddEventWithAttributes(b *testing.B) {
+	attrs := []attribute.KeyValue{
+		attribute.String("key1", "value1"),
+		attribute.Int("key2", 2),
+		attribute.Bool("key3", true),
+		attribute.Float64("key4", 4.0),
+	}
+	traceBenchmark(b, "Benchmark AddEvent With Attributes", func(b *testing.B, t trace.Tracer) {
+		ctx := b.Context()
+		for b.Loop() {
+			_, span := t.Start(ctx, "/foo")
+			span.AddEvent("event", trace.WithAttributes(attrs...))
+			span.End()
+		}
+	})
+}
+
+func BenchmarkSpanAddLinkWithAttributes(b *testing.B) {
+	link := trace.Link{
+		SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID: trace.TraceID{0x01},
+			SpanID:  trace.SpanID{0x01},
+		}),
+		Attributes: []attribute.KeyValue{
+			attribute.String("key1", "value1"),
+			attribute.Int("key2", 2),
+			attribute.Bool("key3", true),
+			attribute.Float64("key4", 4.0),
+		},
+	}
+	traceBenchmark(b, "Benchmark AddLink With Attributes", func(b *testing.B, t trace.Tracer) {
+		ctx := b.Context()
+		for b.Loop() {
+			_, span := t.Start(ctx, "/foo")
+			span.AddLink(link)
+			span.End()
+		}
+	})
+}
+
 func BenchmarkTraceIDFromHex(b *testing.B) {
 	want := trace.TraceID{
 		0xde,
