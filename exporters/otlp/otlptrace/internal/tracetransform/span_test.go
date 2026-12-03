@@ -19,7 +19,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-	semconv "go.opentelemetry.io/otel/semconv/v1.44.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -155,6 +155,30 @@ func TestLinks(t *testing.T) {
 	l[1].SpanContext = l[1].SpanContext.WithTraceID(trace.TraceID{})
 	assert.Equal(t, expected, got[1])
 	assert.Equal(t, l[1].DroppedAttributeCount, int(got[1].DroppedAttributesCount))
+}
+
+func TestLinkTraceState(t *testing.T) {
+	ts, err := trace.ParseTraceState("vendor1=opaque,vendor2=value")
+	require.NoError(t, err)
+
+	got := links([]tracesdk.Link{
+		{
+			SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID:    trace.TraceID{0x01},
+				SpanID:     trace.SpanID{0x02},
+				TraceState: ts,
+			}),
+		},
+		{
+			SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID: trace.TraceID{0x01},
+				SpanID:  trace.SpanID{0x02},
+			}),
+		},
+	})
+	require.Len(t, got, 2)
+	assert.Equal(t, "vendor1=opaque,vendor2=value", got[0].TraceState)
+	assert.Empty(t, got[1].TraceState)
 }
 
 func TestStatus(t *testing.T) {

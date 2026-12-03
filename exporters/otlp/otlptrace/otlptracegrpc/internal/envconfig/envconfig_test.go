@@ -227,6 +227,99 @@ func TestEnvConfig(t *testing.T) {
 			expectedOptions: []testOption{},
 		},
 		{
+			name: "with a zero duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "0"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{
+				{
+					TestDuration: 0,
+				},
+			},
+		},
+		{
+			name: "with a negative duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "-1"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{},
+		},
+		{
+			name: "with the largest duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "9223372036854"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{
+				{
+					TestDuration: 9223372036854 * time.Millisecond,
+				},
+			},
+		},
+		{
+			name: "with an overflowing duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "9223372036855"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{},
+		},
+		{
+			name: "with a max int64 duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "9223372036854775807"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{},
+		},
+		{
 			name: "with headers",
 			reader: EnvOptionsReader{
 				GetEnv: func(n string) string {
@@ -457,6 +550,36 @@ func TestStringToHeader(t *testing.T) {
 			name:  "simple test",
 			value: "userId=alice",
 			want:  map[string]string{"userId": "alice"},
+		},
+		{
+			name:  "encoded surrounding spaces",
+			value: "tag=%20demo%20",
+			want:  map[string]string{"tag": " demo "},
+		},
+		{
+			name:  "raw and encoded spaces",
+			value: " tag = %20demo%20 ",
+			want:  map[string]string{"tag": " demo "},
+		},
+		{
+			name:  "encoded tabs",
+			value: "tag=%09demo%09",
+			want:  map[string]string{"tag": "\tdemo\t"},
+		},
+		{
+			name:  "encoded unicode whitespace",
+			value: "tag=%C2%A0demo%C2%A0",
+			want:  map[string]string{"tag": "\u00a0demo\u00a0"},
+		},
+		{
+			name:  "encoded whitespace only",
+			value: "tag=%20",
+			want:  map[string]string{"tag": " "},
+		},
+		{
+			name:  "empty value",
+			value: "tag=",
+			want:  map[string]string{"tag": ""},
 		},
 		{
 			name:  "simple test with spaces",
