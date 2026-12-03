@@ -58,8 +58,8 @@ func setErrorHandler(t testing.TB, eh otel.ErrorHandler) {
 func setLogger(t testing.TB, l logr.Logger) {
 	t.Helper()
 	orig := global.GetLogger()
-	otel.SetLogger(l)
-	t.Cleanup(func() { otel.SetLogger(orig) })
+	global.SetLogger(l)
+	t.Cleanup(func() { global.SetLogger(orig) })
 }
 
 // runInSubprocess re-executes t in a fresh subprocess when env is not "1",
