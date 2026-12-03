@@ -126,3 +126,43 @@ func BenchmarkCollect1(b *testing.B)    { benchmarkCollect(b, 1) }
 func BenchmarkCollect10(b *testing.B)   { benchmarkCollect(b, 10) }
 func BenchmarkCollect100(b *testing.B)  { benchmarkCollect(b, 100) }
 func BenchmarkCollect1000(b *testing.B) { benchmarkCollect(b, 1000) }
+
+func BenchmarkAppendConstLabels(b *testing.B) {
+	resourceKeys := []string{"service_name", "service_version", "deployment_environment", "host_name"}
+	resourceVals := []string{"checkout", "1.2.3", "prod", "node-1"}
+
+	for _, tc := range []struct {
+		name      string
+		dpAttrs   int
+		resLabels int
+	}{
+		{"NoResourceLabels/8Attrs", 8, 0},
+		{"NoResourceLabels/80Attrs", 80, 0},
+		{"ResourceLabels/8Attrs", 8, len(resourceKeys)},
+		{"ResourceLabels/64Attrs", maxLinearScanAttrs, len(resourceKeys)},
+		{"ResourceLabels/80Attrs", 80, len(resourceKeys)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			keys := make([]string, tc.dpAttrs)
+			vals := make([]string, tc.dpAttrs)
+			for i := range keys {
+				keys[i] = fmt.Sprintf("attr_%03d", i)
+				vals[i] = "v"
+			}
+			kv := keyVals{
+				keys:      append([]string{"otel_scope_name"}, resourceKeys[:tc.resLabels]...),
+				vals:      append([]string{"scope"}, resourceVals[:tc.resLabels]...),
+				constFrom: 1,
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				k, v := appendConstLabels(keys[:len(keys):len(keys)], vals[:len(vals):len(vals)], kv)
+				if len(k) != len(v) {
+					b.Fatal("length mismatch")
+				}
+			}
+		})
+	}
+}

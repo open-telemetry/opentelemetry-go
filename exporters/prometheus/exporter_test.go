@@ -4199,3 +4199,14 @@ func TestExporterSelfInstrumentationBatchInflight(t *testing.T) {
 	assert.Zero(t, endInflight, "inflight should return to 0 after scrape completes")
 	assert.Equal(t, int64(5), endExported, "exported should record all 5 data points")
 }
+
+func TestAppendConstLabelsWithoutResourceLabels(t *testing.T) {
+	kv := keyVals{
+		keys:      []string{scopeNameLabel, scopeVersionLabel},
+		vals:      []string{"my-scope", "v1"},
+		constFrom: 2,
+	}
+	keys, values := appendConstLabels([]string{"a"}, []string{"1"}, kv)
+	require.Equal(t, []string{"a", scopeNameLabel, scopeVersionLabel}, keys)
+	require.Equal(t, []string{"1", "my-scope", "v1"}, values)
+}

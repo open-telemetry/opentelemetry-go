@@ -831,6 +831,13 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 // attribute is skipped so the more specific data point value wins, since
 // Prometheus rejects a metric that repeats a label name.
 func appendConstLabels(keys, values []string, kv keyVals) ([]string, []string) {
+	if kv.constFrom == len(kv.keys) {
+		// No resource labels to add, so there is nothing to deduplicate.
+		keys = append(keys, kv.keys...)
+		values = append(values, kv.vals...)
+		return keys, values
+	}
+
 	n := len(keys)
 	var seen map[string]struct{}
 	if n > maxLinearScanAttrs {
