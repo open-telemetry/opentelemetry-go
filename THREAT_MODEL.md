@@ -46,15 +46,10 @@ Security Policy, assessing impact on both the SDK and the application using it.
 
 ### Availability override
 
-For all artifacts in this repository, the following are considered security
-vulnerabilities:
+For all artifacts in this repository, this threat model overrides the two
+authenticated-client exclusions in the
+[OpenTelemetry security model](https://github.com/open-telemetry/.github/blob/main/SECURITY.md#security-model).
 
-- A denial-of-service attack by a properly authenticated client.
-- An availability-related attack on an endpoint by a properly authenticated
-  client.
-
-This explicitly overrides the two authenticated-client exclusions in the
-[Security Policy's security model](https://github.com/open-telemetry/.github/blob/main/SECURITY.md#security-model).
-Authentication does not put these attacks out of scope. The policy's remaining
-guidance, including its availability assessment and private reporting process,
-continues to apply.
+Assess these reports for software weaknesses that can degrade availability
+using the shared policy's
+[availability criteria](https://github.com/open-telemetry/.github/blob/main/SECURITY.md#availability-assessment).
