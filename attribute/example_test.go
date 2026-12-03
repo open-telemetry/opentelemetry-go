@@ -24,3 +24,27 @@ func ExampleSet_Filter() {
 	// 1
 	// B
 }
+
+func ExampleNewSet() {
+	// The same key is supplied twice: the last value wins.
+	set := attribute.NewSet(
+		attribute.String("env", "staging"),
+		attribute.String("env", "production"),
+	)
+
+	value, _ := set.Value("env")
+	fmt.Println(set.Len())
+	fmt.Println(value.AsString())
+	// Output:
+	// 1
+	// production
+}
+
+func ExampleDefaultEncoder() {
+	// Backslashes, equal signs and commas are escaped with a backslash.
+	set := attribute.NewSet(attribute.String("key", "a,b=c"))
+
+	fmt.Println(set.Encoded(attribute.DefaultEncoder()))
+	// Output:
+	// key=a\,b\=c
+}
