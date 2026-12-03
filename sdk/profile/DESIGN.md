@@ -169,7 +169,7 @@ type Exporter interface {
 }
 ```
 
-Implementations must honor `ctx` cancellation and deadlines, must not retain `rp` after `Export` returns, and are responsible for enforcing outbound request size limits.
+Implementations must be safe for concurrent calls to `Export`, `ForceFlush`, and `Shutdown`, honor `ctx` cancellation and deadlines, treat `rp` as read-only (neither mutate nor retain it after `Export` returns), and enforce outbound request size limits.
 
 Both `otlpprofilehttp` and `otlpprofilegrpc` generate their `internal/transform` package from a single shared `gotmpl` template (`internal/shared/otlp/otlpprofile/transform/profile.go.tmpl`), parameterized by `protoRoot` (`go.opentelemetry.io/proto/slim/otlp` for HTTP and `go.opentelemetry.io/proto/otlp` for gRPC):
 
