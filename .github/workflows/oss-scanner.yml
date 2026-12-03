@@ -4,7 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
-  merge_group:
+    paths:
+      - '.oss-scanner/**'
+      - '.github/workflows/oss-scanner.yml'
+      - 'THREAT_MODEL.md'
+      - 'Makefile'
+      - '**/go.mod'
+      - '**/go.sum'
   workflow_dispatch:
 
 permissions:
