@@ -12,10 +12,9 @@ override below.
   telemetry (traces, metrics, and logs) in Go applications, and for propagating
   trace context and baggage between services.
 - Untrusted input can enter through telemetry data supplied by instrumented
-  applications, including attributes and log bodies, and through trace context
-  and baggage extracted from incoming requests.
-- Network input also includes responses from telemetry export destinations and
-  requests to the Prometheus exporter's HTTP handler, when enabled.
+  applications, including attributes and log bodies, through trace context and
+  baggage extracted from incoming requests, and through responses from telemetry
+  export destinations.
 
 ## Components that matter most / least
 
