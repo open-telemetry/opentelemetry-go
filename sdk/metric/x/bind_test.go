@@ -6,10 +6,12 @@ package x_test
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -655,6 +657,67 @@ func TestBoundExemplars(t *testing.T) {
 	assert.Equal(t, sc.TraceID(), trace.TraceID(ex.TraceID))
 	assert.Equal(t, sc.SpanID(), trace.SpanID(ex.SpanID))
 	assert.Equal(t, []attribute.KeyValue{attribute.String("zone", "east")}, ex.FilteredAttributes)
+}
+
+func TestBoundDeltaExemplarsNoStaleReuse(t *testing.T) {
+	reader := sdkmetric.NewManualReader(sdkmetric.WithTemporalitySelector(deltaTemporalitySelector))
+	provider := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(reader),
+		sdkmetric.WithExemplarFilter(exemplar.TraceBasedFilter),
+		sdkmetricx.WithBinding(),
+	)
+	t.Cleanup(func() { assert.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context()))) })
+
+	counter, err := provider.Meter("test").Int64Counter("requests")
+	require.NoError(t, err)
+	bound := counter.(metricx.Int64CounterBinder).Bind(attribute.String("route", "/orders"))
+
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x01, 0x02, 0x03, 0x04},
+		SpanID:     trace.SpanID{0x05, 0x06, 0x07, 0x08},
+		TraceFlags: trace.FlagsSampled,
+	})
+	sampledCtx := trace.ContextWithSpanContext(t.Context(), sc)
+
+	waitClockAdvance := func(after time.Time) {
+		for !time.Now().After(after) {
+			runtime.Gosched()
+		}
+	}
+
+	// Cycle 1 (buffer 0): sampled measurement records an exemplar.
+	bound.Add(sampledCtx, 1)
+	pts := collectSumPoints[int64](t, reader)
+	require.Len(t, pts, 1)
+	assert.Equal(t, int64(1), pts[0].Value)
+	require.Len(t, pts[0].Exemplars, 1)
+	assert.Equal(t, int64(1), pts[0].Exemplars[0].Value)
+	assert.False(t, pts[0].Exemplars[0].Time.Before(pts[0].StartTime))
+	waitClockAdvance(pts[0].Time)
+
+	// Cycle 2 (buffer 1): sampled measurement records an exemplar.
+	bound.Add(sampledCtx, 2)
+	pts = collectSumPoints[int64](t, reader)
+	require.Len(t, pts, 1)
+	assert.Equal(t, int64(2), pts[0].Value)
+	require.Len(t, pts[0].Exemplars, 1)
+	assert.Equal(t, int64(2), pts[0].Exemplars[0].Value)
+	assert.False(t, pts[0].Exemplars[0].Time.Before(pts[0].StartTime))
+	waitClockAdvance(pts[0].Time)
+
+	// Cycle 3 (buffer 0 reused): unsampled measurement must not export cycle 1's exemplar.
+	bound.Add(t.Context(), 3)
+	pts = collectSumPoints[int64](t, reader)
+	require.Len(t, pts, 1)
+	assert.Equal(t, int64(3), pts[0].Value)
+	assert.Empty(t, pts[0].Exemplars)
+
+	// Cycle 4 (buffer 1 reused): unsampled measurement must not export cycle 2's exemplar.
+	bound.Add(t.Context(), 4)
+	pts = collectSumPoints[int64](t, reader)
+	require.Len(t, pts, 1)
+	assert.Equal(t, int64(4), pts[0].Value)
+	assert.Empty(t, pts[0].Exemplars)
 }
 
 func TestBoundConcurrentSafe(t *testing.T) {
