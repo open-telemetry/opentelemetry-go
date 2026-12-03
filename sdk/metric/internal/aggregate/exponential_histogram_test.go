@@ -697,7 +697,10 @@ func TestSubNormal(t *testing.T) {
 		maxSize: 4,
 	}
 	want.minMax.Update(math.SmallestNonzeroFloat64)
-	want.sum.add(3 * math.SmallestNonzeroFloat64)
+	// Add one record at a time so the counter's write bookkeeping matches.
+	for range 3 {
+		want.sum.add(math.SmallestNonzeroFloat64)
+	}
 	want.scale.Store(20)
 	want.posBuckets.recordCount(-1126170625, 3)
 	// First record takes recordSlow (allocating counts and resetting wg via swapHotAndWait);

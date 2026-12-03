@@ -82,6 +82,42 @@ func TestAtomicCounterLoadConcurrentSnapshot(t *testing.T) {
 	}
 }
 
+func TestAtomicCounterLoadConcurrentUpDownSnapshot(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("requires concurrent execution")
+	}
+
+	// A single writer repeats +1, +0.5, -0.5, -1, so the only totals that
+	// are ever recorded are 0, 1, and 1.5. Mixing the whole and fractional
+	// words of different moments can yield 0.5 or 2 even when each word
+	// individually returns to an earlier value.
+	var counter atomicCounter[float64]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 500_000 {
+			counter.add(1)
+			counter.add(0.5)
+			counter.add(-0.5)
+			counter.add(-1)
+		}
+	}()
+
+	for {
+		select {
+		case <-done:
+			assert.InDelta(t, 0.0, counter.load(), 0)
+			return
+		default:
+			switch got := counter.load(); got {
+			case 0, 1, 1.5:
+			default:
+				t.Fatalf("observed impossible cumulative sum: %v", got)
+			}
+		}
+	}
+}
+
 func TestAtomicCounterInt64Precision(t *testing.T) {
 	tests := []struct {
 		name   string

@@ -25,25 +25,46 @@ type atomicCounter[N int64 | float64] struct {
 	nFloatBits atomic.Uint64
 	// nInt contains only the integer portion of the counter.
 	nInt atomic.Int64
+	// fracWrites tracks writers that are changing nFloatBits. The upper 32
+	// bits count how many such writes have started, and the lower 32 bits
+	// count how many are in flight. Whole-number adds never touch it.
+	fracWrites atomic.Uint64
 }
+
+const (
+	fracStarted  = uint64(1) << 32
+	fracInFlight = uint64(1)
+	// fracInFlightMask selects the in-flight writer count.
+	fracInFlightMask = fracStarted - 1
+)
 
 // load returns the current value. It is safe to call concurrently with add.
 //
 // For a float64 counter the integer and fractional portions live in separate
-// words, so a single pass over them could pair portions that were read at
-// different times and report a total that was never recorded. load instead
-// reads both words twice and retries until neither changed, which means the
-// pair it returns was in place together when the second read of the words
-// started. Adds are never blocked by load.
+// words, so reading them at different times could pair portions that were
+// never in place together, and report a total that was never recorded. That
+// can happen even if each word reads back to the value it had before, for
+// example with an interleaving of positive and negative adds.
+//
+// Every change to the fractional word is bracketed by updates to fracWrites.
+// load only accepts a read if no such change was in flight before it began and
+// none started while it ran. The fractional word is then constant for the whole
+// read, so the integer word read inside that window pairs with it. Whole-number
+// adds are never blocked or slowed by load.
 func (n *atomicCounter[N]) load() (value N) {
 	switch any(value).(type) {
 	case int64:
 		value = N(n.nInt.Load())
 	case float64:
 		for {
+			before := n.fracWrites.Load()
+			if before&fracInFlightMask != 0 {
+				runtime.Gosched() // Let the in-flight write complete.
+				continue
+			}
 			ival := n.nInt.Load()
 			fbits := n.nFloatBits.Load()
-			if ival == n.nInt.Load() && fbits == n.nFloatBits.Load() {
+			if n.fracWrites.Load() == before {
 				value = N(math.Float64frombits(fbits) + float64(ival))
 				break
 			}
@@ -63,10 +84,12 @@ func (n *atomicCounter[N]) add(value N) {
 	}
 
 	// Value must be a float below.
+	n.fracWrites.Add(fracStarted | fracInFlight)
 	for {
 		oldBits := n.nFloatBits.Load()
 		newBits := math.Float64bits(math.Float64frombits(oldBits) + float64(value))
 		if n.nFloatBits.CompareAndSwap(oldBits, newBits) {
+			n.fracWrites.Add(^fracInFlight + 1) // Subtract fracInFlight.
 			return
 		}
 	}
