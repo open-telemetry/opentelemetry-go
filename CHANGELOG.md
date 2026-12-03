@@ -74,6 +74,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
+- Remove the leading `v` prefix from the self-observability instrumentation scope version in `go.opentelemetry.io/otel/exporters/stdout/stdoutlog` to match other exporters. (#9689)
 - Preserve percent-encoded surrounding whitespace in environment-configured header values in
   `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`,
   `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`,
