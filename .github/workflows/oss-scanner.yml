@@ -28,7 +28,6 @@ jobs:
       - name: Test without network access
         run: |
           docker run --rm --network none \
-            --env GOPROXY=off --env GOSUMDB=off \
             otel-go-oss-scanner \
             make SHELL=/bin/bash '.SHELLFLAGS=-e -o pipefail -c' \
             test-race ARGS='-race -count=1'

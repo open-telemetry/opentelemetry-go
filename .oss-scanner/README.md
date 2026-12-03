@@ -20,11 +20,11 @@ Build from the repository root:
 docker build --file .oss-scanner/Dockerfile --tag otel-go-oss-scanner .
 ```
 
-Run fresh tests for all production modules, with the race detector and no network:
+The image disables Go module downloads after caching dependencies. Run fresh
+race tests for all production modules with networking disabled.
 
 ```sh
 docker run --rm --network none \
-  --env GOPROXY=off --env GOSUMDB=off \
   otel-go-oss-scanner \
   make SHELL=/bin/bash '.SHELLFLAGS=-e -o pipefail -c' \
   test-race ARGS='-race -count=1'

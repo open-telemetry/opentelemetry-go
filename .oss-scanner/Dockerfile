@@ -24,6 +24,10 @@ RUN find . -name go.mod -print0 | sort -z | while IFS= read -r -d '' module; do 
       go -C "$(dirname "$module")" mod download all; \
     done
 
+# Catch missed dependencies during the build.
+ENV GOPROXY=off \
+    GOSUMDB=off
+
 # Compile production code and tests, retaining Go's default debug information.
 RUN make SHELL=/bin/bash '.SHELLFLAGS=-e -o pipefail -c' build
 
