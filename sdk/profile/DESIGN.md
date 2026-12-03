@@ -200,6 +200,8 @@ Two complementary mechanisms cover trace correlation in Go:
 
 Benchmarks cover pprof decoding/conversion (`BenchmarkParseAndConvertHeap`, `BenchmarkRuntimeProducerProduce`) and OTLP dictionary construction (`BenchmarkExportRequest`) without network I/O. Baseline `benchstat` results are tracked in [#9558](https://github.com/open-telemetry/opentelemetry-go/pull/9558), [#9559](https://github.com/open-telemetry/opentelemetry-go/pull/9559), [#9546](https://github.com/open-telemetry/opentelemetry-go/pull/9546), and [#9547](https://github.com/open-telemetry/opentelemetry-go/pull/9547).
 
+To validate keeping `goroutine` profiling enabled by default in `RuntimeProducer`, [#9559](https://github.com/open-telemetry/opentelemetry-go/pull/9559) will also include parameterized high-goroutine-count benchmarks (1k, 10k, and 100k live goroutines comparing default collection against `WithoutGoroutineProfile`) measuring collection latency, allocations, and STW pause impact. If the 100k-goroutine pause or allocation overhead is too high for a default, `goroutine` profiling will move to opt-in (`WithGoroutineProfile`) before `v0.0.0` lands.
+
 ## Open questions
 
 - Which pprof label keys should represent trace and span IDs (`otel.trace_id` / `otel.span_id` vs. `trace_id` / `span_id` as used by `grafana/otel-profiling-go`), and how should both in-process `sdk/profile` and out-of-process `opentelemetry-ebpf-profiler` convert those labels into `Sample.Link`? This should be aligned with the Profiling SIG before trace-context correlation lands.
