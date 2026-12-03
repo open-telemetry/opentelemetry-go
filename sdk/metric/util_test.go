@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
@@ -77,11 +78,16 @@ func runInSubprocess(t *testing.T, env string) bool {
 		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
 	}
 
-	cmd := exec.CommandContext(
-		t.Context(),
-		os.Args[0],
-		"-test.run="+strings.Join(parts, "/"),
-	)
+	args := []string{"-test.run=" + strings.Join(parts, "/")}
+	if testing.Short() {
+		args = append(args, "-test.short")
+	}
+	if deadline, ok := t.Deadline(); ok {
+		remaining := max(time.Until(deadline), time.Nanosecond)
+		args = append(args, "-test.timeout="+remaining.String())
+	}
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
 	cmd.Env = append(os.Environ(), env+"=1")
 
 	output, err := cmd.CombinedOutput()
