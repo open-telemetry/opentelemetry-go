@@ -202,22 +202,35 @@ func TestWithoutTimestampsDoesNotMutateInput(t *testing.T) {
 }
 
 func TestWithoutTimestampsExponentialHistogram(t *testing.T) {
+	t.Run("float64", func(t *testing.T) {
+		testWithoutTimestampsExponentialHistogram[float64](t)
+	})
+	t.Run("int64", func(t *testing.T) {
+		testWithoutTimestampsExponentialHistogram[int64](t)
+	})
+}
+
+func testWithoutTimestampsExponentialHistogram[N int64 | float64](t *testing.T) {
+	t.Helper()
+
 	start := time.Unix(1, 0).UTC()
 	end := time.Unix(2, 0).UTC()
 	rm := &metricdata.ResourceMetrics{
 		ScopeMetrics: []metricdata.ScopeMetrics{{
 			Metrics: []metricdata.Metrics{{
 				Name: "latency",
-				Data: metricdata.ExponentialHistogram[float64]{
+				Data: metricdata.ExponentialHistogram[N]{
 					Temporality: metricdata.CumulativeTemporality,
-					DataPoints: []metricdata.ExponentialHistogramDataPoint[float64]{{
+					DataPoints: []metricdata.ExponentialHistogramDataPoint[N]{{
 						StartTime:      start,
 						Time:           end,
-						Count:          3,
+						Count:          6,
 						Sum:            6,
 						Scale:          2,
 						ZeroCount:      1,
-						PositiveBucket: metricdata.ExponentialBucket{Offset: 1, Counts: []uint64{2}},
+						ZeroThreshold:  0.5,
+						PositiveBucket: metricdata.ExponentialBucket{Offset: 1, Counts: []uint64{2, 3}},
+						NegativeBucket: metricdata.ExponentialBucket{Offset: -2, Counts: []uint64{4}},
 					}},
 				},
 			}},
@@ -245,13 +258,22 @@ func TestWithoutTimestampsExponentialHistogram(t *testing.T) {
 	dp := got.ScopeMetrics[0].Metrics[0].Data.DataPoints[0]
 	assert.Equal(t, "0001-01-01T00:00:00Z", dp["StartTime"])
 	assert.Equal(t, "0001-01-01T00:00:00Z", dp["Time"])
-	assert.EqualValues(t, 3, dp["Count"])
+	assert.EqualValues(t, 6, dp["Count"])
 	assert.EqualValues(t, 6, dp["Sum"])
 	assert.EqualValues(t, 2, dp["Scale"])
 	assert.EqualValues(t, 1, dp["ZeroCount"])
+	assert.InDelta(t, 0.5, dp["ZeroThreshold"], 0)
+	assert.Equal(t,
+		map[string]any{"Offset": float64(1), "Counts": []any{float64(2), float64(3)}},
+		dp["PositiveBucket"],
+	)
+	assert.Equal(t,
+		map[string]any{"Offset": float64(-2), "Counts": []any{float64(4)}},
+		dp["NegativeBucket"],
+	)
 
 	// The input must be left untouched.
-	in := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.ExponentialHistogram[float64]).DataPoints[0]
+	in := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.ExponentialHistogram[N]).DataPoints[0]
 	assert.Equal(t, start, in.StartTime)
 	assert.Equal(t, end, in.Time)
 }
