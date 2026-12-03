@@ -5,4 +5,4 @@ package internal
 
 // Version is the current release version of the OpenTelemetry stdoutlog
 // exporter in use.
-const Version = "v1.48.0"
+const Version = "1.48.0"
