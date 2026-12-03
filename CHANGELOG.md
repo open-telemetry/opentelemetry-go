@@ -74,6 +74,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
+- Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit.
 - Combine multiple `tracestate` header values via `ValuesGetter` in `TraceContext.Extract` in `go.opentelemetry.io/otel/propagation`. (#9581)
 - Ignore optional whitespace-only list-members when parsing `tracestate` headers in `ParseTraceState` in `go.opentelemetry.io/otel/trace`. (#9582)
 - Percent-encoded whitespace in `OTEL_EXPORTER_OTLP_*_HEADERS` environment values is now preserved by the `convHeaders` functions in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. (#9253)

@@ -622,21 +622,18 @@ func Parse(bStr string) (Baggage, error) {
 		}
 
 		// Check byte size limit.
-		// Account for comma separator between members.
+		// sizes tracks each key's encoded length excluding comma separators.
 		memberBytes := len(m.String())
-		_, existingKey := b[m.key]
-		if !existingKey && len(b) > 0 {
-			memberBytes++ // comma separator only for new keys
-		}
-
-		// Calculate new totalBytes if we add/overwrite this key
 		var newTotalBytes int
 		if oldSize, exists := sizes[m.key]; exists {
-			// Overwriting existing key: subtract old size, add new size
+			// Overwriting existing key: subtract old size, add new size.
 			newTotalBytes = totalBytes - oldSize + memberBytes
 		} else {
-			// New key
+			// New key: account for comma separator when baggage is non-empty.
 			newTotalBytes = totalBytes + memberBytes
+			if len(b) > 0 {
+				newTotalBytes++
+			}
 		}
 
 		if newTotalBytes > maxBytesPerBaggageString {
