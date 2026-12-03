@@ -230,6 +230,52 @@ func TestThrottledRetryGreaterThanMaxElapsedTime(t *testing.T) {
 	}).Error(), "max retry time would elapse: ")
 }
 
+func TestRetryDelayGreaterThanMaxElapsedTime(t *testing.T) {
+	tests := []struct {
+		name     string
+		throttle time.Duration
+		backoff  time.Duration
+	}{
+		{
+			name:     "OverflowingThrottle",
+			throttle: math.MaxInt64,
+			backoff:  time.Nanosecond,
+		},
+		{
+			name:     "BackoffLongerThanThrottle",
+			throttle: time.Second,
+			backoff:  time.Hour,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			origWait := waitFunc
+			t.Cleanup(func() { waitFunc = origWait })
+			waitFunc = func(context.Context, time.Duration) error {
+				t.Error("retry waited beyond the maximum elapsed time")
+				return assert.AnError
+			}
+
+			reqFunc := Config{
+				Enabled:         true,
+				InitialInterval: test.backoff,
+				MaxInterval:     test.backoff,
+				MaxElapsedTime:  time.Minute,
+			}.RequestFunc(func(error) (bool, time.Duration) {
+				return true, test.throttle
+			})
+
+			requestErr := errors.New("request failed")
+			err := reqFunc(t.Context(), func(context.Context) error {
+				return requestErr
+			})
+			assert.ErrorIs(t, err, requestErr)
+			assert.Contains(t, err.Error(), "max retry time would elapse")
+		})
+	}
+}
+
 func TestMaxElapsedTime(t *testing.T) {
 	ev := func(error) (bool, time.Duration) { return true, 0 }
 	delay := time.Nanosecond
