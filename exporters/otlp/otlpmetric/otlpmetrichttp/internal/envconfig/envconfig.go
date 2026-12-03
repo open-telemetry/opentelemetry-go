@@ -184,15 +184,14 @@ func stringToHeader(value string) map[string]string {
 			continue
 		}
 
-		// Only decode the value.
-		value, err := url.PathUnescape(v)
+		// Trim format whitespace before decoding so encoded whitespace is preserved.
+		value, err := url.PathUnescape(strings.TrimSpace(v))
 		if err != nil {
 			global.Error(err, "escape header value", "value", v)
 			continue
 		}
-		trimmedValue := strings.TrimSpace(value)
 
-		headers[trimmedName] = trimmedValue
+		headers[trimmedName] = value
 	}
 
 	return headers

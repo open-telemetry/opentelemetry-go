@@ -552,6 +552,36 @@ func TestStringToHeader(t *testing.T) {
 			want:  map[string]string{"userId": "alice"},
 		},
 		{
+			name:  "encoded surrounding spaces",
+			value: "tag=%20demo%20",
+			want:  map[string]string{"tag": " demo "},
+		},
+		{
+			name:  "raw and encoded spaces",
+			value: " tag = %20demo%20 ",
+			want:  map[string]string{"tag": " demo "},
+		},
+		{
+			name:  "encoded tabs",
+			value: "tag=%09demo%09",
+			want:  map[string]string{"tag": "\tdemo\t"},
+		},
+		{
+			name:  "encoded unicode whitespace",
+			value: "tag=%C2%A0demo%C2%A0",
+			want:  map[string]string{"tag": "\u00a0demo\u00a0"},
+		},
+		{
+			name:  "encoded whitespace only",
+			value: "tag=%20",
+			want:  map[string]string{"tag": " "},
+		},
+		{
+			name:  "empty value",
+			value: "tag=",
+			want:  map[string]string{"tag": ""},
+		},
+		{
 			name:  "simple test with spaces",
 			value: " userId = alice  ",
 			want:  map[string]string{"userId": "alice"},
