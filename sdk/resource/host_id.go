@@ -37,13 +37,13 @@ type hostIDReaderBSD struct {
 // If neither location yields an id an error will be returned.
 func (r *hostIDReaderBSD) read() (string, error) {
 	if result, err := r.readFile("/etc/hostid"); err == nil {
-		if id := strings.TrimSpace(result); id != "" {
+		if id, ok := trimmed(result); ok {
 			return id, nil
 		}
 	}
 
 	if result, err := r.execCommand("/bin/kenv", "-q", "smbios.system.uuid"); err == nil {
-		if id := strings.TrimSpace(result); id != "" {
+		if id, ok := trimmed(result); ok {
 			return id, nil
 		}
 	}
@@ -78,6 +78,13 @@ func (r *hostIDReaderDarwin) read() (string, error) {
 	return "", errors.New("could not parse IOPlatformUUID")
 }
 
+// trimmed returns s without surrounding whitespace and reports whether the
+// result is non-empty.
+func trimmed(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	return s, s != ""
+}
+
 type hostIDReaderLinux struct {
 	readFile fileReader
 }
@@ -87,13 +94,13 @@ type hostIDReaderLinux struct {
 // location yields an ID an error will be returned.
 func (r *hostIDReaderLinux) read() (string, error) {
 	if result, err := r.readFile("/etc/machine-id"); err == nil {
-		if id := strings.TrimSpace(result); id != "" {
+		if id, ok := trimmed(result); ok {
 			return id, nil
 		}
 	}
 
 	if result, err := r.readFile("/var/lib/dbus/machine-id"); err == nil {
-		if id := strings.TrimSpace(result); id != "" {
+		if id, ok := trimmed(result); ok {
 			return id, nil
 		}
 	}
