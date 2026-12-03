@@ -732,7 +732,9 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 		return
 	}
 
-	attrs, _, _ := attrnorm.KeyValuesDedupLimitDepth(
+	// KeyValuesDedupLimitDepth returns the caller's slice when nothing needs
+	// normalizing, and a fresh slice when something does.
+	attrs, depthLimited, deduplicated := attrnorm.KeyValuesDedupLimitDepth(
 		link.Attributes,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
 	)
@@ -750,10 +752,12 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 	}
 
 	// The caller owns link.Attributes and is free to reuse or modify it after
-	// this call, so record a copy of what was kept.
-	// KeyValuesDedupLimitDepth returns its input slice unchanged when there is
-	// nothing to normalize, so the copy cannot be skipped.
-	if len(l.Attributes) > 0 {
+	// this call, so record a copy of what was kept. The copy is only needed
+	// when the kept attributes are still the caller's slice and the link is
+	// recorded: when normalization replaced the slice, or LinkCountLimit drops
+	// the link, there is nothing to copy.
+	if s.tracer.provider.spanLimits.LinkCountLimit != 0 &&
+		len(l.Attributes) > 0 && !depthLimited && !deduplicated {
 		l.Attributes = append([]attribute.KeyValue(nil), l.Attributes...)
 	}
 

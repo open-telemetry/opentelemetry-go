@@ -25,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
+	"go.opentelemetry.io/otel/sdk/internal/attrnorm"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
@@ -3464,4 +3465,77 @@ func TestSpanLinkCopiesAttributes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAddLinkAllocations(t *testing.T) {
+	attrs := make([]attribute.KeyValue, 128)
+	for i := range attrs {
+		attrs[i] = attribute.String(fmt.Sprintf("key%d", i), "value")
+	}
+	// A map value with a duplicate key needs normalization, so
+	// KeyValuesDedupLimitDepth returns a fresh slice.
+	normalized := []attribute.KeyValue{
+		attribute.Map("map", attribute.String("key", "one"), attribute.String("key", "two")),
+	}
+
+	// The count limit drops every attribute, so the copy is skipped and the
+	// caller's slice is never touched.
+	t.Run("countLimitDropsAll", func(t *testing.T) {
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: 0,
+			LinkCountLimit:             1,
+		}))
+		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+		}); allocs != 0 {
+			t.Errorf("allocations per AddLink = %v, want 0 when the count limit drops every attribute", allocs)
+		}
+	})
+
+	// LinkCountLimit drops the link entirely, so copying its attributes
+	// before s.links.add would only be discarded.
+	t.Run("linkCountLimitDropsLink", func(t *testing.T) {
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: -1,
+			LinkCountLimit:             0,
+		}))
+		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+		}); allocs != 0 {
+			t.Errorf("allocations per AddLink = %v, want 0 when LinkCountLimit drops the link", allocs)
+		}
+	})
+
+	t.Run("normalizationReplacedSlice", func(t *testing.T) {
+		// Normalization already allocates its own slice, so AddLink must not
+		// allocate more than KeyValuesDedupLimitDepth does on its own.
+		baseline := testing.AllocsPerRun(100, func() {
+			_, _, _ = attrnorm.KeyValuesDedupLimitDepth(normalized, -1)
+		})
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: -1,
+			LinkCountLimit:             1,
+		}))
+		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: normalized})
+		}); allocs != baseline {
+			t.Errorf("allocations per AddLink = %v, want the %v normalization allocates without the extra copy", allocs, baseline)
+		}
+	})
+
+	t.Run("callerSliceIsCopied", func(t *testing.T) {
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: -1,
+			LinkCountLimit:             1,
+		}))
+		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+		}); allocs != 1 {
+			t.Errorf("allocations per AddLink = %v, want 1 for copying the caller's slice", allocs)
+		}
+	})
 }
