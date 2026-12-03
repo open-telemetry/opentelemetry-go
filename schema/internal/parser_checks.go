@@ -14,8 +14,9 @@ import (
 	"github.com/Masterminds/semver/v3"
 )
 
-// CheckFileFormatField validates the file format field according to the rules here:
-// https://github.com/open-telemetry/oteps/blob/main/text/0152-telemetry-schemas.md#schema-file-format-number
+// CheckFileFormatField validates the file format field according to the rules defined in [OTEP 0152-telemetry-schemas]
+//
+// [OTEP 0152-telemetry-schemas]: https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0152-telemetry-schemas.md#schema-file-format-number
 func CheckFileFormatField(fileFormat string, supportedFormatMajor, supportedFormatMinor int) error {
 	// Verify that the version number in the file is a semver.
 	fileFormatParsed, err := semver.StrictNewVersion(fileFormat)

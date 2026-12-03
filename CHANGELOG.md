@@ -75,6 +75,23 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 ### Fixed
 
 - Keep a data point attribute instead of dropping the metric when it shares its name with a resource attribute added by `WithResourceAsConstantLabels` in `go.opentelemetry.io/otel/exporters/prometheus`. (#9673)
+- Reject a negative or unrepresentable timeout in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. A negative `WithTimeout` argument and a negative or overflowing `OTEL_EXPORTER_OTLP_*_TIMEOUT` value are ignored and reported through the error handler; the default timeout applies only when no other valid timeout is configured. (#9254)
+- Remove the leading `v` prefix from the self-observability instrumentation scope version in `go.opentelemetry.io/otel/exporters/stdout/stdoutlog` to match other exporters. (#9689)
+- Preserve percent-encoded surrounding whitespace in environment-configured header values in
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`, and
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9666)
+- Fix the OTLP retry `MaxElapsedTime` check to include the backoff delay in
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc`,
+  and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`,
+  so a retry that cannot fit in the retry budget is abandoned before waiting. (#9632)
+- Export the trace state of span links as `Link.trace_state` in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. It was previously dropped. (#9611)
+- Combine multiple `tracestate` header values via `ValuesGetter` in `TraceContext.Extract` in `go.opentelemetry.io/otel/propagation`. (#9581)
 - Ignore optional whitespace-only list-members when parsing `tracestate` headers in `ParseTraceState` in `go.opentelemetry.io/otel/trace`. (#9582)
 - Percent-encoded whitespace in `OTEL_EXPORTER_OTLP_*_HEADERS` environment values is now preserved by the `convHeaders` functions in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. (#9253)
 - Record `otel.sdk.processor.log.processed` with `error.type="queue_full"` synchronously when `BatchProcessor.OnEmit` drops a log record due to a full queue in `go.opentelemetry.io/otel/sdk/log`. (#9524)
