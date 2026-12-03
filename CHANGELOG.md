@@ -74,6 +74,11 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Fixed
 
+- Preserve percent-encoded surrounding whitespace in environment-configured header values in
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`,
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`, and
+  `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9666)
 - Fix the OTLP retry `MaxElapsedTime` check to include the backoff delay in
   `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`,
   `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`,
