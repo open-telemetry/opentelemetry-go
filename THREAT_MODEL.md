@@ -53,3 +53,7 @@ authenticated-client exclusions in the
 Assess these reports for software weaknesses that can degrade availability
 using the shared policy's
 [availability criteria](https://github.com/open-telemetry/.github/blob/main/SECURITY.md#availability-assessment).
+
+For example, a host application can pass baggage headers from an authenticated
+caller to the core Go propagator. A flaw in the propagator could affect the host
+application's availability.
