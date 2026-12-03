@@ -1180,10 +1180,9 @@ func BenchmarkPeriodicReaderInstrumentation(b *testing.B) {
 		setErrorHandler(b, otel.ErrorHandlerFunc(func(error) {}))
 
 		if withInstrumentationMP {
-			// Set up a meter provider for instrumentation to use
+			// Set up and register a meter provider for instrumentation to use.
 			instrumentationReader := NewManualReader()
 			instrumentationMP := NewMeterProvider(WithReader(instrumentationReader))
-			// Clean up the instrumentation meter provider
 			b.Cleanup(func() {
 				_ = instrumentationMP.Shutdown(b.Context())
 			})
