@@ -199,7 +199,7 @@ Two complementary mechanisms cover trace correlation in Go:
 
 ## Benchmarking
 
-Benchmarks cover pprof decoding/conversion (`BenchmarkParseAndConvertHeap`, `BenchmarkRuntimeProducerProduce`) and OTLP dictionary construction (`BenchmarkExportRequest`) without network I/O. Baseline `benchstat` results are tracked in [#9558](https://github.com/open-telemetry/opentelemetry-go/pull/9558), [#9559](https://github.com/open-telemetry/opentelemetry-go/pull/9559), [#9546](https://github.com/open-telemetry/opentelemetry-go/pull/9546), and [#9547](https://github.com/open-telemetry/opentelemetry-go/pull/9547).
+Benchmarks cover pprof decoding/conversion (`BenchmarkParseAndConvertHeap`, `BenchmarkRuntimeProducerProduce`), OTLP dictionary construction (`BenchmarkExportRequest`), and exporter `OTEL_GO_X_OBSERVABILITY` enabled vs. disabled overhead (per `CONTRIBUTING.md`) without network I/O. Baseline `benchstat` results are tracked in [#9558](https://github.com/open-telemetry/opentelemetry-go/pull/9558), [#9559](https://github.com/open-telemetry/opentelemetry-go/pull/9559), [#9546](https://github.com/open-telemetry/opentelemetry-go/pull/9546), and [#9547](https://github.com/open-telemetry/opentelemetry-go/pull/9547).
 
 To validate keeping `goroutine` profiling enabled by default in `RuntimeProducer`, [#9559](https://github.com/open-telemetry/opentelemetry-go/pull/9559) will also include parameterized high-goroutine-count benchmarks (1k, 10k, and 100k live goroutines comparing default collection against `WithoutGoroutineProfile`) measuring collection latency, allocations, and STW pause impact. If the 100k-goroutine pause or allocation overhead is too high for a default, `goroutine` profiling will move to opt-in (`WithGoroutineProfile`) before `v0.0.0` lands.
 
