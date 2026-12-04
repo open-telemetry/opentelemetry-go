@@ -361,13 +361,13 @@ func TestNewConfig(t *testing.T) {
 				retryCfg: newSetting(defaultRetryCfg),
 			},
 			errs: []string{
-				`invalid OTEL_EXPORTER_OTLP_LOGS_ENDPOINT value %invalid: parse "%invalid": invalid URL escape "%in"`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: invalid URL`,
 				`failed to load TLS:`,
 				`certificate not added`,
 				`tls: failed to find any PEM data in certificate input`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_HEADERS value invalid key=value: invalid header key: invalid key`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_COMPRESSION value xz: unknown compression: xz`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_TIMEOUT value 100 seconds: strconv.ParseInt: parsing "100 seconds": invalid syntax`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_HEADERS: invalid header key`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_COMPRESSION: unknown compression`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: invalid duration: expected integer milliseconds`,
 			},
 		},
 		{
@@ -490,7 +490,7 @@ func TestNewConfig(t *testing.T) {
 			name: "with percent-encoded headers",
 			envars: map[string]string{
 				"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT":           "https://env.endpoint:8080/prefix",
-				"OTEL_EXPORTER_OTLP_LOGS_HEADERS":            "user%2Did=42,user%20name=alice%20smith",
+				"OTEL_EXPORTER_OTLP_LOGS_HEADERS":            "user-id=42,user-name=alice%20smith",
 				"OTEL_EXPORTER_OTLP_LOGS_COMPRESSION":        "gzip",
 				"OTEL_EXPORTER_OTLP_LOGS_TIMEOUT":            "15000",
 				"OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE":        "cert_path",
@@ -501,7 +501,7 @@ func TestNewConfig(t *testing.T) {
 				endpoint:    newSetting("env.endpoint:8080"),
 				insecure:    newSetting(false),
 				tlsCfg:      newSetting(tlsCfg),
-				headers:     newSetting(map[string]string{"user%2Did": "42", "user%20name": "alice smith"}),
+				headers:     newSetting(map[string]string{"user-id": "42", "user-name": "alice smith"}),
 				compression: newSetting(GzipCompression),
 				timeout:     newSetting(15 * time.Second),
 				retryCfg:    newSetting(defaultRetryCfg),
@@ -732,10 +732,9 @@ func TestConvHeaders(t *testing.T) {
 			name:  "invalid key",
 			value: "%XX=missing,userId=alice",
 			want: map[string]string{
-				"%XX":    "missing",
 				"userId": "alice",
 			},
-			wantErr: false,
+			wantErr: true,
 		},
 		{
 			name:  "invalid value",
@@ -815,8 +814,8 @@ func TestConvCompressionIsCaseInsensitive(t *testing.T) {
 		{in: "NONE", want: NoCompression},
 		{in: "NoNe", want: NoCompression},
 		{in: "", want: NoCompression},
-		{in: "xz", wantErr: "unknown compression: xz"},
-		{in: "GZIP ", wantErr: "unknown compression: GZIP "},
+		{in: "xz", wantErr: "unknown compression"},
+		{in: "GZIP ", wantErr: "unknown compression"},
 	}
 	for _, tc := range tests {
 		got, err := convCompression(tc.in)
