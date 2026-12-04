@@ -131,30 +131,32 @@ func WithCertPool(n string, fn func(*x509.CertPool)) ConfigFn {
 	}
 }
 
+func (e *EnvOptionsReader) firstEnvValue(names []string) (string, bool) {
+	for _, n := range names {
+		if v, ok := e.GetEnvValue(n); ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
 // WithClientCert returns a ConfigFn that resolves the client certificate and the client key independently of each other: each is read from the first non-empty environment variable in its candidate list, ncs and nks. If both are found, they are parsed as a crypto/tls.Certificate and it is passed to fn. If only one of the two is configured, an error is reported and fn is not called.
 func WithClientCert(ncs, nks []string, fn func(tls.Certificate)) ConfigFn {
 	return func(e *EnvOptionsReader) {
-		vc, okc := "", false
-		for _, n := range ncs {
-			if v, ok := e.GetEnvValue(n); ok {
-				vc, okc = v, true
-				break
-			}
-		}
-		vk, okk := "", false
-		for _, n := range nks {
-			if v, ok := e.GetEnvValue(n); ok {
-				vk, okk = v, true
-				break
-			}
-		}
+		vc, okc := e.firstEnvValue(ncs)
+		vk, okk := e.firstEnvValue(nks)
 		if !okc && !okk {
 			return
 		}
 		if !okc || !okk {
+			missing := "client key"
+			if !okc {
+				missing = "client certificate"
+			}
 			global.Error(
 				errors.New("incomplete mTLS configuration"),
 				"both a client certificate and a client key are required",
+				"missing", missing,
 			)
 			return
 		}

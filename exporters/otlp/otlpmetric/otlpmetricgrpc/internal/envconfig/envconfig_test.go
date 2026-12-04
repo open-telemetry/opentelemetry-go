@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/otel/internal/global"
 )
@@ -530,38 +531,39 @@ func TestWithClientCert(t *testing.T) {
 	logs := recordGlobalLogs(t)
 
 	var option testOption
-	apply := func(r EnvOptionsReader) *tls.Config {
+	apply := func(r EnvOptionsReader) (*tls.Config, bool) {
+		option.TestTLS = nil
+		invoked := false
 		r.Apply(
 			WithClientCert(
 				[]string{"METRICS_CLIENT_CERTIFICATE", "CLIENT_CERTIFICATE"},
 				[]string{"METRICS_CLIENT_KEY", "CLIENT_KEY"},
 				func(c tls.Certificate) {
+					invoked = true
 					option = testOption{TestTLS: &tls.Config{Certificates: []tls.Certificate{c}}}
 				},
 			),
 		)
 		cfg := option.TestTLS
 		option.TestTLS = nil
-		return cfg
+		return cfg, invoked
 	}
 
 	// Only the generic tier is configured.
-	cfg := apply(newReader(map[string]string{
+	cfg, ok := apply(newReader(map[string]string{
 		"CLIENT_CERTIFICATE": "/generic/tls.crt",
 		"CLIENT_KEY":         "/generic/tls.key",
 	}, weakFiles))
-	if assert.NotNil(t, cfg) {
-		assert.Equal(t, cert, cfg.Certificates[0])
-	}
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
 
 	// Only the signal-specific tier is configured.
-	cfg = apply(newReader(map[string]string{
+	cfg, ok = apply(newReader(map[string]string{
 		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
 		"METRICS_CLIENT_KEY":         "/signal/tls.key",
 	}, weakFiles))
-	if assert.NotNil(t, cfg) {
-		assert.Equal(t, cert, cfg.Certificates[0])
-	}
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
 
 	// Both tiers are configured: the signal-specific variables take precedence.
 	var read []string
@@ -574,20 +576,18 @@ func TestWithClientCert(t *testing.T) {
 		read = append(read, n)
 		return weakFiles(n)
 	})
-	cfg = apply(r)
-	if assert.NotNil(t, cfg) {
-		assert.Equal(t, cert, cfg.Certificates[0])
-	}
+	cfg, ok = apply(r)
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
 	assert.Equal(t, []string{"/signal/tls.crt", "/signal/tls.key"}, read)
 
 	// Mixed tiers: the certificate and key are resolved independently.
-	cfg = apply(newReader(map[string]string{
+	cfg, ok = apply(newReader(map[string]string{
 		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
 		"CLIENT_KEY":                 "/generic/tls.key",
 	}, weakFiles))
-	if assert.NotNil(t, cfg) {
-		assert.Equal(t, cert, cfg.Certificates[0])
-	}
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
 
 	// A complete generic pair with a signal-specific certificate override: only the
 	// certificate is overridden, the key still comes from the generic tier.
@@ -600,10 +600,9 @@ func TestWithClientCert(t *testing.T) {
 		read = append(read, n)
 		return weakFiles(n)
 	})
-	cfg = apply(r)
-	if assert.NotNil(t, cfg) {
-		assert.Equal(t, cert, cfg.Certificates[0])
-	}
+	cfg, ok = apply(r)
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
 	assert.Equal(t, []string{"/signal/tls.crt", "/generic/tls.key"}, read)
 
 	// A complete generic pair with a signal-specific key override: only the key is
@@ -617,10 +616,9 @@ func TestWithClientCert(t *testing.T) {
 		read = append(read, n)
 		return weakFiles(n)
 	})
-	cfg = apply(r)
-	if assert.NotNil(t, cfg) {
-		assert.Equal(t, cert, cfg.Certificates[0])
-	}
+	cfg, ok = apply(r)
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
 	assert.Equal(t, []string{"/generic/tls.crt", "/signal/tls.key"}, read)
 
 	// A selected signal-specific certificate override that cannot be read is reported
@@ -637,7 +635,8 @@ func TestWithClientCert(t *testing.T) {
 		}
 		return weakFiles(n)
 	})
-	cfg = apply(r)
+	cfg, ok = apply(r)
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
 	assert.Nil(t, cfg)
 	assert.Equal(t, []string{"/signal/missing.crt"}, read)
 	assert.Contains(t, logs.String(), "read tls client cert")
@@ -657,7 +656,8 @@ func TestWithClientCert(t *testing.T) {
 		}
 		return weakFiles(n)
 	})
-	cfg = apply(r)
+	cfg, ok = apply(r)
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
 	assert.Nil(t, cfg)
 	assert.Equal(t, []string{"/generic/tls.crt", "/signal/missing.key"}, read)
 	assert.Contains(t, logs.String(), "read tls client key")
@@ -665,116 +665,53 @@ func TestWithClientCert(t *testing.T) {
 
 	// Only a client certificate is configured: nothing is applied and the incomplete
 	// configuration is reported.
-	cfg = apply(newReader(map[string]string{
+	cfg, ok = apply(newReader(map[string]string{
 		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
 	}, weakFiles))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
 	assert.Nil(t, cfg)
 	assert.Contains(t, logs.String(), "incomplete mTLS configuration")
 	assert.Contains(t, logs.String(), "both a client certificate and a client key are required")
+	assert.Contains(t, logs.String(), `"missing"="client key"`)
 	logs.Reset()
 
 	// Only a client key is configured: nothing is applied and the incomplete configuration is
 	// reported.
-	cfg = apply(newReader(map[string]string{
+	cfg, ok = apply(newReader(map[string]string{
 		"METRICS_CLIENT_KEY": "/signal/tls.key",
 	}, weakFiles))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
 	assert.Nil(t, cfg)
 	assert.Contains(t, logs.String(), "incomplete mTLS configuration")
 	assert.Contains(t, logs.String(), "both a client certificate and a client key are required")
+	assert.Contains(t, logs.String(), `"missing"="client certificate"`)
 	logs.Reset()
 
 	// Mismatched cert and key files: nothing is applied.
-	cfg = apply(newReader(map[string]string{
+	cfg, ok = apply(newReader(map[string]string{
 		"CLIENT_CERTIFICATE": "/generic/tls.crt",
 		"CLIENT_KEY":         "/generic/tls.crt",
 	}, weakFiles))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
 	assert.Nil(t, cfg)
 	logs.Reset()
 
 	// Read failures: nothing is applied.
-	cfg = apply(newReader(map[string]string{
+	cfg, ok = apply(newReader(map[string]string{
 		"CLIENT_CERTIFICATE": "/generic/tls.crt",
 		"CLIENT_KEY":         "/generic/tls.key",
 	}, func(string) ([]byte, error) {
 		return nil, errors.New("oops")
 	}))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
 	assert.Nil(t, cfg)
 	logs.Reset()
 
 	// No environment variables are configured: nothing is applied and nothing is reported.
-	assert.Nil(t, apply(newReader(nil, weakFiles)))
+	cfg, ok = apply(newReader(nil, weakFiles))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
+	assert.Nil(t, cfg)
 	assert.Empty(t, logs.String())
-}
-
-func TestWithClientCertMixedTier(t *testing.T) {
-	cert, err := tls.X509KeyPair([]byte(WeakCertificate), []byte(WeakKey))
-	assert.NoError(t, err)
-
-	readFile := func(n string) ([]byte, error) {
-		switch n {
-		case "/generic/tls.crt", "/signal/tls.crt":
-			return []byte(WeakCertificate), nil
-		case "/generic/tls.key", "/signal/tls.key":
-			return []byte(WeakKey), nil
-		}
-		return []byte{}, nil
-	}
-
-	var option testOption
-	// apply starts every scenario from a clean state and fails when the
-	// resolver does not hand a certificate to the callback. Without both
-	// guards a resolver that silently prefers the generic tier can skip the
-	// callback and still pass by reusing the previous scenario certificate.
-	apply := func(env map[string]string) *tls.Config {
-		option.TestTLS = nil
-		callbackInvoked := false
-		r := EnvOptionsReader{
-			GetEnv:   func(n string) string { return env[n] },
-			ReadFile: readFile,
-		}
-		r.Apply(
-			WithClientCert(
-				[]string{"METRICS_CLIENT_CERTIFICATE", "CLIENT_CERTIFICATE"},
-				[]string{"METRICS_CLIENT_KEY", "CLIENT_KEY"},
-				func(c tls.Certificate) {
-					callbackInvoked = true
-					option = testOption{TestTLS: &tls.Config{Certificates: []tls.Certificate{c}}}
-				},
-			),
-		)
-		if !assert.True(t, callbackInvoked, "WithClientCert callback was not invoked") {
-			return nil
-		}
-		cfg := option.TestTLS
-		if !assert.NotNil(t, cfg, "WithClientCert callback did not provide a TLS config") {
-			return nil
-		}
-		option.TestTLS = nil
-		return cfg
-	}
-
-	// Resolve a generic-only tier first, so the mixed-tier scenario below
-	// would inherit this certificate if its resolver skipped the callback.
-	cfg := apply(map[string]string{
-		"CLIENT_CERTIFICATE": "/generic/tls.crt",
-		"CLIENT_KEY":         "/generic/tls.key",
-	})
-	if assert.NotNil(t, cfg) {
-		if assert.Len(t, cfg.Certificates, 1) {
-			assert.Equal(t, cert, cfg.Certificates[0])
-		}
-	}
-
-	// Mixed tiers: signal-specific certificate with the generic key.
-	cfg = apply(map[string]string{
-		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
-		"CLIENT_KEY":                 "/generic/tls.key",
-	})
-	if assert.NotNil(t, cfg) {
-		if assert.Len(t, cfg.Certificates, 1) {
-			assert.Equal(t, cert, cfg.Certificates[0])
-		}
-	}
 }
 
 func TestStringToHeader(t *testing.T) {
