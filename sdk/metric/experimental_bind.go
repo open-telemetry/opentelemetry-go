@@ -31,19 +31,22 @@ func newBindMeter(base metric.Meter, m *meter) metric.Meter {
 	return &bindMeter{Meter: base, meter: m}
 }
 
-func (m *bindMeter) Int64Counter(name string, options ...metric.Int64CounterOption) (metric.Int64Counter, error) {
-	cfg := metric.NewInt64CounterConfig(options...)
-	inst := Instrument{
+func (m *bindMeter) instrument(name string, kind InstrumentKind, desc, unit string) Instrument {
+	return Instrument{
 		Name:        name,
-		Description: cfg.Description(),
-		Unit:        cfg.Unit(),
-		Kind:        InstrumentKindCounter,
+		Description: desc,
+		Unit:        unit,
+		Kind:        kind,
 		Scope:       m.meter.scope,
 	}
+}
+
+func (m *bindMeter) Int64Counter(name string, options ...metric.Int64CounterOption) (metric.Int64Counter, error) {
+	cfg := metric.NewInt64CounterConfig(options...)
 	return lookupBindableAdd(
 		&m.int64Counters,
 		m.meter.int64Resolver,
-		inst,
+		m.instrument(name, InstrumentKindCounter, cfg.Description(), cfg.Unit()),
 		defaultAttributes(options),
 		isOptIn(options),
 		func(b bindableAdd[int64]) metric.Int64Counter { return &bindInt64Counter{bindableAdd: b} },
@@ -52,17 +55,10 @@ func (m *bindMeter) Int64Counter(name string, options ...metric.Int64CounterOpti
 
 func (m *bindMeter) Float64Counter(name string, options ...metric.Float64CounterOption) (metric.Float64Counter, error) {
 	cfg := metric.NewFloat64CounterConfig(options...)
-	inst := Instrument{
-		Name:        name,
-		Description: cfg.Description(),
-		Unit:        cfg.Unit(),
-		Kind:        InstrumentKindCounter,
-		Scope:       m.meter.scope,
-	}
 	return lookupBindableAdd(
 		&m.float64Counters,
 		m.meter.float64Resolver,
-		inst,
+		m.instrument(name, InstrumentKindCounter, cfg.Description(), cfg.Unit()),
 		defaultAttributes(options),
 		isOptIn(options),
 		func(b bindableAdd[float64]) metric.Float64Counter { return &bindFloat64Counter{bindableAdd: b} },
@@ -74,17 +70,10 @@ func (m *bindMeter) Int64UpDownCounter(
 	options ...metric.Int64UpDownCounterOption,
 ) (metric.Int64UpDownCounter, error) {
 	cfg := metric.NewInt64UpDownCounterConfig(options...)
-	inst := Instrument{
-		Name:        name,
-		Description: cfg.Description(),
-		Unit:        cfg.Unit(),
-		Kind:        InstrumentKindUpDownCounter,
-		Scope:       m.meter.scope,
-	}
 	return lookupBindableAdd(
 		&m.int64UpDownCounters,
 		m.meter.int64Resolver,
-		inst,
+		m.instrument(name, InstrumentKindUpDownCounter, cfg.Description(), cfg.Unit()),
 		defaultAttributes(options),
 		isOptIn(options),
 		func(b bindableAdd[int64]) metric.Int64UpDownCounter { return &bindInt64UpDownCounter{bindableAdd: b} },
@@ -96,17 +85,10 @@ func (m *bindMeter) Float64UpDownCounter(
 	options ...metric.Float64UpDownCounterOption,
 ) (metric.Float64UpDownCounter, error) {
 	cfg := metric.NewFloat64UpDownCounterConfig(options...)
-	inst := Instrument{
-		Name:        name,
-		Description: cfg.Description(),
-		Unit:        cfg.Unit(),
-		Kind:        InstrumentKindUpDownCounter,
-		Scope:       m.meter.scope,
-	}
 	return lookupBindableAdd(
 		&m.float64UpDownCounters,
 		m.meter.float64Resolver,
-		inst,
+		m.instrument(name, InstrumentKindUpDownCounter, cfg.Description(), cfg.Unit()),
 		defaultAttributes(options),
 		isOptIn(options),
 		func(b bindableAdd[float64]) metric.Float64UpDownCounter {
