@@ -102,10 +102,23 @@ func (ln labelNamer) build(key string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	sanitized = validUTF8(sanitized)
 	if ln.cache != nil {
 		ln.cache[key] = sanitized
 	}
 	return sanitized, nil
+}
+
+// validUTF8 returns s with any invalid UTF-8 replaced by U+FFFD.
+//
+// Prometheus label names and values must be valid UTF-8. The client_golang
+// registry rejects a whole collection when one of them is not, so a single
+// invalid string fails every scrape of the process.
+func validUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "�")
 }
 
 // collector is used to implement prometheus.Collector.
@@ -315,7 +328,12 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 
 		if !c.disableScopeInfo {
 			kv.keys = append(kv.keys, scopeNameLabel, scopeVersionLabel, scopeSchemaLabel)
-			kv.vals = append(kv.vals, scopeMetrics.Scope.Name, scopeMetrics.Scope.Version, scopeMetrics.Scope.SchemaURL)
+			kv.vals = append(
+				kv.vals,
+				validUTF8(scopeMetrics.Scope.Name),
+				validUTF8(scopeMetrics.Scope.Version),
+				validUTF8(scopeMetrics.Scope.SchemaURL),
+			)
 
 			var e error
 			kv, e = appendScopeAttrs(kv, scopeMetrics.Scope.Attributes, ln)
@@ -767,8 +785,8 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 		// Do not perform sanitization if prometheus supports UTF-8.
 		for itr.Next() {
 			attr := itr.Attribute()
-			keys = append(keys, string(attr.Key))
-			values = append(values, attr.Value.String())
+			keys = append(keys, validUTF8(string(attr.Key)))
+			values = append(values, validUTF8(attr.Value.String()))
 		}
 	} else {
 		// It sanitizes invalid characters and handles duplicate keys
@@ -787,7 +805,7 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 			if err != nil {
 				return nil, nil, err
 			}
-			val := attr.Value.String()
+			val := validUTF8(attr.Value.String())
 			idx := -1
 			if keyIdx != nil {
 				if i, ok := keyIdx[key]; ok {
@@ -831,12 +849,12 @@ func appendScopeAttrs(kv keyVals, attrs attribute.Set, labelNamer labelNamer) (k
 	if labelNamer.UTF8Allowed {
 		for itr.Next() {
 			attr := itr.Attribute()
-			key := string(attr.Key)
+			key := validUTF8(string(attr.Key))
 			if isReservedScopeLabel(key) {
 				continue
 			}
 			kv.keys = append(kv.keys, scopeLabelPrefix+key)
-			kv.vals = append(kv.vals, attr.Value.String())
+			kv.vals = append(kv.vals, validUTF8(attr.Value.String()))
 		}
 		return kv, nil
 	}
@@ -859,7 +877,7 @@ func appendScopeAttrs(kv keyVals, attrs attribute.Set, labelNamer labelNamer) (k
 			continue
 		}
 		scopeKey := scopeLabelPrefix + key
-		val := attr.Value.String()
+		val := validUTF8(attr.Value.String())
 		idx := -1
 		if keyIdx != nil {
 			if i, ok := keyIdx[scopeKey]; ok {
@@ -1098,7 +1116,7 @@ func attributesToLabels(attrs []attribute.KeyValue, labelNamer labelNamer) (prom
 		if err != nil {
 			return nil, err
 		}
-		labels[name] = attr.Value.String()
+		labels[name] = validUTF8(attr.Value.String())
 	}
 	return labels, nil
 }

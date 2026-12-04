@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -169,6 +170,78 @@ func TestSanitizedCollisionKeyOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"otel_scope_C_D"}, kv.keys)
 	require.Equal(t, []string{"M;Z;A"}, kv.vals)
+}
+
+func TestInvalidUTF8Sanitized(t *testing.T) {
+	// A single label name or value that is not valid UTF-8 makes the
+	// client_golang registry reject the whole collection, so every scrape of
+	// the process fails until the series is gone.
+	const invalid = "Mozilla\xff/5.0"
+
+	t.Run("data_point_attributes", func(t *testing.T) {
+		attrs := attribute.NewSet(attribute.String("user.agent\xff", invalid))
+
+		for _, utf8Allowed := range []bool{true, false} {
+			keys, values, err := getAttrs(attrs, otlptranslator.LabelNamer{UTF8Allowed: utf8Allowed})
+			require.NoError(t, err)
+			require.Len(t, keys, 1)
+			require.True(t, utf8.ValidString(keys[0]), "key %q", keys[0])
+			require.Equal(t, []string{"Mozilla\uFFFD/5.0"}, values)
+		}
+	})
+
+	t.Run("scope_attributes", func(t *testing.T) {
+		attrs := attribute.NewSet(attribute.String("scope.attr\xff", invalid))
+
+		for _, utf8Allowed := range []bool{true, false} {
+			ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{UTF8Allowed: utf8Allowed}}
+			kv, err := appendScopeAttrs(keyVals{}, attrs, ln)
+			require.NoError(t, err)
+			require.Len(t, kv.keys, 1)
+			require.True(t, utf8.ValidString(kv.keys[0]), "key %q", kv.keys[0])
+			require.Equal(t, []string{"Mozilla\uFFFD/5.0"}, kv.vals)
+		}
+	})
+
+	t.Run("exemplar_labels", func(t *testing.T) {
+		labels, err := attributesToLabels([]attribute.KeyValue{
+			attribute.String("user.agent", invalid),
+		}, labelNamer{})
+		require.NoError(t, err)
+		require.Equal(t, prometheus.Labels{"user_agent": "Mozilla\uFFFD/5.0"}, labels)
+	})
+
+	t.Run("scrape_succeeds", func(t *testing.T) {
+		ctx := t.Context()
+		registry := prometheus.NewRegistry()
+		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo())
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		meter := provider.Meter("scope\xff", otelmetric.WithInstrumentationVersion("v1\xff"))
+		counter, err := meter.Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("user_agent", invalid)))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+
+		labels := map[string]string{}
+		for _, label := range got[0].Metric[0].Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		assert.Equal(t, map[string]string{
+			"otel_scope_name":       "scope\uFFFD",
+			"otel_scope_schema_url": "",
+			"otel_scope_version":    "v1\uFFFD",
+			"user_agent":            "Mozilla\uFFFD/5.0",
+		}, labels)
+	})
 }
 
 func TestAttributesToLabels(t *testing.T) {
