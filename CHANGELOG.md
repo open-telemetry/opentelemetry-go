@@ -9,6 +9,12 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ## [Unreleased]
 
+### Removed
+
+- Remove the deprecated `go.opentelemetry.io/otel/log/global` module and package from the repository.
+  The v1.48.0 compatibility module remains available for applications using the old import path.
+  To migrate, use `Logger`, `GetLoggerProvider`, and `SetLoggerProvider` from `go.opentelemetry.io/otel`. (#9710)
+  
 ### Fixed
 
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)

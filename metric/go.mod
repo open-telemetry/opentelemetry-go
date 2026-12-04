@@ -22,5 +22,3 @@ replace go.opentelemetry.io/otel => ../
 replace go.opentelemetry.io/otel/trace => ../trace
 
 replace go.opentelemetry.io/otel/log => ../log
-
-replace go.opentelemetry.io/otel/log/global => ../log/global
