@@ -31,6 +31,11 @@ type Exporter struct {
 	aggregationSelector metric.AggregationSelector
 
 	shutdownOnce sync.Once
+
+	// stopCtx is canceled to abort an in-flight export when the context passed
+	// to Shutdown is done before that export completes.
+	stopCtx  context.Context
+	stopFunc context.CancelFunc
 }
 
 func newExporter(c *client, cfg oconf.Config) (*Exporter, error) {
@@ -46,8 +51,11 @@ func newExporter(c *client, cfg oconf.Config) (*Exporter, error) {
 		as = metric.DefaultAggregationSelector
 	}
 
+	stopCtx, stopFunc := context.WithCancel(context.Background())
 	return &Exporter{
-		client: c,
+		client:   c,
+		stopCtx:  stopCtx,
+		stopFunc: stopFunc,
 
 		temporalitySelector: ts,
 		aggregationSelector: as,
@@ -74,7 +82,9 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 	otlpRm, err := transform.ResourceMetrics(rm)
 	// Best effort upload of transformable metrics.
 	e.clientMu.Lock()
-	upErr := e.client.UploadMetrics(ctx, otlpRm)
+	uploadCtx, release := e.cancelOnStop(ctx)
+	upErr := e.client.UploadMetrics(uploadCtx, otlpRm)
+	release()
 	e.clientMu.Unlock()
 	if upErr != nil {
 		if err == nil {
@@ -84,6 +94,17 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 		return fmt.Errorf("failed to upload incomplete metrics (%w): %w", err, upErr)
 	}
 	return err
+}
+
+// cancelOnStop returns a copy of ctx that is also canceled when stopFunc is
+// called. The returned function releases the associated resources.
+func (e *Exporter) cancelOnStop(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(e.stopCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // ForceFlush flushes any metric data held by an exporter.
@@ -103,11 +124,30 @@ func (*Exporter) ForceFlush(ctx context.Context) error {
 // This method returns an error if called after Shutdown.
 // This method returns an error if the method is canceled by the passed context.
 //
+// Shutdown waits for an in-flight Export to complete. If ctx is done first,
+// that Export is canceled and the context error is returned once the Exporter
+// has released its resources.
+//
 // This method is safe to call concurrently.
 func (e *Exporter) Shutdown(ctx context.Context) error {
 	err := errShutdown
 	e.shutdownOnce.Do(func() {
-		e.clientMu.Lock()
+		// Release stopCtx.
+		defer e.stopFunc()
+
+		acquired := make(chan struct{})
+		go func() {
+			e.clientMu.Lock()
+			close(acquired)
+		}()
+
+		select {
+		case <-acquired:
+		case <-ctx.Done():
+			e.stopFunc()
+			// The client cannot be released until the canceled export returns.
+			<-acquired
+		}
 		client := e.client
 		e.client = shutdownClient{}
 		e.clientMu.Unlock()
