@@ -13,6 +13,10 @@ with further details in the [versioning policy](VERSIONING.md).
 
 - Fix equality for float-slice values containing NaN in `go.opentelemetry.io/otel/attribute` by comparing their raw bits and preserving the original bits when reading them. Float-slice attribute values that differ only by `+0` and `-0` now compare unequal. (#9668)
 
+### Removed
+
+- Remove the deprecated `go.opentelemetry.io/otel/bridge/opencensus` module. Use native OpenTelemetry APIs and SDKs instead; see [Migrating from OpenCensus](https://opentelemetry.io/docs/specs/otel/compatibility/opencensus/#migration-path). (#9236)
+
 <!-- Released section -->
 <!-- Don't change this section unless doing release -->
 
