@@ -28,7 +28,10 @@ type experimentalMeterConfig struct {
 func newExperimentalMeterFactory(
 	options []experimentalOption,
 ) (meterFactoryFn meterFactory, shutdown func(context.Context) error) {
-	var conf experimentalMeterConfig
+	var (
+		conf            experimentalMeterConfig
+		hasConfigurator bool
+	)
 	for _, option := range options {
 		if opt, ok := option.(finishOption); ok && opt.FinishEnabled() {
 			if conf.finishRegistry == nil {
@@ -38,6 +41,9 @@ func newExperimentalMeterFactory(
 		if opt, ok := option.(bindOption); ok && opt.BindingEnabled() {
 			conf.bindEnabled = true
 		}
+		if _, ok := option.(meterConfiguratorOption); ok {
+			hasConfigurator = true
+		}
 	}
 	if conf.finishRegistry == nil && !conf.bindEnabled {
 		return defaultMeterFactory, nil
@@ -46,6 +52,12 @@ func newExperimentalMeterFactory(
 		global.Warn(
 			"combining experimental Finish and Binding options is not yet supported; " +
 				"Binding overrides Finish on supported instruments",
+		)
+	}
+	if hasConfigurator {
+		global.Warn(
+			"combining experimental MeterConfigurator with Finish or Binding options is not yet supported; " +
+				"MeterConfigurator overrides Finish and Binding",
 		)
 	}
 	var shutdownFn func(context.Context) error

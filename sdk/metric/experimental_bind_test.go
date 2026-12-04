@@ -89,22 +89,44 @@ func TestExperimentalMeterFactoryChecksAllBindOptions(t *testing.T) {
 }
 
 func TestBindWithFinishWarns(t *testing.T) {
-	var msgs []string
-	t.Cleanup(func(orig logr.Logger) func() {
-		otel.SetLogger(funcr.New(func(_, args string) {
-			msgs = append(msgs, args)
-		}, funcr.Options{Verbosity: 20}))
-		return func() { otel.SetLogger(orig) }
-	}(stdr.New(log.New(os.Stderr, "", log.LstdFlags|log.Lshortfile))))
+	cases := []struct {
+		name    string
+		options []Option
+		wantMsg string
+	}{
+		{
+			name:    "FinishAndBinding",
+			options: []Option{testFinishOption(true), testBindOption(true)},
+			wantMsg: "combining experimental Finish and Binding options is not yet supported",
+		},
+		{
+			name:    "MeterConfiguratorAndBinding",
+			options: []Option{testConfiguratorOpt{}, testBindOption(true)},
+			wantMsg: "combining experimental MeterConfigurator with Finish or Binding options is not yet supported",
+		},
+		{
+			name:    "MeterConfiguratorAndFinish",
+			options: []Option{testConfiguratorOpt{}, testFinishOption(true)},
+			wantMsg: "combining experimental MeterConfigurator with Finish or Binding options is not yet supported",
+		},
+	}
 
-	provider := NewMeterProvider(testFinishOption(true), testBindOption(true))
-	t.Cleanup(func() { assert.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context()))) })
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var msgs []string
+			t.Cleanup(func(orig logr.Logger) func() {
+				otel.SetLogger(funcr.New(func(_, args string) {
+					msgs = append(msgs, args)
+				}, funcr.Options{Verbosity: 20}))
+				return func() { otel.SetLogger(orig) }
+			}(stdr.New(log.New(os.Stderr, "", log.LstdFlags|log.Lshortfile))))
 
-	assert.Contains(
-		t,
-		strings.Join(msgs, "\n"),
-		"combining experimental Finish and Binding options is not yet supported",
-	)
+			provider := NewMeterProvider(tc.options...)
+			t.Cleanup(func() { assert.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context()))) })
+
+			assert.Contains(t, strings.Join(msgs, "\n"), tc.wantMsg)
+		})
+	}
 }
 
 func TestExperimentalBindConstruction(t *testing.T) {
