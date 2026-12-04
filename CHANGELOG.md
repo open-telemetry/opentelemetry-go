@@ -46,6 +46,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Changed
 
+- Skip map deduplication on each measurement when the attribute set has no `SLICE` or `MAP` value in `go.opentelemetry.io/otel/sdk/metric`. (#9289)
 - Move `go.opentelemetry.io/otel/log/global` from the Logs API to a deprecated compatibility module with a single planned release, v1.48.0.
   To keep using the existing import, run `go mod tidy` after upgrading the Logs API to record the compatibility module and its checksums.
   To migrate, use `Logger`, `GetLoggerProvider`, and `SetLoggerProvider` from `go.opentelemetry.io/otel`. (#9639)

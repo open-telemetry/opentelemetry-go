@@ -27,6 +27,8 @@ type (
 	// instead of a Set directly. Set has relatively poor performance when used
 	// as a map key compared to Distinct.
 	Set struct {
+		// internal/shared/attrnorm/dedup.go.tmpl mirrors these fields as rawSet and
+		// reads them via unsafe. Changing them breaks released SDK versions.
 		hash uint64
 		data any
 	}
