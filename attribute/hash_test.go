@@ -189,7 +189,9 @@ func TestHashKVs(t *testing.T) {
 }
 
 func TestHashFloat64SliceCompatibility(t *testing.T) {
-	values := []float64{math.Float64frombits(0x7ff8000000000042), math.Copysign(0, -1), 0, math.Inf(1), 1.25}
+	// Use a custom NaN payload to check that hashing preserves its bits.
+	nanWithPayload := math.Float64frombits(0x7ff8000000000042)
+	values := []float64{nanWithPayload, math.Copysign(0, -1), 0, math.Inf(1), 1.25}
 	for n := 0; n <= len(values); n++ {
 		t.Run(fmt.Sprintf("Len%d", n), func(t *testing.T) {
 			slice := values[:n]

@@ -814,9 +814,9 @@ func formatFloat64SliceValue(v any) string {
 	}
 }
 
-func formatFloat64Slice(vals []uint64) string {
+func formatFloat64Slice(bits []uint64) string {
 	var b strings.Builder
-	appendFloat64Slice(&b, vals)
+	appendFloat64Slice(&b, bits)
 	return b.String()
 }
 
@@ -841,13 +841,14 @@ func appendFloat64SliceValue(dst *strings.Builder, v any) {
 	}
 }
 
-func appendFloat64Slice(dst *strings.Builder, vals []uint64) {
-	dst.Grow(jsonArrayBracketsLen + len(vals)*(float64ArrayElemMaxLen+commaLen))
+// appendFloat64Slice formats bits obtained from math.Float64bits.
+func appendFloat64Slice(dst *strings.Builder, bits []uint64) {
+	dst.Grow(jsonArrayBracketsLen + len(bits)*(float64ArrayElemMaxLen+commaLen))
 	_ = dst.WriteByte('[')
 
 	var buf [float64ArrayElemMaxLen]byte
-	for i, bits := range vals {
-		val := math.Float64frombits(bits)
+	for i, b := range bits {
+		val := math.Float64frombits(b)
 		if i > 0 {
 			_ = dst.WriteByte(',')
 		}
