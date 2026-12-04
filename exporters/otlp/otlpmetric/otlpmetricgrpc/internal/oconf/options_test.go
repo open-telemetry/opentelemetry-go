@@ -16,8 +16,10 @@ import (
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc/internal/envconfig"
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/sdk/metric"
@@ -1031,6 +1033,64 @@ func TestCleanPath(t *testing.T) {
 	}
 }
 
+func TestWithEndpointURLRedaction(t *testing.T) {
+	const secret = "sentinel-credential"
+	var output string
+	original := global.GetLogger()
+	global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+	t.Cleanup(func() { global.SetLogger(original) })
+	_ = NewGRPCConfig(WithEndpointURL("https://user:" + secret + "@localhost/%XX"))
+	assert.Contains(t, output, "invalid URL")
+	assert.NotContains(t, output, secret)
+
+	output = ""
+	_ = NewHTTPConfig(WithEndpointURL("https://user:" + secret + "@localhost/%XX"))
+	assert.Contains(t, output, "invalid URL")
+	assert.NotContains(t, output, secret)
+}
+
+func TestWithHeadersDropsInvalidKeys(t *testing.T) {
+	const secret = "sentinel-credential"
+	var handled []error
+	original := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+	t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+	opts := []GenericOption{WithHeaders(map[string]string{"valid": "v", secret + " key": "v"})}
+	cfg := NewHTTPConfig(asHTTPOptions(opts)...)
+	assert.Equal(t, map[string]string{"valid": "v"}, cfg.Metrics.Headers)
+
+	require.Len(t, handled, 1)
+	assert.Contains(t, handled[0].Error(), "invalid header key")
+	assert.NotContains(t, handled[0].Error(), secret)
+}
+
+func TestWithHeadersDropsKeysInvalidForGRPC(t *testing.T) {
+	const secret = "sentinel-credential"
+	var handled []error
+	original := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+	t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+	// Valid HTTP header names that gRPC metadata rejects.
+	// U+212A (Kelvin sign) lowercases to the ASCII "k".
+	opts := []GenericOption{WithHeaders(map[string]string{
+		"valid":           "v",
+		"Valid-UPPER":     "v",
+		secret + "%":      "v",
+		secret + "!":      "v",
+		"\u212A" + secret: "v",
+	})}
+	cfg := NewGRPCConfig(asGRPCOptions(opts)...)
+	assert.Equal(t, map[string]string{"valid": "v", "Valid-UPPER": "v"}, cfg.Metrics.Headers)
+
+	require.Len(t, handled, 3)
+	for _, err := range handled {
+		assert.Contains(t, err.Error(), "invalid header key")
+		assert.NotContains(t, err.Error(), secret)
+	}
+}
+
 func TestWithEnvCompressionInvalidValue(t *testing.T) {
 	var output strings.Builder
 	origLogger := global.GetLogger()
@@ -1047,7 +1107,7 @@ func TestWithEnvCompressionInvalidValue(t *testing.T) {
 	reader.Apply(WithEnvCompression("COMPRESSION", func(Compression) { called = true }))
 	assert.False(t, called, "invalid values must not override existing configuration")
 	assert.Contains(t, output.String(), "OTEL_EXPORTER_OTLP_COMPRESSION")
-	assert.Contains(t, output.String(), "BoGuS")
+	assert.NotContains(t, output.String(), "BoGuS")
 	assert.Contains(t, output.String(), "Supported values:")
 	assert.Contains(t, output.String(), "gzip")
 	assert.Contains(t, output.String(), "none")
