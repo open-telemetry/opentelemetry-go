@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc/internal"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	collogpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	logpb "go.opentelemetry.io/proto/otlp/logs/v1"
+	"google.golang.org/grpc"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -132,6 +134,79 @@ func TestExporterExportConcurrentShutdown(t *testing.T) {
 
 	assert.ErrorIs(t, <-errCh, sdklog.ErrExporterShutdown)
 	assert.Zero(t, c.uploads, "client UploadLogs calls")
+}
+
+func TestExporterShutdownCancelsInFlightExport(t *testing.T) {
+	testCases := []struct {
+		name string
+		ctx  func(context.Context) (context.Context, context.CancelFunc)
+		want error
+	}{
+		{
+			name: "DeadlineExceeded",
+			ctx: func(parent context.Context) (context.Context, context.CancelFunc) {
+				return context.WithTimeout(parent, 10*time.Millisecond)
+			},
+			want: context.DeadlineExceeded,
+		},
+		{
+			name: "Canceled",
+			ctx: func(parent context.Context) (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(parent)
+				cancel()
+				return ctx, cancel
+			},
+			want: context.Canceled,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The collector never responds on its own.
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var startedOnce sync.Once
+			coll, err := newGRPCCollector(t.Context(), "", nil, grpc.UnaryInterceptor(
+				func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+					startedOnce.Do(func() { close(started) })
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+					return &collogpb.ExportLogsServiceResponse{}, nil
+				},
+			))
+			require.NoError(t, err)
+			t.Cleanup(coll.srv.Stop)
+			t.Cleanup(func() { close(release) })
+
+			// No export timeout: only Shutdown can end the export.
+			e, err := New(
+				t.Context(),
+				WithEndpoint(coll.listener.Addr().String()),
+				WithInsecure(),
+				WithTimeout(0),
+			)
+			require.NoError(t, err)
+
+			exportErr := make(chan error, 1)
+			go func() { exportErr <- e.Export(t.Context(), records) }()
+			<-started
+
+			ctx, cancel := tc.ctx(t.Context())
+			defer cancel()
+			shutdownErr := make(chan error, 1)
+			go func() { shutdownErr <- e.Shutdown(ctx) }()
+
+			select {
+			case err := <-shutdownErr:
+				assert.ErrorIs(t, err, tc.want)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Shutdown blocked after its context was done")
+			}
+			assert.Error(t, <-exportErr, "in-flight Export")
+		})
+	}
 }
 
 func TestExporterForceFlush(t *testing.T) {

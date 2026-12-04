@@ -18,6 +18,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- Cancel an in-flight export when the context passed to `Shutdown` is done in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc`, instead of blocking until the export finishes. (#9715)
 - Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
 - Fix equality for float-slice values containing NaN in `go.opentelemetry.io/otel/attribute` by comparing their raw bits and preserving the original bits when reading them. Float-slice attribute values that differ only by `+0` and `-0` now compare unequal. (#9668)
