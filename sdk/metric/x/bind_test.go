@@ -507,46 +507,6 @@ func TestBoundMultipleReadersAndViews(t *testing.T) {
 	), mergedHist.DataPoints[0].Attributes)
 }
 
-func TestBoundFallbackOnlyAggregation(t *testing.T) {
-	reader := sdkmetric.NewManualReader(sdkmetric.WithAggregationSelector(
-		func(sdkmetric.InstrumentKind) sdkmetric.Aggregation {
-			return sdkmetric.AggregationBase2ExponentialHistogram{MaxSize: 160, MaxScale: 20}
-		},
-	))
-	provider := sdkmetric.NewMeterProvider(
-		sdkmetric.WithReader(reader),
-		sdkmetricx.WithBinding(),
-	)
-	t.Cleanup(func() { assert.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context()))) })
-
-	counter, err := provider.Meter("test").Int64Counter("requests")
-	require.NoError(t, err)
-	bound := counter.(metricx.Int64CounterBinder).Bind(attribute.String("route", "/orders"))
-	assert.True(t, bound.Enabled(t.Context()))
-
-	bound.Add(t.Context(), 4)
-	bound.Add(t.Context(), 8, metric.WithAttributes(attribute.String("zone", "east")))
-
-	var rm metricdata.ResourceMetrics
-	require.NoError(t, reader.Collect(t.Context(), &rm))
-	require.Len(t, rm.ScopeMetrics, 1)
-	require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
-	expHist, ok := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.ExponentialHistogram[int64])
-	require.True(t, ok)
-
-	got := make(map[attribute.Set]int64, len(expHist.DataPoints))
-	for _, dp := range expHist.DataPoints {
-		got[dp.Attributes] = dp.Sum
-	}
-	assert.Equal(t, map[attribute.Set]int64{
-		attribute.NewSet(attribute.String("route", "/orders")): 4,
-		attribute.NewSet(
-			attribute.String("route", "/orders"),
-			attribute.String("zone", "east"),
-		): 8,
-	}, got)
-}
-
 func TestBoundComposableViewsAndOptIn(t *testing.T) {
 	for _, bindFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("bindFirst=%t", bindFirst), func(t *testing.T) {

@@ -456,4 +456,41 @@ func TestExperimentalBindRecordingAndFallback(t *testing.T) {
 		attribute.NewSet(routeHealth, status200): 4,
 		attribute.NewSet(status201):              5,
 	}, gotHist)
+
+	t.Run("FallbackOnlyAggregation", func(t *testing.T) {
+		expReader := NewManualReader(WithAggregationSelector(
+			func(InstrumentKind) Aggregation {
+				return AggregationBase2ExponentialHistogram{MaxSize: 160, MaxScale: 20}
+			},
+		))
+		expProvider := NewMeterProvider(
+			WithReader(expReader),
+			testBindOption(true),
+		)
+		t.Cleanup(func() { assert.NoError(t, expProvider.Shutdown(context.WithoutCancel(t.Context()))) })
+
+		expCounter, err := expProvider.Meter("test").Int64Counter("requests")
+		require.NoError(t, err)
+		expBound := expCounter.(metricx.Int64CounterBinder).Bind(routeOrders)
+		assert.True(t, expBound.Enabled(t.Context()))
+
+		expBound.Add(t.Context(), 4)
+		expBound.Add(t.Context(), 8, api.WithAttributes(attribute.String("zone", "east")))
+
+		var expRM metricdata.ResourceMetrics
+		require.NoError(t, expReader.Collect(t.Context(), &expRM))
+		require.Len(t, expRM.ScopeMetrics, 1)
+		require.Len(t, expRM.ScopeMetrics[0].Metrics, 1)
+		expHist, ok := expRM.ScopeMetrics[0].Metrics[0].Data.(metricdata.ExponentialHistogram[int64])
+		require.True(t, ok)
+
+		gotExp := make(map[attribute.Set]int64, len(expHist.DataPoints))
+		for _, dp := range expHist.DataPoints {
+			gotExp[dp.Attributes] = dp.Sum
+		}
+		assert.Equal(t, map[attribute.Set]int64{
+			attribute.NewSet(routeOrders):                                   4,
+			attribute.NewSet(routeOrders, attribute.String("zone", "east")): 8,
+		}, gotExp)
+	})
 }
