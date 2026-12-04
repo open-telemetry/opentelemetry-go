@@ -9,12 +9,12 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ## [Unreleased]
 
-<!-- Released section -->
-<!-- Don't change this section unless doing release -->
-
 ### Fixed
 
 - Fix equality for float-slice values containing NaN in `go.opentelemetry.io/otel/attribute` by comparing their raw bits and preserving the original bits when reading them. Float-slice attribute values that differ only by `+0` and `-0` now compare unequal. (#9668)
+
+<!-- Released section -->
+<!-- Don't change this section unless doing release -->
 
 ## [1.48.0/0.70.0/0.24.0/0.1.1] - 2026-12-03
 
