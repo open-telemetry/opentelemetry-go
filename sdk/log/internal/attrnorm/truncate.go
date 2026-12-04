@@ -468,20 +468,10 @@ func truncateShared(limit int, s string) (string, bool) {
 }
 
 // truncateUTF8Shared handles strings that truncateShared could not truncate on
-// the ASCII fast path. The caller guarantees that s[:ascii] is all ASCII, so
-// scanning resumes at ascii with ascii characters already counted.
+// the ASCII fast path. The caller guarantees that limit > 0, that len(s) >
+// limit, and that s[:ascii] is all ASCII, so scanning resumes at ascii with
+// ascii characters already counted.
 func truncateUTF8Shared(limit int, s string, ascii int) (string, bool) {
-	// This prioritizes performance in the following order based on the most
-	// common expected use cases.
-	//
-	//  - Values whose byte length does not exceed the limit.
-	//  - Strings with valid encodings that exceed the limit.
-	//  - No limit.
-	//  - Strings with invalid encodings that exceed the limit.
-	if limit < 0 || len(s) <= limit {
-		return s, false
-	}
-
 	// Optimistically, assume all valid UTF-8.
 	var b strings.Builder
 	count := ascii
@@ -495,10 +485,6 @@ func truncateUTF8Shared(limit int, s string, ascii int) (string, bool) {
 			continue
 		}
 
-		// A zero limit also truncates a leading invalid byte or U+FFFD.
-		if limit == 0 {
-			return "", false
-		}
 		// Range reports RuneError for both an invalid byte and a valid U+FFFD.
 		// Only a size-1 decoding indicates invalid UTF-8.
 		_, size := utf8.DecodeRuneInString(s[i:])

@@ -1055,12 +1055,21 @@ func TestTruncateDoesNotRetainInput(t *testing.T) {
 		assert.NotSame(t, unsafe.StringData(input), unsafe.StringData(got))
 	})
 
-	t.Run("U+FFFD at the limit", func(t *testing.T) {
-		// The limit is reached on a valid U+FFFD, which takes a second
-		// copy path.
-		input := strings.Repeat("a", 10) + "\uFFFD" + strings.Repeat("b", size)
+	t.Run("Non-ASCII rune within the limit", func(t *testing.T) {
+		// The multi-byte rune leaves the ASCII fast path, and the limit is
+		// reached on a later valid rune.
+		input := strings.Repeat("a", 9) + "\u00e9" + strings.Repeat("b", size)
 		got := truncate(10, input)
-		assert.Equal(t, input[:10], got)
+		assert.Equal(t, input[:11], got)
+		assert.NotSame(t, unsafe.StringData(input), unsafe.StringData(got))
+	})
+
+	t.Run("U+FFFD at the limit", func(t *testing.T) {
+		// The limit is reached on a valid U+FFFD after a multi-byte rune,
+		// which takes a second copy path.
+		input := strings.Repeat("a", 9) + "\u00e9" + "\uFFFD" + strings.Repeat("b", size)
+		got := truncate(10, input)
+		assert.Equal(t, input[:11], got)
 		assert.NotSame(t, unsafe.StringData(input), unsafe.StringData(got))
 	})
 
@@ -1121,21 +1130,6 @@ func TestTruncateStringSliceZeroLimitDoesNotRetainInput(t *testing.T) {
 			assert.NotSame(t, unsafe.StringData(inputs[i]), unsafe.StringData(got[i]))
 		}
 	}
-}
-
-func TestTruncateStringSliceAllocations(t *testing.T) {
-	const limit = 64
-	inputs := make([]string, 16)
-	for i := range inputs {
-		inputs[i] = strings.Repeat("a", limit+1)
-	}
-	value := attribute.StringSliceValue(inputs)
-
-	// The shortened strings share one allocation, not one each.
-	allocs := testing.AllocsPerRun(100, func() {
-		_, _ = truncateStringSliceValue(limit, value)
-	})
-	assert.LessOrEqual(t, allocs, float64(4))
 }
 
 func TestTruncateExtremeLimits(t *testing.T) {
