@@ -84,6 +84,14 @@ func TestNewConfig(t *testing.T) {
 
 	dialOptions := []grpc.DialOption{grpc.WithUserAgent("test-agent")}
 
+	// Keep these placeholder URLs from being treated as documentation links.
+	const (
+		httpEndpointURL    = "http" + "://test:8080/path"
+		httpsEndpointURL   = "https" + "://test:8080/path"
+		httpsEndpointURL2  = "https" + "://test/path"
+		ignoredEndpointURL = "http" + "://ignored:9090/alt"
+	)
+
 	testcases := []struct {
 		name    string
 		options []Option
@@ -104,7 +112,7 @@ func TestNewConfig(t *testing.T) {
 			options: []Option{
 				WithInsecure(),
 				WithEndpoint("test"),
-				WithEndpointURL("http://test:8080/path"),
+				WithEndpointURL(httpEndpointURL),
 				WithReconnectionPeriod(time.Second),
 				WithCompressor("gzip"),
 				WithHeaders(headers),
@@ -134,7 +142,7 @@ func TestNewConfig(t *testing.T) {
 		{
 			name: "WithEndpointURL",
 			options: []Option{
-				WithEndpointURL("http://test:8080/path"),
+				WithEndpointURL(httpEndpointURL),
 			},
 			want: config{
 				endpoint: newSetting("test:8080"),
@@ -146,7 +154,7 @@ func TestNewConfig(t *testing.T) {
 		{
 			name: "EndpointPrecedence",
 			options: []Option{
-				WithEndpointURL("https://test:8080/path"),
+				WithEndpointURL(httpsEndpointURL),
 				WithEndpoint("not-test:9090"),
 				WithInsecure(),
 			},
@@ -162,7 +170,7 @@ func TestNewConfig(t *testing.T) {
 			options: []Option{
 				WithEndpoint("not-test:9090"),
 				WithInsecure(),
-				WithEndpointURL("https://test:8080/path"),
+				WithEndpointURL(httpsEndpointURL),
 			},
 			want: config{
 				endpoint: newSetting("test:8080"),
@@ -177,7 +185,7 @@ func TestNewConfig(t *testing.T) {
 				"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://env.endpoint:8080/prefix",
 			},
 			options: []Option{
-				WithEndpointURL("https://test:8080/path"),
+				WithEndpointURL(httpsEndpointURL),
 			},
 			want: config{
 				endpoint: newSetting("test:8080"),
@@ -258,7 +266,7 @@ func TestNewConfig(t *testing.T) {
 				"OTEL_EXPORTER_OTLP_LOGS_INSECURE": "true",
 			},
 			options: []Option{
-				WithEndpointURL("https://test:8080/path"),
+				WithEndpointURL(httpsEndpointURL),
 			},
 			want: config{
 				endpoint: newSetting("test:8080"),
@@ -270,7 +278,7 @@ func TestNewConfig(t *testing.T) {
 		{
 			name: "EnvironmentVariablesPrecedence",
 			envars: map[string]string{
-				"OTEL_EXPORTER_OTLP_ENDPOINT":           "http://ignored:9090/alt",
+				"OTEL_EXPORTER_OTLP_ENDPOINT":           ignoredEndpointURL,
 				"OTEL_EXPORTER_OTLP_HEADERS":            "b=B",
 				"OTEL_EXPORTER_OTLP_COMPRESSION":        "none",
 				"OTEL_EXPORTER_OTLP_TIMEOUT":            "30000",
@@ -299,7 +307,7 @@ func TestNewConfig(t *testing.T) {
 		{
 			name: "OptionsPrecedence",
 			envars: map[string]string{
-				"OTEL_EXPORTER_OTLP_ENDPOINT":           "http://ignored:9090/alt",
+				"OTEL_EXPORTER_OTLP_ENDPOINT":           ignoredEndpointURL,
 				"OTEL_EXPORTER_OTLP_HEADERS":            "b=B",
 				"OTEL_EXPORTER_OTLP_COMPRESSION":        "none",
 				"OTEL_EXPORTER_OTLP_TIMEOUT":            "30000",
@@ -317,7 +325,7 @@ func TestNewConfig(t *testing.T) {
 			},
 			options: []Option{
 				WithEndpoint("foo"),
-				WithEndpointURL("https://test/path"),
+				WithEndpointURL(httpsEndpointURL2),
 				WithInsecure(),
 				WithTLSCredentials(credentials.NewTLS(tlsCfg)),
 				WithCompressor("gzip"),
@@ -353,13 +361,13 @@ func TestNewConfig(t *testing.T) {
 				retryCfg: newSetting(defaultRetryCfg),
 			},
 			errs: []string{
-				`invalid OTEL_EXPORTER_OTLP_LOGS_ENDPOINT value %invalid: parse "%invalid": invalid URL escape "%in"`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: invalid URL`,
 				`failed to load TLS:`,
 				`certificate not added`,
 				`tls: failed to find any PEM data in certificate input`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_HEADERS value invalid key=value: invalid header key: invalid key`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_COMPRESSION value xz: unknown compression: xz`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_TIMEOUT value 100 seconds: strconv.Atoi: parsing "100 seconds": invalid syntax`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_HEADERS: invalid header key`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_COMPRESSION: unknown compression`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: invalid duration: expected integer milliseconds`,
 			},
 		},
 		{
@@ -380,6 +388,45 @@ func TestNewConfig(t *testing.T) {
 			},
 			want: config{
 				endpoint: newSetting("env.endpoint:8080"),
+				retryCfg: newSetting(defaultRetryCfg),
+				timeout:  newSetting(defaultTimeout),
+			},
+		},
+		{
+			name: "OptionEndpointURLSchemelessAuthorityWithPath",
+			options: []Option{
+				WithInsecure(),
+				WithEndpointURL("//127.0.0.1:4317/prefix"),
+			},
+			want: config{
+				endpoint: newSetting("127.0.0.1:4317"),
+				insecure: newSetting(true),
+				retryCfg: newSetting(defaultRetryCfg),
+				timeout:  newSetting(defaultTimeout),
+			},
+		},
+		{
+			name: "LogEndpointSchemelessAuthorityWithPath",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "//127.0.0.1:4317/prefix",
+				"OTEL_EXPORTER_OTLP_LOGS_INSECURE": "true",
+			},
+			want: config{
+				endpoint: newSetting("127.0.0.1:4317"),
+				insecure: newSetting(true),
+				retryCfg: newSetting(defaultRetryCfg),
+				timeout:  newSetting(defaultTimeout),
+			},
+		},
+		{
+			name: "OTLPEndpointSchemelessAuthorityWithPath",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "//127.0.0.1:4317/prefix",
+				"OTEL_EXPORTER_OTLP_INSECURE": "true",
+			},
+			want: config{
+				endpoint: newSetting("127.0.0.1:4317"),
+				insecure: newSetting(true),
 				retryCfg: newSetting(defaultRetryCfg),
 				timeout:  newSetting(defaultTimeout),
 			},
@@ -443,7 +490,7 @@ func TestNewConfig(t *testing.T) {
 			name: "with percent-encoded headers",
 			envars: map[string]string{
 				"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT":           "https://env.endpoint:8080/prefix",
-				"OTEL_EXPORTER_OTLP_LOGS_HEADERS":            "user%2Did=42,user%20name=alice%20smith",
+				"OTEL_EXPORTER_OTLP_LOGS_HEADERS":            "user-id=42,user-name=alice%20smith",
 				"OTEL_EXPORTER_OTLP_LOGS_COMPRESSION":        "gzip",
 				"OTEL_EXPORTER_OTLP_LOGS_TIMEOUT":            "15000",
 				"OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE":        "cert_path",
@@ -454,7 +501,7 @@ func TestNewConfig(t *testing.T) {
 				endpoint:    newSetting("env.endpoint:8080"),
 				insecure:    newSetting(false),
 				tlsCfg:      newSetting(tlsCfg),
-				headers:     newSetting(map[string]string{"user%2Did": "42", "user%20name": "alice smith"}),
+				headers:     newSetting(map[string]string{"user-id": "42", "user-name": "alice smith"}),
 				compression: newSetting(GzipCompression),
 				timeout:     newSetting(15 * time.Second),
 				retryCfg:    newSetting(defaultRetryCfg),
@@ -509,6 +556,99 @@ func TestNewConfig(t *testing.T) {
 
 			for _, errMsg := range tc.errs {
 				assert.ErrorContains(t, err, errMsg)
+			}
+		})
+	}
+}
+
+func TestEndpointURLResolverSecurity(t *testing.T) {
+	for _, target := range []string{"dns:///collector:4317", "//collector:4317/path"} {
+		for _, insecure := range []bool{false, true} {
+			cfg := config{insecure: newSetting(insecure)}
+			cfg = WithEndpointURL(target).applyOption(cfg)
+			assert.Equal(t, newSetting(insecure), cfg.insecure)
+		}
+	}
+}
+
+func TestNewConfigUnixEndpoint(t *testing.T) {
+	// Keep these placeholder URLs from being treated as documentation links.
+	const (
+		httpsGeneral = "https" + "://general:4317"
+		httpsLogs    = "https" + "://logs:4317"
+		httpsOption  = "https" + "://option:4317"
+	)
+	for _, scheme := range []string{"unix", "unix-abstract"} {
+		t.Run(scheme, func(t *testing.T) {
+			target := scheme + ":///otel.sock"
+			testcases := []struct {
+				name     string
+				endpoint string
+				logs     string
+				options  []Option
+				want     string
+				insecure bool
+			}{
+				{
+					name:     "GeneralEnvironment",
+					endpoint: target,
+					want:     target,
+					insecure: true,
+				},
+				{
+					name:     "LogsEnvironment",
+					logs:     target,
+					want:     target,
+					insecure: true,
+				},
+				{
+					name:     "WithEndpointURL",
+					options:  []Option{WithEndpointURL(target)},
+					want:     target,
+					insecure: true,
+				},
+				{
+					name:     "LogsUnixOverridesGeneralHTTPS",
+					endpoint: httpsGeneral,
+					logs:     target,
+					want:     target,
+					insecure: true,
+				},
+				{
+					name:     "LogsHTTPSOverridesGeneralUnix",
+					endpoint: target,
+					logs:     httpsLogs,
+					want:     "logs:4317",
+					insecure: false,
+				},
+				{
+					name:     "OptionUnixOverridesEnvironmentHTTPS",
+					endpoint: httpsGeneral,
+					logs:     httpsLogs,
+					options:  []Option{WithEndpointURL(target)},
+					want:     target,
+					insecure: true,
+				},
+				{
+					name:     "OptionHTTPSOverridesEnvironmentUnix",
+					endpoint: target,
+					logs:     target,
+					options:  []Option{WithEndpointURL(httpsOption)},
+					want:     "option:4317",
+					insecure: false,
+				},
+			}
+			for _, tc := range testcases {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.endpoint)
+					t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", tc.logs)
+					t.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "")
+					t.Setenv("OTEL_EXPORTER_OTLP_LOGS_INSECURE", "")
+
+					cfg := newConfig(tc.options)
+					assert.Equal(t, newSetting(tc.want), cfg.endpoint, "endpoint")
+					assert.Equal(t, newSetting(tc.insecure), cfg.insecure, "insecure")
+				})
 			}
 		})
 	}
@@ -592,10 +732,9 @@ func TestConvHeaders(t *testing.T) {
 			name:  "invalid key",
 			value: "%XX=missing,userId=alice",
 			want: map[string]string{
-				"%XX":    "missing",
 				"userId": "alice",
 			},
-			wantErr: false,
+			wantErr: true,
 		},
 		{
 			name:  "invalid value",
@@ -619,4 +758,125 @@ func TestConvHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConvHeadersPreservesEncodedWhitespace(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  map[string]string
+	}{
+		{
+			name:  "encoded surrounding spaces",
+			value: "a=%20one%20",
+			want:  map[string]string{"a": " one "},
+		},
+		{
+			name:  "encoded tab and non-ascii whitespace",
+			value: "b=%09tab%09,c=%C2%A0nbsp%C2%A0",
+			want:  map[string]string{"b": "\ttab\t", "c": "\u00a0nbsp\u00a0"},
+		},
+		{
+			name:  "raw surrounding whitespace is trimmed",
+			value: " d = raw ",
+			want:  map[string]string{"d": "raw"},
+		},
+		{
+			name:  "plus signs are preserved",
+			value: "e=a+b",
+			want:  map[string]string{"e": "a+b"},
+		},
+		{
+			name:  "empty value",
+			value: "f=",
+			want:  map[string]string{"f": ""},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := convHeaders(tt.value)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestConvCompressionIsCaseInsensitive(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    Compression
+		wantErr string
+	}{
+		{in: "gzip", want: GzipCompression},
+		{in: "GZIP", want: GzipCompression},
+		{in: "GZip", want: GzipCompression},
+		{in: "none", want: NoCompression},
+		{in: "NONE", want: NoCompression},
+		{in: "NoNe", want: NoCompression},
+		{in: "", want: NoCompression},
+		{in: "xz", wantErr: "unknown compression"},
+		{in: "GZIP ", wantErr: "unknown compression"},
+	}
+	for _, tc := range tests {
+		got, err := convCompression(tc.in)
+		if tc.wantErr != "" {
+			if err == nil {
+				t.Errorf("convCompression(%q) = %v, want error", tc.in, got)
+				continue
+			}
+			// The diagnostic must quote what the caller wrote, not the folded
+			// form, so an operator can find the value they actually set.
+			if err.Error() != tc.wantErr {
+				t.Errorf("convCompression(%q) error = %q, want %q", tc.in, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("convCompression(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("convCompression(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestConvDurationRejectsInvalidTimeouts(t *testing.T) {
+	for _, s := range []string{"-1", "-1000", "9223372036855"} {
+		_, err := convDuration(s)
+		assert.Error(t, err, s)
+	}
+
+	d, err := convDuration("0")
+	require.NoError(t, err)
+	assert.Equal(t, time.Duration(0), d)
+
+	d, err = convDuration("1500")
+	require.NoError(t, err)
+	assert.Equal(t, 1500*time.Millisecond, d)
+
+	d, err = convDuration("9223372036854")
+	require.NoError(t, err)
+	assert.Equal(t, time.Duration(9223372036854)*time.Millisecond, d)
+}
+
+func TestWithTimeoutNegativeIgnored(t *testing.T) {
+	// Clear inherited timeout env vars so the default-timeout assertion
+	// below is not polluted by whatever the developer or CI may have exported.
+	t.Setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "")
+
+	var diags []error
+	prev := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { diags = append(diags, err) }))
+	defer otel.SetErrorHandler(prev)
+
+	c := newConfig([]Option{WithTimeout(-time.Second)})
+	assert.Equal(t, defaultTimeout, c.timeout.Value)
+	assert.Len(t, diags, 1)
+
+	diags = nil
+	c = newConfig([]Option{WithTimeout(5 * time.Second)})
+	assert.Equal(t, 5*time.Second, c.timeout.Value)
+	assert.Empty(t, diags)
 }

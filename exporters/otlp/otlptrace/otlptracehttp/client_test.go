@@ -11,17 +11,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -31,13 +34,15 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/counter"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/observ"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/otlpconfig"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/otlpjson"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/otlptracetest"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 const (
@@ -355,6 +360,44 @@ func TestTimeoutBoundsRetry(t *testing.T) {
 	assert.LessOrEqual(t, calls, got+1, "requests continued after the export timeout")
 }
 
+func TestRetryAfterCannotExceedMaxElapsedTime(t *testing.T) {
+	var mu sync.Mutex
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.Header().Set("Retry-After", "9223372037")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+
+	client := otlptracehttp.NewClient(
+		otlptracehttp.WithEndpointURL(srv.URL),
+		otlptracehttp.WithInsecure(),
+		otlptracehttp.WithTimeout(0),
+		otlptracehttp.WithRetry(otlptracehttp.RetryConfig{
+			Enabled:         true,
+			InitialInterval: time.Nanosecond,
+			MaxInterval:     time.Nanosecond,
+			MaxElapsedTime:  time.Hour,
+		}),
+	)
+	exporter, err := otlptrace.New(t.Context(), client)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, exporter.Shutdown(context.WithoutCancel(t.Context()))) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err = exporter.ExportSpans(ctx, otlptracetest.SingleReadOnlySpan())
+	require.ErrorContains(t, err, "max retry time would elapse")
+
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	assert.Equal(t, 1, got)
+}
+
 func TestWithHTTPClientIgnoresExporterTimeout(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -570,9 +613,21 @@ func TestStopWhileExportingConcurrentSafe(t *testing.T) {
 	}
 	mc := runMockCollector(t, mcCfg)
 	defer mc.MustStop(t)
+	responded := make(chan struct{}, 1)
+	client := &http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			resp, err := http.DefaultTransport.RoundTrip(r)
+			select {
+			case responded <- struct{}{}:
+			default:
+			}
+			return resp, err
+		}),
+	}
 	driver := otlptracehttp.NewClient(
 		otlptracehttp.WithEndpoint(mc.Endpoint()),
 		otlptracehttp.WithInsecure(),
+		otlptracehttp.WithHTTPClient(client),
 		otlptracehttp.WithRetry(otlptracehttp.RetryConfig{
 			Enabled:         true,
 			InitialInterval: 1 * time.Hour,
@@ -594,7 +649,7 @@ func TestStopWhileExportingConcurrentSafe(t *testing.T) {
 		assert.Empty(t, mc.GetSpans())
 		close(doneCh)
 	}()
-	<-time.After(time.Second)
+	<-responded
 	err = exporter.Shutdown(ctx)
 	assert.NoError(t, err)
 	<-doneCh
@@ -623,6 +678,63 @@ func TestPartialSuccess(t *testing.T) {
 	err = exporter.ExportSpans(ctx, otlptracetest.SingleReadOnlySpan())
 	want := internal.TracePartialSuccessError(0, "")
 	assert.ErrorIs(t, err, want)
+}
+
+func TestPartialSuccessWithCaseInsensitiveProtobufContentType(t *testing.T) {
+	mcCfg := mockCollectorConfig{
+		InjectContentType: "Application/X-Protobuf; charset=utf-8",
+		Partial: &coltracepb.ExportTracePartialSuccess{
+			RejectedSpans: 1,
+			ErrorMessage:  "partially successful",
+		},
+	}
+	mc := runMockCollector(t, mcCfg)
+	defer mc.MustStop(t)
+	driver := otlptracehttp.NewClient(
+		otlptracehttp.WithEndpoint(mc.Endpoint()),
+		otlptracehttp.WithInsecure(),
+	)
+	ctx := t.Context()
+	exporter, err := otlptrace.New(ctx, driver)
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, exporter.Shutdown(t.Context()))
+	}()
+
+	err = exporter.ExportSpans(ctx, otlptracetest.SingleReadOnlySpan())
+	var partialSuccess internal.PartialSuccess
+	require.ErrorAs(t, err, &partialSuccess)
+	assert.Equal(t, int64(1), partialSuccess.RejectedItems)
+	assert.Equal(t, "spans", partialSuccess.RejectedKind)
+	assert.Equal(t, "partially successful", partialSuccess.ErrorMessage)
+}
+
+func TestPartialSuccessWithCaseInsensitiveJSONContentType(t *testing.T) {
+	response, err := otlpjson.MarshalExportTraceServiceResponse(&coltracepb.ExportTraceServiceResponse{
+		PartialSuccess: &coltracepb.ExportTracePartialSuccess{
+			RejectedSpans: 1,
+			ErrorMessage:  "partially successful",
+		},
+	})
+	require.NoError(t, err)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "Application/JSON; charset=utf-8")
+		_, _ = w.Write(response)
+	}))
+	t.Cleanup(server.Close)
+
+	driver := otlptracehttp.NewClient(otlptracehttp.WithEndpointURL(server.URL))
+	exporter, err := otlptrace.New(t.Context(), driver)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, exporter.Shutdown(t.Context())) }()
+
+	err = exporter.ExportSpans(t.Context(), otlptracetest.SingleReadOnlySpan())
+	var partialSuccess internal.PartialSuccess
+	require.ErrorAs(t, err, &partialSuccess)
+	assert.Equal(t, int64(1), partialSuccess.RejectedItems)
+	assert.Equal(t, "spans", partialSuccess.RejectedKind)
+	assert.Equal(t, "partially successful", partialSuccess.ErrorMessage)
 }
 
 func TestOtherHTTPSuccess(t *testing.T) {
@@ -719,7 +831,7 @@ func TestClientInstrumentation(t *testing.T) {
 	var got metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &got))
 
-	attrs := observ.BaseAttrs(id, mc.endpoint)
+	attrs := observ.BaseAttrs(id, mc.endpoint, otlpconfig.ProtocolHTTPProtobuf)
 
 	want := metricdata.ScopeMetrics{
 		Scope: instrumentation.Scope{
@@ -748,7 +860,7 @@ func TestClientInstrumentation(t *testing.T) {
 						{Attributes: attribute.NewSet(attrs...), Value: 0},
 						{Attributes: attribute.NewSet(append(
 							attrs,
-							otelconv.SDKExporterSpanExported{}.AttrErrorType("*errors.joinError"),
+							otelconv.SDKExporterSpanExported{}.AttrErrorType("*errors.errorString"),
 						)...), Value: 2},
 					},
 					Temporality: 0x1,
@@ -763,11 +875,186 @@ func TestClientInstrumentation(t *testing.T) {
 					DataPoints: []metricdata.HistogramDataPoint[float64]{
 						{Attributes: attribute.NewSet(append(
 							attrs,
-							otelconv.SDKExporterOperationDuration{}.AttrErrorType("*errors.joinError"),
+							otelconv.SDKExporterOperationDuration{}.AttrErrorType("*errors.errorString"),
 							otelconv.SDKExporterOperationDuration{}.AttrHTTPResponseStatusCode(400),
 						)...)},
 					},
 					Temporality: 0x1,
+				},
+			},
+		},
+	}
+	require.Len(t, got.ScopeMetrics, 1)
+	gotMetrics := got.ScopeMetrics[0].Metrics
+	require.Len(t, gotMetrics, 3)
+
+	metricdatatest.AssertEqual(t, want.Metrics[0], gotMetrics[0], metricdatatest.IgnoreTimestamp())
+	metricdatatest.AssertEqual(t, want.Metrics[1], gotMetrics[1], metricdatatest.IgnoreTimestamp())
+	metricdatatest.AssertEqual(
+		t,
+		want.Metrics[2],
+		gotMetrics[2],
+		metricdatatest.IgnoreTimestamp(),
+		metricdatatest.IgnoreValue(),
+	)
+}
+
+func TestClientInstrumentationEncoding(t *testing.T) {
+	tests := []struct {
+		name          string
+		options       []otlptracehttp.Option
+		componentType string
+	}{
+		{name: "default", componentType: "otlp_http_span_exporter"},
+		{
+			name:          "protobuf",
+			options:       []otlptracehttp.Option{otlptracehttp.WithEncoding(otlptracehttp.EncodingProtobuf)},
+			componentType: "otlp_http_span_exporter",
+		},
+		{
+			name:          "json",
+			options:       []otlptracehttp.Option{otlptracehttp.WithEncoding(otlptracehttp.EncodingJSON)},
+			componentType: "otlp_http_json_span_exporter",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+			t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+			t.Setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+			counter.SetExporterID(0)
+
+			original := otel.GetMeterProvider()
+			t.Cleanup(func() { otel.SetMeterProvider(original) })
+			reader := metric.NewManualReader()
+			otel.SetMeterProvider(metric.NewMeterProvider(metric.WithReader(reader)))
+
+			mc := runMockCollector(t, mockCollectorConfig{})
+			t.Cleanup(func() { require.NoError(t, mc.Stop()) })
+			opts := append([]otlptracehttp.Option{
+				otlptracehttp.WithEndpoint(mc.Endpoint()),
+				otlptracehttp.WithInsecure(),
+			}, tt.options...)
+			exporter, err := otlptracehttp.New(t.Context(), opts...)
+			require.NoError(t, err)
+			require.NoError(t, exporter.ExportSpans(t.Context(), otlptracetest.SingleReadOnlySpan()))
+			require.NoError(t, exporter.Shutdown(t.Context()))
+
+			var got metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(t.Context(), &got))
+			require.Len(t, got.ScopeMetrics, 1)
+			assert.Equal(t, semconv.SchemaURL, got.ScopeMetrics[0].Scope.SchemaURL)
+			require.Len(t, got.ScopeMetrics[0].Metrics, 3)
+			for _, m := range got.ScopeMetrics[0].Metrics {
+				var attrs attribute.Set
+				switch data := m.Data.(type) {
+				case metricdata.Sum[int64]:
+					require.Len(t, data.DataPoints, 1)
+					attrs = data.DataPoints[0].Attributes
+				case metricdata.Histogram[float64]:
+					require.Len(t, data.DataPoints, 1)
+					attrs = data.DataPoints[0].Attributes
+				default:
+					t.Fatalf("unexpected aggregation %T", m.Data)
+				}
+				value, ok := attrs.Value(semconv.OTelComponentTypeKey)
+				assert.True(t, ok, m.Name)
+				assert.Equal(t, tt.componentType, value.AsString(), m.Name)
+				value, ok = attrs.Value(semconv.OTelComponentNameKey)
+				assert.True(t, ok, m.Name)
+				assert.Equal(t, tt.componentType+"/0", value.AsString(), m.Name)
+				assert.False(t, attrs.HasValue(semconv.ErrorTypeKey), m.Name)
+			}
+		})
+	}
+}
+
+func TestClientInstrumentationPartialSuccess(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
+	const id = 0
+	counter.SetExporterID(id)
+
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+
+	reader := metric.NewManualReader()
+	mp := metric.NewMeterProvider(metric.WithReader(reader))
+	otel.SetMeterProvider(mp)
+
+	const n, msg = 2, "partially successful"
+	mc := runMockCollector(t, mockCollectorConfig{
+		Partial: &coltracepb.ExportTracePartialSuccess{
+			RejectedSpans: n,
+			ErrorMessage:  msg,
+		},
+	})
+	t.Cleanup(func() { require.NoError(t, mc.Stop()) })
+
+	driver := otlptracehttp.NewClient(
+		otlptracehttp.WithEndpoint(mc.Endpoint()),
+		otlptracehttp.WithInsecure(),
+	)
+	exporter, err := otlptrace.New(t.Context(), driver)
+	require.NoError(t, err)
+
+	localSpans := tracetest.SpanStubs{{Name: "Span 0"}, {Name: "Span 1"}, {Name: "Span 2"}}.Snapshots()
+	err = exporter.ExportSpans(t.Context(), localSpans)
+	assert.ErrorIs(t, err, internal.TracePartialSuccessError(n, msg))
+
+	require.NoError(t, exporter.Shutdown(t.Context()))
+	var got metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &got))
+
+	attrs := observ.BaseAttrs(id, mc.endpoint, otlpconfig.ProtocolHTTPProtobuf)
+
+	want := metricdata.ScopeMetrics{
+		Scope: instrumentation.Scope{
+			Name:      observ.ScopeName,
+			Version:   observ.Version,
+			SchemaURL: observ.SchemaURL,
+		},
+		Metrics: []metricdata.Metrics{
+			{
+				Name:        otelconv.SDKExporterSpanInflight{}.Name(),
+				Description: otelconv.SDKExporterSpanInflight{}.Description(),
+				Unit:        otelconv.SDKExporterSpanInflight{}.Unit(),
+				Data: metricdata.Sum[int64]{
+					DataPoints: []metricdata.DataPoint[int64]{
+						{Attributes: attribute.NewSet(attrs...), Value: 0},
+					},
+					Temporality: metricdata.CumulativeTemporality,
+				},
+			},
+			{
+				Name:        otelconv.SDKExporterSpanExported{}.Name(),
+				Description: otelconv.SDKExporterSpanExported{}.Description(),
+				Unit:        otelconv.SDKExporterSpanExported{}.Unit(),
+				Data: metricdata.Sum[int64]{
+					DataPoints: []metricdata.DataPoint[int64]{
+						{Attributes: attribute.NewSet(attrs...), Value: 1},
+						{Attributes: attribute.NewSet(append(
+							attrs,
+							otelconv.SDKExporterSpanExported{}.AttrErrorType("rejected"),
+						)...), Value: 2},
+					},
+					Temporality: metricdata.CumulativeTemporality,
+					IsMonotonic: true,
+				},
+			},
+			{
+				Name:        otelconv.SDKExporterOperationDuration{}.Name(),
+				Description: otelconv.SDKExporterOperationDuration{}.Description(),
+				Unit:        otelconv.SDKExporterOperationDuration{}.Unit(),
+				Data: metricdata.Histogram[float64]{
+					DataPoints: []metricdata.HistogramDataPoint[float64]{
+						{Attributes: attribute.NewSet(append(
+							attrs,
+							otelconv.SDKExporterOperationDuration{}.AttrErrorType("rejected"),
+							otelconv.SDKExporterOperationDuration{}.AttrHTTPResponseStatusCode(200),
+						)...)},
+					},
+					Temporality: metricdata.CumulativeTemporality,
 				},
 			},
 		},
@@ -1451,4 +1738,91 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestTransientDisconnectRetries(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		name := "EOF"
+		if reset {
+			name = "Reset"
+		}
+		t.Run(name, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if attempts.Add(1) == 1 {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if reset {
+						if tcp, ok := conn.(*net.TCPConn); ok {
+							_ = tcp.SetLinger(0)
+						}
+					}
+					_ = conn.Close()
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-protobuf")
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(srv.Close)
+
+			client := otlptracehttp.NewClient(
+				otlptracehttp.WithEndpointURL(srv.URL),
+				otlptracehttp.WithRetry(otlptracehttp.RetryConfig{
+					Enabled:         true,
+					InitialInterval: time.Millisecond,
+					MaxInterval:     time.Millisecond,
+					MaxElapsedTime:  100 * time.Millisecond,
+				}),
+			)
+			require.NoError(t, client.Start(t.Context()))
+
+			err := client.UploadTraces(t.Context(), []*tracepb.ResourceSpans{{ScopeSpans: []*tracepb.ScopeSpans{
+				{Spans: []*tracepb.Span{{}}},
+			}}})
+			require.NoError(t, err)
+			assert.Equal(t, int32(2), attempts.Load())
+			require.NoError(t, client.Stop(t.Context()))
+		})
+	}
+}
+
+func TestHTTPClientTimeoutRetries(t *testing.T) {
+	var attempts atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if attempts.Add(1) == 1 {
+			// Outlive the client timeout so the first attempt fails with an
+			// http.Client.Timeout error while the export context is live.
+			<-release
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	client := otlptracehttp.NewClient(
+		otlptracehttp.WithEndpointURL(srv.URL),
+		otlptracehttp.WithHTTPClient(&http.Client{Timeout: 50 * time.Millisecond}),
+		otlptracehttp.WithRetry(otlptracehttp.RetryConfig{
+			Enabled:         true,
+			InitialInterval: time.Millisecond,
+			MaxInterval:     time.Millisecond,
+			MaxElapsedTime:  time.Second,
+		}),
+	)
+	require.NoError(t, client.Start(t.Context()))
+
+	err := client.UploadTraces(t.Context(), []*tracepb.ResourceSpans{{ScopeSpans: []*tracepb.ScopeSpans{
+		{Spans: []*tracepb.Span{{}}},
+	}}})
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), attempts.Load())
+	require.NoError(t, client.Stop(t.Context()))
 }

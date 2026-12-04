@@ -200,7 +200,7 @@ func WithEndpoint(endpoint string) Option {
 func WithEndpointURL(rawURL string) Option {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		global.Error(err, "otlplog: parse endpoint url", "url", rawURL)
+		global.Error(errors.New("invalid URL"), "otlplog: parse endpoint url")
 		return fnOpt(func(c config) config { return c })
 	}
 	return fnOpt(func(c config) config {
@@ -304,7 +304,7 @@ func WithInsecure() Option {
 // passed, no user headers will be set.
 func WithHeaders(headers map[string]string) Option {
 	return fnOpt(func(c config) config {
-		c.headers = newSetting(headers)
+		c.headers = newSetting(validHeaders(headers))
 		return c
 	})
 }
@@ -324,8 +324,13 @@ func WithHeaders(headers map[string]string) Option {
 //
 // By default, if an environment variable is not set, and this option is not
 // passed, a timeout of 10 seconds will be used.
+// Negative values are reported to the OpenTelemetry error handler and ignored.
 func WithTimeout(duration time.Duration) Option {
 	return fnOpt(func(c config) config {
+		if duration < 0 {
+			otel.Handle(fmt.Errorf("invalid timeout value %s: must be non-negative", duration))
+			return c
+		}
 		c.timeout = newSetting(duration)
 		return c
 	})
@@ -547,7 +552,7 @@ func getenv[T any](keys []string, conv func(string) (T, error)) resolver[T] {
 					s.Set = true
 					break
 				}
-				otel.Handle(fmt.Errorf("invalid %s value %s: %w", key, vStr, err))
+				otel.Handle(fmt.Errorf("invalid value for %s: %w", key, err))
 			}
 		}
 		return s
@@ -559,7 +564,7 @@ func getenv[T any](keys []string, conv func(string) (T, error)) resolver[T] {
 func convEndpoint(s string) (string, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return "", err
+		return "", errors.New("invalid URL")
 	}
 	return u.Host, nil
 }
@@ -571,7 +576,7 @@ func convEndpoint(s string) (string, error) {
 func convPathExact(s string) (endpointPath, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return endpointPath{}, err
+		return endpointPath{}, errors.New("invalid URL")
 	}
 	if u.Path == "" {
 		return endpointPath{Path: "/"}, nil
@@ -584,7 +589,7 @@ func convPathExact(s string) (endpointPath, error) {
 func convPath(s string) (endpointPath, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return endpointPath{}, err
+		return endpointPath{}, errors.New("invalid URL")
 	}
 	suffix := defaultPath
 	// Reuse a trailing slash without cleaning the configured base path.
@@ -603,7 +608,7 @@ func convPath(s string) (endpointPath, error) {
 func convInsecure(s string) (bool, error) {
 	s = strings.ToLower(s)
 	if s != "true" && s != "false" {
-		return false, fmt.Errorf("can't convert %q to bool", s)
+		return false, errors.New("invalid boolean")
 	}
 
 	return s == "true", nil
@@ -622,7 +627,7 @@ func loadInsecureFromEnvEndpoint(envEndpoint []string) resolver[bool] {
 			if vStr := os.Getenv(key); vStr != "" {
 				u, err := url.Parse(vStr)
 				if err != nil {
-					otel.Handle(fmt.Errorf("invalid %s value %s: %w", key, vStr, err))
+					otel.Handle(fmt.Errorf("invalid value for %s: invalid URL", key))
 					continue
 				}
 
@@ -654,7 +659,7 @@ func convHeaders(s string) (map[string]string, error) {
 	for header := range strings.SplitSeq(s, ",") {
 		rawKey, rawVal, found := strings.Cut(header, "=")
 		if !found {
-			err = errors.Join(err, fmt.Errorf("invalid header: %s", header))
+			err = errors.Join(err, errors.New("invalid header: missing key=value separator"))
 			continue
 		}
 
@@ -662,17 +667,18 @@ func convHeaders(s string) (map[string]string, error) {
 
 		// Validate the key.
 		if !isValidHeaderKey(key) {
-			err = errors.Join(err, fmt.Errorf("invalid header key: %s", rawKey))
+			err = errors.Join(err, errors.New("invalid header key"))
 			continue
 		}
 
-		// Only decode the value.
-		escVal, e := url.PathUnescape(rawVal)
+		// Trim raw format whitespace before decoding so percent-encoded
+		// whitespace is preserved as data.
+		escVal, e := url.PathUnescape(strings.TrimSpace(rawVal))
 		if e != nil {
-			err = errors.Join(err, fmt.Errorf("invalid header value: %s", rawVal))
+			err = errors.Join(err, errors.New("invalid header value"))
 			continue
 		}
-		val := strings.TrimSpace(escVal)
+		val := escVal
 
 		out[key] = val
 	}
@@ -682,22 +688,29 @@ func convHeaders(s string) (map[string]string, error) {
 // convCompression returns the parsed compression encoded in s. NoCompression
 // and an error are returned if s is unknown.
 func convCompression(s string) (Compression, error) {
-	switch s {
+	// Enum values are case-insensitive per the spec.
+	switch strings.ToLower(s) {
 	case "gzip":
 		return GzipCompression, nil
 	case "none", "":
 		return NoCompression, nil
 	}
-	return NoCompression, fmt.Errorf("unknown compression: %s", s)
+	return NoCompression, errors.New("unknown compression")
 }
 
 // convDuration interprets s as a number of milliseconds and returns the
-// corresponding duration. If s does not contain an integer, 0 and an error are
-// returned.
+// corresponding duration. If s does not contain a nonnegative integer that fits
+// in a time.Duration, 0 and an error are returned.
 func convDuration(s string) (time.Duration, error) {
-	d, err := strconv.Atoi(s)
+	d, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
-		return 0, err
+		return 0, errors.New("invalid duration: expected integer milliseconds")
+	}
+	if d < 0 {
+		return 0, errors.New("timeout must be non-negative")
+	}
+	if d > int64(time.Duration(1<<63-1)/time.Millisecond) {
+		return 0, errors.New("duration overflows time.Duration")
 	}
 	// OTel durations are defined in milliseconds.
 	return time.Duration(d) * time.Millisecond, nil
@@ -716,6 +729,24 @@ func fallback[T any](val T) resolver[T] {
 		}
 		return s
 	}
+}
+
+// validHeaders returns headers without the entries whose keys are not valid
+// HTTP header field names. Each dropped entry is reported without its key,
+// which may have been entered by mistake as a credential.
+func validHeaders(headers map[string]string) map[string]string {
+	if headers == nil {
+		return nil
+	}
+	valid := make(map[string]string, len(headers))
+	for k, v := range headers {
+		if !isValidHeaderKey(k) {
+			otel.Handle(errors.New("invalid header key"))
+			continue
+		}
+		valid[k] = v
+	}
+	return valid
 }
 
 func isValidHeaderKey(key string) bool {

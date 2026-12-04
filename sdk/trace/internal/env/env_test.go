@@ -6,14 +6,18 @@ package env
 import (
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+
+	"go.opentelemetry.io/otel/internal/global"
 )
 
 func TestEnvParse(t *testing.T) {
 	testCases := []struct {
-		name string
-		keys []string
-		f    func(int) int
+		name     string
+		keys     []string
+		f        func(int) int
+		positive bool
 	}{
 		{
 			name: "BatchSpanProcessorScheduleDelay",
@@ -28,15 +32,17 @@ func TestEnvParse(t *testing.T) {
 		},
 
 		{
-			name: "BatchSpanProcessorMaxQueueSize",
-			keys: []string{BatchSpanProcessorMaxQueueSizeKey},
-			f:    BatchSpanProcessorMaxQueueSize,
+			name:     "BatchSpanProcessorMaxQueueSize",
+			keys:     []string{BatchSpanProcessorMaxQueueSizeKey},
+			f:        BatchSpanProcessorMaxQueueSize,
+			positive: true,
 		},
 
 		{
-			name: "BatchSpanProcessorMaxExportBatchSize",
-			keys: []string{BatchSpanProcessorMaxExportBatchSizeKey},
-			f:    BatchSpanProcessorMaxExportBatchSize,
+			name:     "BatchSpanProcessorMaxExportBatchSize",
+			keys:     []string{BatchSpanProcessorMaxExportBatchSizeKey},
+			f:        BatchSpanProcessorMaxExportBatchSize,
+			positive: true,
 		},
 
 		{
@@ -98,8 +104,32 @@ func TestEnvParse(t *testing.T) {
 
 					t.Setenv(key, empty)
 					assert.Equal(t, defVal, tc.f(defVal), "empty value")
+
+					t.Setenv(key, "0")
+					if tc.positive {
+						assert.Equal(t, defVal, tc.f(defVal), "zero value")
+						t.Setenv(key, "-1")
+						assert.Equal(t, defVal, tc.f(defVal), "negative value")
+					} else {
+						assert.Equal(t, 0, tc.f(defVal), "zero value")
+					}
 				})
 			}
+		})
+	}
+}
+
+func TestPositiveIntWarningRedaction(t *testing.T) {
+	for _, value := range []string{"-123456789", "0"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv(BatchSpanProcessorMaxQueueSizeKey, value)
+			var output string
+			original := global.GetLogger()
+			global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{Verbosity: 1}))
+			t.Cleanup(func() { global.SetLogger(original) })
+			assert.Equal(t, 7, BatchSpanProcessorMaxQueueSize(7))
+			assert.Contains(t, output, BatchSpanProcessorMaxQueueSizeKey)
+			assert.NotContains(t, output, value)
 		})
 	}
 }

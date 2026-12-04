@@ -410,14 +410,14 @@ func TestNewConfig(t *testing.T) {
 				retryCfg: newSetting(defaultRetryCfg),
 			},
 			errs: []string{
-				`invalid OTEL_EXPORTER_OTLP_LOGS_ENDPOINT value %invalid: parse "%invalid": invalid URL escape "%in"`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_INSECURE value not-a-bool: can't convert "not-a-bool" to bool`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: invalid URL`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_INSECURE: invalid boolean`,
 				`failed to load TLS:`,
 				`certificate not added`,
 				`tls: failed to find any PEM data in certificate input`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_HEADERS value invalid key=value: invalid header key: invalid key`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_COMPRESSION value xz: unknown compression: xz`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_TIMEOUT value 100 seconds: strconv.Atoi: parsing "100 seconds": invalid syntax`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_HEADERS: invalid header key`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_COMPRESSION: unknown compression`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: invalid duration: expected integer milliseconds`,
 			},
 		},
 		{
@@ -432,7 +432,7 @@ func TestNewConfig(t *testing.T) {
 				retryCfg: newSetting(defaultRetryCfg),
 			},
 			errs: []string{
-				`invalid OTEL_EXPORTER_OTLP_ENDPOINT value %invalid: parse "%invalid": invalid URL escape "%in"`,
+				`invalid value for OTEL_EXPORTER_OTLP_ENDPOINT: invalid URL`,
 			},
 		},
 		{
@@ -725,4 +725,125 @@ func TestConvHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConvHeadersPreservesEncodedWhitespace(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  map[string]string
+	}{
+		{
+			name:  "encoded surrounding spaces",
+			value: "a=%20one%20",
+			want:  map[string]string{"a": " one "},
+		},
+		{
+			name:  "encoded tab and non-ascii whitespace",
+			value: "b=%09tab%09,c=%C2%A0nbsp%C2%A0",
+			want:  map[string]string{"b": "\ttab\t", "c": "\u00a0nbsp\u00a0"},
+		},
+		{
+			name:  "raw surrounding whitespace is trimmed",
+			value: " d = raw ",
+			want:  map[string]string{"d": "raw"},
+		},
+		{
+			name:  "plus signs are preserved",
+			value: "e=a+b",
+			want:  map[string]string{"e": "a+b"},
+		},
+		{
+			name:  "empty value",
+			value: "f=",
+			want:  map[string]string{"f": ""},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := convHeaders(tt.value)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestConvCompressionIsCaseInsensitive(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    Compression
+		wantErr string
+	}{
+		{in: "gzip", want: GzipCompression},
+		{in: "GZIP", want: GzipCompression},
+		{in: "GZip", want: GzipCompression},
+		{in: "none", want: NoCompression},
+		{in: "NONE", want: NoCompression},
+		{in: "NoNe", want: NoCompression},
+		{in: "", want: NoCompression},
+		{in: "xz", wantErr: "unknown compression"},
+		{in: "GZIP ", wantErr: "unknown compression"},
+	}
+	for _, tc := range tests {
+		got, err := convCompression(tc.in)
+		if tc.wantErr != "" {
+			if err == nil {
+				t.Errorf("convCompression(%q) = %v, want error", tc.in, got)
+				continue
+			}
+			// The diagnostic must quote what the caller wrote, not the folded
+			// form, so an operator can find the value they actually set.
+			if err.Error() != tc.wantErr {
+				t.Errorf("convCompression(%q) error = %q, want %q", tc.in, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("convCompression(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("convCompression(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestConvDurationRejectsInvalidTimeouts(t *testing.T) {
+	for _, s := range []string{"-1", "-1000", "9223372036855"} {
+		_, err := convDuration(s)
+		assert.Error(t, err, s)
+	}
+
+	d, err := convDuration("0")
+	require.NoError(t, err)
+	assert.Equal(t, time.Duration(0), d)
+
+	d, err = convDuration("1500")
+	require.NoError(t, err)
+	assert.Equal(t, 1500*time.Millisecond, d)
+
+	d, err = convDuration("9223372036854")
+	require.NoError(t, err)
+	assert.Equal(t, time.Duration(9223372036854)*time.Millisecond, d)
+}
+
+func TestWithTimeoutNegativeIgnored(t *testing.T) {
+	// Clear inherited timeout env vars so the default-timeout assertion
+	// below is not polluted by whatever the developer or CI may have exported.
+	t.Setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "")
+
+	var diags []error
+	prev := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { diags = append(diags, err) }))
+	defer otel.SetErrorHandler(prev)
+
+	c := newConfig([]Option{WithTimeout(-time.Second)})
+	assert.Equal(t, defaultTimeout, c.timeout.Value)
+	assert.Len(t, diags, 1)
+
+	diags = nil
+	c = newConfig([]Option{WithTimeout(5 * time.Second)})
+	assert.Equal(t, 5*time.Second, c.timeout.Value)
+	assert.Empty(t, diags)
 }
