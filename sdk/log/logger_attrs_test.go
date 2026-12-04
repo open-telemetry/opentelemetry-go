@@ -178,6 +178,49 @@ func TestLoggerEmitAttributeDeduplication(t *testing.T) {
 	}
 }
 
+// TestLoggerEmitAttributeDeduplicationScratchSpace covers each choice of
+// scratch space: the stack buffer, the pooled buffer, and a pooled buffer
+// that grows too large to return to the pool.
+func TestLoggerEmitAttributeDeduplicationScratchSpace(t *testing.T) {
+	withDups := func(n int) []attribute.KeyValue {
+		// Every fourth attribute repeats an earlier key.
+		in := keys(n)
+		for i := 3; i < n; i += 4 {
+			in[i] = attribute.String("k"+strconv.Itoa(i/4), "dup")
+		}
+		return in
+	}
+	sameKey := make([]attribute.KeyValue, 2*maxUniqueSize)
+	for i := range sameKey {
+		sameKey[i] = attribute.Int("k", i)
+	}
+
+	tests := []struct {
+		name  string
+		in    []attribute.KeyValue
+		limit int
+	}{
+		{"Stack", keys(stackAttrCap), -1},
+		{"Pool", keys(stackAttrCap + 1), -1},
+		{"PoolDuplicates", withDups(stackAttrCap + 1), -1},
+		{"StackCountLimit", keys(2 * maxUniqueSize), stackAttrCap},
+		{"PoolCountLimit", keys(2 * maxUniqueSize), stackAttrCap + 1},
+		{"PoolTooLarge", withDups(2 * maxUniqueSize), -1},
+		{"PoolTooLargeInputOnly", sameKey, -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Emit twice so the second emit reuses any pooled buffer.
+			for range 2 {
+				want := referenceRecord(tc.in, tc.limit)
+				got := emitOne(t, apiRecord(tc.in...), WithAttributeCountLimit(tc.limit))
+				assert.Equal(t, recordAttrs(want), recordAttrs(got))
+				assert.Equal(t, want.DroppedAttributes(), got.DroppedAttributes())
+			}
+		})
+	}
+}
+
 // TestLoggerEmitAttributeDeduplicationDroppedCount pins how duplicates of a
 // key that was itself dropped by the count limit are counted: every
 // occurrence is counted, as when the attributes are added to a Record one at

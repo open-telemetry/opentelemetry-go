@@ -21,9 +21,10 @@ import (
 
 var now = time.Now
 
-// attributesBufferSize is the number of attributes newRecord can retain
-// without using a pooled buffer.
-const attributesBufferSize = 16
+// stackAttrCap is the largest number of attributes, counted as an upper bound
+// on those retained, that addAttributes buffers on the stack instead of in a
+// pooled buffer.
+const stackAttrCap = 16
 
 const (
 	exceptionTypeKey    = semconv.ExceptionTypeKey
@@ -160,32 +161,21 @@ func (l *logger) newRecord(ctx context.Context, r log.Record) Record {
 		newRecord.observedTimestamp = now()
 	}
 
+	addAttributes(&newRecord, &r)
+
 	// User-provided exception attributes MUST take precedence. Track message
 	// and type independently so a supplied value suppresses only its own
-	// derivation.
-	//
-	// Collect the retained attributes and add them in one call. Adding them
-	// one at a time makes de-duplication index every attribute already
-	// added, which is quadratic in the number of attributes.
+	// derivation. Look at the attributes the caller supplied, not those
+	// retained, so a supplied attribute dropped by a limit still counts.
+	err := r.Err()
 	var hasExceptionMessage, hasExceptionType bool
-	if r.AttributesLen() > 0 {
-		retained := r.AttributesLen()
-		if newRecord.hasAttributeCountLimit() {
-			retained = min(retained, newRecord.attributeCountLimit)
-		}
-		if retained <= attributesBufferSize {
-			var stack [attributesBufferSize]attribute.KeyValue
-			_, hasExceptionMessage, hasExceptionType = addRecordAttrs(&newRecord, &r, stack[:0])
-		} else {
-			buf := getUnique()
-			*buf, hasExceptionMessage, hasExceptionType = addRecordAttrs(&newRecord, &r, *buf)
-			putUnique(buf)
-		}
+	if err != nil {
+		hasExceptionMessage, hasExceptionType = exceptionKeys(&r)
 	}
 
 	// Avoid inspecting the error for attributes when the caller has
 	// already supplied the attributes.
-	if err := r.Err(); err != nil && (!hasExceptionMessage || !hasExceptionType) {
+	if err != nil && (!hasExceptionMessage || !hasExceptionType) {
 		// Derive missing exception attributes by default, as required by the
 		// Logs SDK specification. Attribute limits may constrain generation,
 		// but attributes omitted due to those limits are still counted.
@@ -235,38 +225,69 @@ func (l *logger) newRecord(ctx context.Context, r log.Record) Record {
 	return newRecord
 }
 
-// addRecordAttrs adds the attributes of src to dst, which must have no
-// attributes, and reports whether src has the exception message and type
-// attributes. buf is scratch space for the retained attributes, so it never
-// grows past the attribute count limit or the number of unique keys. It
-// returns buf, possibly grown, with length 0 and its contents cleared so it
-// can be reused.
+// exceptionKeys reports whether r has the exception message and type
+// attributes.
+func exceptionKeys(r *log.Record) (hasMessage, hasType bool) {
+	r.WalkAttributes(func(kv attribute.KeyValue) bool {
+		switch kv.Key {
+		case exceptionMessageKey:
+			hasMessage = true
+		case exceptionTypeKey:
+			hasType = true
+		}
+		return !hasMessage || !hasType
+	})
+	return hasMessage, hasType
+}
+
+// addAttributes adds the attributes of src to dst, which must have no
+// attributes. It chooses the scratch space used by addDedupedAttrs: the
+// stack when the attributes dst can retain are few, a pooled buffer
+// otherwise.
+func addAttributes(dst *Record, src *log.Record) {
+	// Collect the retained attributes and add them in one call. Adding them
+	// one at a time makes de-duplication index every attribute already
+	// added, which is quadratic in the number of attributes.
+	n := src.AttributesLen()
+	if n == 0 {
+		return
+	}
+	// n is an upper bound: duplicate keys are not subtracted.
+	if dst.hasAttributeCountLimit() {
+		n = min(n, dst.attributeCountLimit)
+	}
+	if n <= stackAttrCap {
+		var stack [stackAttrCap]attribute.KeyValue
+		addDedupedAttrs(dst, src, stack[:0])
+		return
+	}
+	// Store the buffer back so the pool keeps any growth, and putUnique
+	// clears the retained attributes.
+	buf := getUnique()
+	*buf = addDedupedAttrs(dst, src, (*buf)[:0])
+	putUnique(buf)
+}
+
+// addDedupedAttrs adds the attributes of src to dst, which must have no
+// attributes. buf is empty scratch space for the retained attributes, so it
+// never grows past the attribute count limit or the number of unique keys. It
+// returns buf, possibly grown and holding the retained attributes; the caller
+// owns it and is responsible for clearing it.
 //
 // The result is the same as calling dst.AddAttributes for each attribute in
 // turn, but takes linear time instead of quadratic: a repeated key replaces
 // the value at its first position, and once the attribute count limit is
 // reached, every occurrence of a key that was not retained is dropped and
 // counted.
-func addRecordAttrs(
-	dst *Record,
-	src *log.Record,
-	buf []attribute.KeyValue,
-) (_ []attribute.KeyValue, hasExceptionMessage, hasExceptionType bool) {
+func addDedupedAttrs(dst *Record, src *log.Record, buf []attribute.KeyValue) []attribute.KeyValue {
 	var index map[attribute.Key]int
 	if !dst.allowDupKeys && src.AttributesLen() > 1 {
 		index = getIndex()
-		defer putIndex(index)
 	}
 
 	var invalid, dup bool
 	var dropped int
 	src.WalkAttributes(func(kv attribute.KeyValue) bool {
-		switch kv.Key {
-		case exceptionMessageKey:
-			hasExceptionMessage = true
-		case exceptionTypeKey:
-			hasExceptionType = true
-		}
 		if !kv.Valid() {
 			invalid = true
 			return true
@@ -288,6 +309,9 @@ func addRecordAttrs(
 		buf = append(buf, kv)
 		return true
 	})
+	if index != nil {
+		putIndex(index)
+	}
 
 	if invalid {
 		logInvalidAttribute()
@@ -297,8 +321,7 @@ func addRecordAttrs(
 	}
 	dst.addDropped(dropped)
 	dst.addAttrs(buf)
-	clear(buf)
-	return buf[:0], hasExceptionMessage, hasExceptionType
+	return buf
 }
 
 func errorType(err error) string {
