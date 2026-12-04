@@ -28,6 +28,11 @@ type Exporter struct {
 	client   logClient
 
 	stopped atomic.Bool
+
+	// stopCtx is canceled to abort an in-flight export when the context passed
+	// to Shutdown is done before that export completes.
+	stopCtx  context.Context
+	stopFunc context.CancelFunc
 }
 
 // This is a compile-time check that Exporter implements [log.Exporter].
@@ -49,6 +54,7 @@ func New(_ context.Context, options ...Option) (*Exporter, error) {
 func newExporter(c logClient) *Exporter {
 	var e Exporter
 	e.client = c
+	e.stopCtx, e.stopFunc = context.WithCancel(context.Background())
 	return &e
 }
 
@@ -76,6 +82,12 @@ func (e *Exporter) Export(ctx context.Context, records []log.Record) error {
 	if e.stopped.Load() {
 		return log.ErrExporterShutdown
 	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(e.stopCtx, cancel)
+	defer stop()
+
 	return e.client.UploadLogs(ctx, otlp)
 }
 
@@ -85,13 +97,32 @@ func (e *Exporter) Export(ctx context.Context, records []log.Record) error {
 // Calling Shutdown more than once is safe: subsequent calls do nothing and
 // return nil.
 //
+// Shutdown waits for an in-flight Export to complete. If ctx is done first,
+// that Export is canceled and the context error is returned once the Exporter
+// has released its resources.
+//
 // This method is safe to call concurrently.
 func (e *Exporter) Shutdown(ctx context.Context) error {
 	if e.stopped.Swap(true) {
 		return nil
 	}
 
-	e.clientMu.Lock()
+	// Release stopCtx.
+	defer e.stopFunc()
+
+	acquired := make(chan struct{})
+	go func() {
+		e.clientMu.Lock()
+		close(acquired)
+	}()
+
+	select {
+	case <-acquired:
+	case <-ctx.Done():
+		e.stopFunc()
+		// The client cannot be released until the canceled export returns.
+		<-acquired
+	}
 	defer e.clientMu.Unlock()
 
 	err := e.client.Shutdown(ctx)
