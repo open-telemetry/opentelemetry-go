@@ -15,7 +15,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Removed
 
-- Remove the deprecated `go.opentelemetry.io/otel/bridge/opentracing` module. Use native OpenTelemetry APIs instead.
+- Remove the deprecated `go.opentelemetry.io/otel/bridge/opentracing` module. Use native OpenTelemetry APIs instead. (#9708)
 
 <!-- Released section -->
 <!-- Don't change this section unless doing release -->
@@ -1851,7 +1851,7 @@ The next release will require at least [Go 1.19].
     - `OtelLibraryVersion` -> `OTelLibraryVersion`
     - `OtelStatusDescription` -> `OTelStatusDescription`
 - A `IsSampled` method is added to the `SpanContext` implementation in `go.opentelemetry.io/otel/bridge/opentracing` to expose the span sampled state.
-  See the [README](./bridge/opentracing/README.md) for more information. (#3570)
+  See the bridge version compatibility documentation. (#9209)
 - The `WithInstrumentationAttributes` option to `go.opentelemetry.io/otel/metric`. (#3738)
 - The `WithInstrumentationAttributes` option to `go.opentelemetry.io/otel/trace`. (#3739)
 - The following environment variables are supported by the periodic `Reader` in `go.opentelemetry.io/otel/sdk/metric`. (#3763)

@@ -25,6 +25,7 @@
 set -euo pipefail
 
 TARGETS=(
+    "go.opentelemetry.io/otel/bridge/opentracing"
     "go.opentelemetry.io/otel/exporters/prometheus"
 )
 

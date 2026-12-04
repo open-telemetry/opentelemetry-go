@@ -658,7 +658,7 @@ many times in the `test-concurrent-safe` CI job to increase the chance of
 catching concurrency issues. This does not apply to subtests when this term
 is not in their root name.
 
-### Internal packages
+## Internal packages
 
 The use of internal packages should be scoped to a single module. A sub-module
 should never import from a parent internal package. This creates a coupling
@@ -669,10 +669,11 @@ There are two known exceptions to this rule:
 
 - `go.opentelemetry.io/otel/internal/global`
   - This package manages global state for all of opentelemetry-go. It needs to
-  be a single package in order to ensure the uniqueness of the global state.
+    be a single package in order to ensure the uniqueness of the global state.
 - `go.opentelemetry.io/otel/internal/baggage`
   - This package provides values in a `context.Context` that need to
-    be recognized by `go.opentelemetry.io/otel/baggage` but remain private.
+    be recognized by `go.opentelemetry.io/otel/baggage` and
+    `go.opentelemetry.io/otel/bridge/opentracing` but remain private.
 
 If you have duplicate code in multiple modules, make that code into a Go
 template stored in `go.opentelemetry.io/otel/internal/shared` and use [gotmpl]

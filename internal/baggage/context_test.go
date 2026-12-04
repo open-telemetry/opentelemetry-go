@@ -41,3 +41,45 @@ func TestListFromContext(t *testing.T) {
 	ctx = context.WithValue(ctx, baggageKey, baggageState{list: l})
 	assert.Equal(t, l, ListFromContext(ctx))
 }
+
+func TestContextWithSetHook(t *testing.T) {
+	var called bool
+	f := func(ctx context.Context, _ List) context.Context {
+		called = true
+		return ctx
+	}
+
+	ctx := t.Context()
+	ctx = ContextWithSetHook(ctx, f)
+	assert.False(t, called, "SetHookFunc called when setting hook")
+	ctx = ContextWithList(ctx, nil)
+	assert.True(t, called, "SetHookFunc not called when setting List")
+
+	// Ensure resetting the hook works.
+	called = false
+	ctx = ContextWithSetHook(ctx, f)
+	assert.False(t, called, "SetHookFunc called when re-setting hook")
+	ContextWithList(ctx, nil)
+	assert.True(t, called, "SetHookFunc not called when re-setting List")
+}
+
+func TestContextWithGetHook(t *testing.T) {
+	var called bool
+	f := func(_ context.Context, list List) List {
+		called = true
+		return list
+	}
+
+	ctx := t.Context()
+	ctx = ContextWithGetHook(ctx, f)
+	assert.False(t, called, "GetHookFunc called when setting hook")
+	_ = ListFromContext(ctx)
+	assert.True(t, called, "GetHookFunc not called when getting List")
+
+	// Ensure resetting the hook works.
+	called = false
+	ctx = ContextWithGetHook(ctx, f)
+	assert.False(t, called, "GetHookFunc called when re-setting hook")
+	_ = ListFromContext(ctx)
+	assert.True(t, called, "GetHookFunc not called when re-getting List")
+}
