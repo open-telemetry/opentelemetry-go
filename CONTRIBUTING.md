@@ -537,6 +537,14 @@ func NewDog(name string, o ...DogOption) Dog    {…}
 func NewBird(name string, o ...BirdOption) Bird {…}
 ```
 
+#### Diagnostics
+
+Treat environment variable and configuration option values as potentially
+sensitive. In errors and logs, report the setting name and a static reason.
+Do not include the raw value, a parsed form of it, or a parser error that may
+quote it. Test each failure branch with a sentinel value against the complete
+diagnostic.
+
 ### Interfaces
 
 To allow other developers to better comprehend the code, it is important

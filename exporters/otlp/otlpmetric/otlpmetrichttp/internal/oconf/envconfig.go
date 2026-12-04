@@ -170,9 +170,7 @@ func WithEnvCompression(n string, fn func(Compression)) func(e *envconfig.EnvOpt
 				cp = NoCompression
 			default:
 				global.Warn(
-					e.Namespace+"_"+n+" is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
-					"value",
-					v,
+					e.Namespace + "_" + n + " is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
 				)
 				return
 			}
@@ -228,8 +226,6 @@ func withEnvTemporalityPreference(n string, fn func(metric.TemporalitySelector))
 			default:
 				global.Warn(
 					"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE is set to an invalid value, ignoring.",
-					"value",
-					s,
 				)
 			}
 		}
@@ -256,8 +252,6 @@ func withEnvAggPreference(n string, fn func(metric.AggregationSelector)) func(e 
 			default:
 				global.Warn(
 					"OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION is set to an invalid value, ignoring.",
-					"value",
-					s,
 				)
 			}
 		}
