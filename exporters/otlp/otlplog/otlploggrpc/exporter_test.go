@@ -19,6 +19,7 @@ import (
 	collogpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	logpb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -161,51 +162,69 @@ func TestExporterShutdownCancelsInFlightExport(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// The collector never responds on its own.
-			started := make(chan struct{})
-			release := make(chan struct{})
-			var startedOnce sync.Once
-			coll, err := newGRPCCollector(t.Context(), "", nil, grpc.UnaryInterceptor(
-				func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
-					startedOnce.Do(func() { close(started) })
-					select {
-					case <-release:
-					case <-ctx.Done():
-					}
-					return &collogpb.ExportLogsServiceResponse{}, nil
-				},
-			))
-			require.NoError(t, err)
-			t.Cleanup(coll.srv.Stop)
-			t.Cleanup(func() { close(release) })
-
-			// No export timeout: only Shutdown can end the export.
-			e, err := New(
-				t.Context(),
-				WithEndpoint(coll.listener.Addr().String()),
-				WithInsecure(),
-				WithTimeout(0),
-			)
-			require.NoError(t, err)
-
-			exportErr := make(chan error, 1)
-			go func() { exportErr <- e.Export(t.Context(), records) }()
-			<-started
-
-			ctx, cancel := tc.ctx(t.Context())
-			defer cancel()
-			shutdownErr := make(chan error, 1)
-			go func() { shutdownErr <- e.Shutdown(ctx) }()
-
-			select {
-			case err := <-shutdownErr:
-				assert.ErrorIs(t, err, tc.want)
-			case <-time.After(5 * time.Second):
-				t.Fatal("Shutdown blocked after its context was done")
+		for _, injected := range []bool{false, true} {
+			name := tc.name + "/OwnedConnection"
+			if injected {
+				name = tc.name + "/InjectedConnection"
 			}
-			assert.Error(t, <-exportErr, "in-flight Export")
-		})
+			t.Run(name, func(t *testing.T) {
+				// The collector does not respond until released.
+				started := make(chan struct{})
+				release := make(chan struct{})
+				var startedOnce, releaseOnce sync.Once
+				unblock := func() { releaseOnce.Do(func() { close(release) }) }
+				coll, err := newGRPCCollector(t.Context(), "", nil, grpc.UnaryInterceptor(
+					func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+						startedOnce.Do(func() { close(started) })
+						select {
+						case <-release:
+						case <-ctx.Done():
+						}
+						return &collogpb.ExportLogsServiceResponse{}, nil
+					},
+				))
+				require.NoError(t, err)
+				t.Cleanup(coll.srv.Stop)
+				t.Cleanup(unblock)
+
+				endpoint := coll.listener.Addr().String()
+				// No export timeout: only Shutdown can end the export.
+				opts := []Option{WithEndpoint(endpoint), WithInsecure(), WithTimeout(0)}
+				var conn *grpc.ClientConn
+				if injected {
+					conn, err = grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+					require.NoError(t, err)
+					t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+					opts = append(opts, WithGRPCConn(conn))
+				}
+				e, err := New(t.Context(), opts...)
+				require.NoError(t, err)
+
+				exportErr := make(chan error, 1)
+				go func() { exportErr <- e.Export(t.Context(), records) }()
+				<-started
+
+				ctx, cancel := tc.ctx(t.Context())
+				defer cancel()
+				shutdownErr := make(chan error, 1)
+				go func() { shutdownErr <- e.Shutdown(ctx) }()
+
+				select {
+				case err := <-shutdownErr:
+					assert.ErrorIs(t, err, tc.want)
+				case <-time.After(5 * time.Second):
+					t.Fatal("Shutdown blocked after its context was done")
+				}
+				assert.Error(t, <-exportErr, "in-flight Export")
+
+				if injected {
+					unblock()
+					_, err := collogpb.NewLogsServiceClient(conn).
+						Export(t.Context(), &collogpb.ExportLogsServiceRequest{})
+					assert.NoError(t, err, "injected connection remains usable")
+				}
+			})
+		}
 	}
 }
 
