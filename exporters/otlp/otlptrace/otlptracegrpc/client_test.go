@@ -41,7 +41,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 func TestMain(m *testing.M) {
@@ -269,6 +269,32 @@ func TestNewWithHeaders(t *testing.T) {
 	require.Len(t, headers.Get("header1"), 1)
 	require.Len(t, headers.Get(additionalKey), 1)
 	assert.Equal(t, "value1", headers.Get("header1")[0])
+}
+
+func TestNewWithHeadersInvalidForGRPC(t *testing.T) {
+	const secret = "sentinel-credential"
+	var handled []error
+	original := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+	t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+	mc := runMockCollector(t)
+	t.Cleanup(func() { require.NoError(t, mc.stop()) })
+
+	ctx := context.Background() //nolint:usetesting // required to avoid getting a canceled context at cleanup.
+	// A valid HTTP header name that gRPC metadata rejects.
+	exp := newGRPCExporter(ctx, t, mc.endpoint,
+		otlptracegrpc.WithHeaders(map[string]string{"valid": "v", secret + "%": "v"}))
+	t.Cleanup(func() { require.NoError(t, exp.Shutdown(ctx)) })
+	require.NoError(t, exp.ExportSpans(ctx, roSpans))
+
+	got := mc.getHeaders()
+	assert.Equal(t, []string{"v"}, got.Get("valid"))
+	require.Len(t, handled, 1)
+	assert.NotContains(t, handled[0].Error(), secret)
+	for k := range got {
+		assert.NotContains(t, k, secret)
+	}
 }
 
 func TestExportSpansTimeoutHonored(t *testing.T) {
@@ -608,7 +634,7 @@ func TestClientInstrumentation(t *testing.T) {
 						{Attributes: attribute.NewSet(attrs...), Value: 0},
 						{Attributes: attribute.NewSet(append(
 							attrs,
-							otelconv.SDKExporterSpanExported{}.AttrErrorType("*errors.joinError"),
+							otelconv.SDKExporterSpanExported{}.AttrErrorType("rejected"),
 						)...), Value: 2},
 					},
 					Temporality: 0x1,
@@ -623,8 +649,8 @@ func TestClientInstrumentation(t *testing.T) {
 					DataPoints: []metricdata.HistogramDataPoint[float64]{
 						{Attributes: attribute.NewSet(append(
 							attrs,
-							otelconv.SDKExporterOperationDuration{}.AttrErrorType("*errors.joinError"),
-							otelconv.SDKExporterOperationDuration{}.AttrRPCResponseStatusCode(
+							otelconv.SDKExporterOperationDuration{}.AttrErrorType("rejected"),
+							otelconv.SDKExporterOperationDuration{}.AttrRPCStatusCode(
 								codes.OK.String(),
 							),
 						)...)},
