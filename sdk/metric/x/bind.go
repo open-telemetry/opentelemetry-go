@@ -21,6 +21,8 @@ func (bindingOption) BindingEnabled() bool { return true }
 // Float64Counter, Int64UpDownCounter, and Float64UpDownCounter instruments.
 // Streams using Sum aggregation resolve bound handles at Bind time; other
 // compatible aggregations fall back to recording with the bound attributes.
+// Attributes passed at record time merge with bound attributes and use the
+// unbound recording path.
 //
 // Combining this option with other experimental MeterProvider meter options
 // (such as [WithFinish] or [WithMeterConfigurator]) is not yet supported.
