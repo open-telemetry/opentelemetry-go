@@ -9,12 +9,53 @@ package oconf
 import (
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
+
+func TestInvalidMetricPreferenceRedaction(t *testing.T) {
+	const secret = "sentinel-credential"
+	for _, key := range []string{
+		"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+		"OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION",
+	} {
+		for _, transport := range []struct {
+			name  string
+			apply func(Config) Config
+		}{
+			{"gRPC", ApplyGRPCEnvConfigs},
+			{"HTTP", ApplyHTTPEnvConfigs},
+		} {
+			t.Run(key+"/"+transport.name, func(t *testing.T) {
+				var output string
+				originalLogger := global.GetLogger()
+				global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{Verbosity: 1}))
+				t.Cleanup(func() { global.SetLogger(originalLogger) })
+
+				originalReader := DefaultEnvOptionsReader.GetEnv
+				DefaultEnvOptionsReader.GetEnv = func(name string) string {
+					if name == key {
+						return secret
+					}
+					return ""
+				}
+				t.Cleanup(func() { DefaultEnvOptionsReader.GetEnv = originalReader })
+
+				cfg := transport.apply(Config{})
+				assert.Nil(t, cfg.Metrics.TemporalitySelector)
+				assert.Nil(t, cfg.Metrics.AggregationSelector)
+				assert.Contains(t, output, key)
+				assert.Contains(t, output, "invalid value")
+				assert.NotContains(t, output, secret)
+			})
+		}
+	}
+}
 
 func TestWithEnvTemporalityPreference(t *testing.T) {
 	origReader := DefaultEnvOptionsReader.GetEnv
