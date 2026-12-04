@@ -9,6 +9,13 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ## [Unreleased]
 
+### Added
+
+- Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
+  It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
+  Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
+  Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
+
 ### Fixed
 
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
@@ -25,10 +32,6 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Added
 
-- Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
-  It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
-  Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
-  Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
 - Add `go.opentelemetry.io/otel/semconv/v1.45.0` and its metric convenience subpackages from OpenTelemetry Semantic Conventions v1.45.0.
   See the [migration documentation](./semconv/v1.45.0/MIGRATION.md) for upgrading from `go.opentelemetry.io/otel/semconv/v1.44.0`. (#9484)
 - Add experimental `WithFinish` support for `Int64UpDownCounter` and `Float64UpDownCounter` Sum aggregation in `go.opentelemetry.io/otel/sdk/metric/x`. (#9251)
