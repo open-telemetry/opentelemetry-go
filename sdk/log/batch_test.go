@@ -267,9 +267,9 @@ func TestNewBatchConfigDurationEnvironment(t *testing.T) {
 			if tc.wantErr {
 				require.Len(t, errs, 2)
 				assert.ErrorContains(t, errs[0], envarExpInterval)
-				assert.ErrorContains(t, errs[0], tc.value)
+				assert.NotContains(t, errs[0].Error(), tc.value)
 				assert.ErrorContains(t, errs[1], envarExpTimeout)
-				assert.ErrorContains(t, errs[1], tc.value)
+				assert.NotContains(t, errs[1].Error(), tc.value)
 			} else {
 				assert.Empty(t, errs)
 			}
