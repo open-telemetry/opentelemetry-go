@@ -5,6 +5,7 @@ package trace
 
 import (
 	"errors"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ var (
 	errInvalidSamplerArg          = errors.New("parsing sampler argument: invalid number")
 	errNegativeTraceIDRatio       = errors.New("invalid trace ID ratio: less than 0.0")
 	errGreaterThanOneTraceIDRatio = errors.New("invalid trace ID ratio: greater than 1.0")
+	errNaNTraceIDRatio            = errors.New("invalid trace ID ratio: NaN")
 )
 
 func samplerFromEnv() (Sampler, error) {
@@ -67,6 +69,9 @@ func parseTraceIDRatio(arg string) (Sampler, error) {
 	v, err := strconv.ParseFloat(arg, 64)
 	if err != nil {
 		return TraceIDRatioBased(1.0), errInvalidSamplerArg
+	}
+	if math.IsNaN(v) {
+		return TraceIDRatioBased(1.0), errNaNTraceIDRatio
 	}
 	if v < 0.0 {
 		return TraceIDRatioBased(1.0), errNegativeTraceIDRatio
