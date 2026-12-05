@@ -3508,6 +3508,21 @@ func TestAddLinkAllocations(t *testing.T) {
 		}
 	})
 
+	// LinkCountLimit drops the link, so its attributes must not be normalized
+	// either: normalization allocates, and nothing would read the result.
+	t.Run("linkCountLimitSkipsNormalization", func(t *testing.T) {
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: -1,
+			LinkCountLimit:             0,
+		}))
+		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: normalized})
+		}); allocs != 0 {
+			t.Errorf("allocations per AddLink = %v, want 0 when LinkCountLimit drops the link before normalization", allocs)
+		}
+	})
+
 	t.Run("normalizationReplacedSlice", func(t *testing.T) {
 		// Normalization already allocates its own slice, so AddLink must not
 		// allocate more than KeyValuesDedupLimitDepth does on its own.

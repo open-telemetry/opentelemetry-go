@@ -732,32 +732,41 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 		return
 	}
 
+	// A link dropped by LinkCountLimit never needs its attributes normalized:
+	// the queue counts it and logs the drop without reading the value.
+	if s.tracer.provider.spanLimits.LinkCountLimit == 0 {
+		s.links.add(Link{})
+		return
+	}
+
+	// Apply the per-link attribute count limit before normalizing, so that
+	// normalization only looks at the attributes that will be kept and the
+	// recorded slice does not retain a larger backing array.
+	attributes := link.Attributes
+	limit := s.tracer.provider.spanLimits.AttributePerLinkCountLimit
+	dropped := 0
+	switch {
+	case limit == 0:
+		dropped = len(attributes)
+		attributes = nil
+	case limit > 0 && len(attributes) > limit:
+		dropped = len(attributes) - limit
+		attributes = attributes[:limit]
+	}
+
 	// KeyValuesDedupLimitDepth returns the caller's slice when nothing needs
 	// normalizing, and a fresh slice when something does.
 	attrs, depthLimited, deduplicated := attrnorm.KeyValuesDedupLimitDepth(
-		link.Attributes,
+		attributes,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
 	)
-	l := Link{SpanContext: link.SpanContext, Attributes: attrs}
-
-	// Discard attributes over limit.
-	limit := s.tracer.provider.spanLimits.AttributePerLinkCountLimit
-	if limit == 0 {
-		// Drop all attributes.
-		l.DroppedAttributeCount = len(l.Attributes)
-		l.Attributes = nil
-	} else if limit > 0 && len(l.Attributes) > limit {
-		l.DroppedAttributeCount = len(l.Attributes) - limit
-		l.Attributes = l.Attributes[:limit]
-	}
+	l := Link{SpanContext: link.SpanContext, Attributes: attrs, DroppedAttributeCount: dropped}
 
 	// The caller owns link.Attributes and is free to reuse or modify it after
-	// this call, so record a copy of what was kept. The copy is only needed
-	// when the kept attributes are still the caller's slice and the link is
-	// recorded: when normalization replaced the slice, or LinkCountLimit drops
-	// the link, there is nothing to copy.
-	if s.tracer.provider.spanLimits.LinkCountLimit != 0 &&
-		len(l.Attributes) > 0 && !depthLimited && !deduplicated {
+	// this call, so record a copy of what was kept. The copy is only needed when
+	// the kept attributes are still the caller's slice: when normalization
+	// replaced the slice there is nothing to copy.
+	if len(l.Attributes) > 0 && !depthLimited && !deduplicated {
 		l.Attributes = append([]attribute.KeyValue(nil), l.Attributes...)
 	}
 
