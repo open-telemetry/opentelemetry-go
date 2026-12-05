@@ -6,6 +6,8 @@
 package resource
 
 import (
+	"errors"
+
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -29,7 +31,11 @@ func (*hostIDReaderWindows) read() (string, error) {
 		return "", err
 	}
 
-	return guid, nil
+	if id, ok := trimmed(guid); ok {
+		return id, nil
+	}
+
+	return "", errors.New("MachineGuid is empty")
 }
 
 var platformHostIDReader hostIDReader = &hostIDReaderWindows{}
