@@ -23,7 +23,7 @@ import (
 //
 // To preserve the intended severity, wrap the handler passed to
 // [logr.FromSlogHandler] so those levels are mapped to slog.LevelWarn,
-// slog.LevelInfo, and slog.LevelDebug. See the SetLogger example. Only use the
+// slog.LevelInfo, and slog.LevelDebug. See the Slog example. Only use the
 // wrapper for this handler; it would remap ordinary slog records.
 //
 // Lowering the handler level to slog.Level(-8) instead also shows all messages,
