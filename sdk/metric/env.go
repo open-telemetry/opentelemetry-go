@@ -38,11 +38,15 @@ func envPositiveInt(key string) int {
 	}
 	n, err := strconv.ParseInt(v, 10, strconv.IntSize)
 	if err != nil {
-		global.Error(err, "parse integer", "environment variable", key, "value", v)
+		category := errors.New("invalid integer")
+		if errors.Is(err, strconv.ErrRange) {
+			category = errors.New("integer out of range")
+		}
+		global.Error(category, "parse integer", "environment variable", key)
 		return 0
 	}
 	if n <= 0 {
-		global.Error(errNonPositiveInt, "non-positive integer", "environment variable", key, "value", v)
+		global.Error(errNonPositiveInt, "non-positive integer", "environment variable", key)
 		return 0
 	}
 	return int(n)
@@ -57,15 +61,19 @@ func envDuration(key string, defaultValue time.Duration) time.Duration {
 	}
 	d, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
-		global.Error(err, "parse duration", "environment variable", key, "value", v)
+		category := errors.New("invalid duration: expected integer milliseconds")
+		if errors.Is(err, strconv.ErrRange) {
+			category = errors.New("invalid duration: integer out of range")
+		}
+		global.Error(category, "parse duration", "environment variable", key)
 		return defaultValue
 	}
 	if d <= 0 {
-		global.Error(errNonPositiveDuration, "non-positive duration", "environment variable", key, "value", v)
+		global.Error(errNonPositiveDuration, "non-positive duration", "environment variable", key)
 		return defaultValue
 	}
 	if d > math.MaxInt64/int64(time.Millisecond) {
-		global.Error(errDurationOverflow, "duration overflows time.Duration", "environment variable", key, "value", v)
+		global.Error(errDurationOverflow, "duration overflows time.Duration", "environment variable", key)
 		return defaultValue
 	}
 	return time.Duration(d) * time.Millisecond

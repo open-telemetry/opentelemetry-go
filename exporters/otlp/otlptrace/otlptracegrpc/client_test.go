@@ -271,6 +271,32 @@ func TestNewWithHeaders(t *testing.T) {
 	assert.Equal(t, "value1", headers.Get("header1")[0])
 }
 
+func TestNewWithHeadersInvalidForGRPC(t *testing.T) {
+	const secret = "sentinel-credential"
+	var handled []error
+	original := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+	t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+	mc := runMockCollector(t)
+	t.Cleanup(func() { require.NoError(t, mc.stop()) })
+
+	ctx := context.Background() //nolint:usetesting // required to avoid getting a canceled context at cleanup.
+	// A valid HTTP header name that gRPC metadata rejects.
+	exp := newGRPCExporter(ctx, t, mc.endpoint,
+		otlptracegrpc.WithHeaders(map[string]string{"valid": "v", secret + "%": "v"}))
+	t.Cleanup(func() { require.NoError(t, exp.Shutdown(ctx)) })
+	require.NoError(t, exp.ExportSpans(ctx, roSpans))
+
+	got := mc.getHeaders()
+	assert.Equal(t, []string{"v"}, got.Get("valid"))
+	require.Len(t, handled, 1)
+	assert.NotContains(t, handled[0].Error(), secret)
+	for k := range got {
+		assert.NotContains(t, k, secret)
+	}
+}
+
 func TestExportSpansTimeoutHonored(t *testing.T) {
 	//nolint:usetesting // required to avoid getting a canceled context at cleanup.
 	ctx, cancel := contextWithTimeout(context.Background(), t, 1*time.Minute)
