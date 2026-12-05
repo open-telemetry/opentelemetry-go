@@ -58,7 +58,7 @@ type hostIDReaderDarwin struct {
 
 // read executes `/usr/sbin/ioreg -rd1 -c "IOPlatformExpertDevice"` and parses host id
 // from the IOPlatformUUID line. If the command fails or the uuid cannot be
-// parsed an error will be returned.
+// parsed, or is empty, an error will be returned.
 func (r *hostIDReaderDarwin) read() (string, error) {
 	result, err := r.execCommand("/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice")
 	if err != nil {
@@ -69,7 +69,9 @@ func (r *hostIDReaderDarwin) read() (string, error) {
 		if strings.Contains(line, "IOPlatformUUID") {
 			parts := strings.Split(line, " = ")
 			if len(parts) == 2 {
-				return strings.Trim(parts[1], "\""), nil
+				if id, ok := trimmed(strings.Trim(parts[1], "\"")); ok {
+					return id, nil
+				}
 			}
 			break
 		}
