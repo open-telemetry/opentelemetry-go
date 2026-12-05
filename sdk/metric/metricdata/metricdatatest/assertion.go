@@ -200,7 +200,17 @@ func AssertAggregationsEqual(t TestingT, expected, actual metricdata.Aggregation
 	return true
 }
 
-// AssertHasAttributes asserts that all Datapoints or HistogramDataPoints have all passed attrs.
+// AssertHasAttributes asserts that all data points contained in actual have all
+// passed attrs.
+//
+// When actual is a [metricdata.Exemplar], its FilteredAttributes are checked
+// instead. Exemplars nested inside a data point are not inspected.
+//
+// The supported types are the containers, data points, and exemplars listed in
+// [Datatypes]: metrics, scope metrics, resource metrics, gauges, sums,
+// histograms, exponential histograms, summaries, and their data points.
+// Types that carry no attributes, such as [metricdata.Extrema],
+// [metricdata.ExponentialBucket], and [metricdata.QuantileValue], always pass.
 func AssertHasAttributes[T Datatypes](t TestingT, actual T, attrs ...attribute.KeyValue) bool {
 	t.Helper()
 
