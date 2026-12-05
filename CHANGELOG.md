@@ -9,9 +9,19 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ## [Unreleased]
 
+### Added
+
+- Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
+  It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
+  Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
+  Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
+
 ### Fixed
 
 - Preserve `Attributes` and `Tracestate` from the wrapped root sampler when `AlwaysRecord` converts a `Drop` decision to `RecordOnly` in `go.opentelemetry.io/otel/sdk/trace`. (#9699)
+- Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
+- Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
+- Fix equality for float-slice values containing NaN in `go.opentelemetry.io/otel/attribute` by comparing their raw bits and preserving the original bits when reading them. Float-slice attribute values that differ only by `+0` and `-0` now compare unequal. (#9668)
 
 <!-- Released section -->
 <!-- Don't change this section unless doing release -->
