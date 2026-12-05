@@ -5,6 +5,7 @@ package prometheus
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -158,7 +159,7 @@ func BenchmarkAppendConstLabels(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				k, v := appendConstLabels(keys[:len(keys):len(keys)], vals[:len(vals):len(vals)], kv)
+				k, v := appendConstLabels(slices.Clip(keys), slices.Clip(vals), kv)
 				if len(k) != len(v) {
 					b.Fatal("length mismatch")
 				}
