@@ -45,13 +45,18 @@ func TestAggregationErr(t *testing.T) {
 			Boundaries: []float64{0, 1, 2, 1, 3, 4},
 		}.err(), errAgg)
 
-		for _, b := range [][]float64{
-			{math.NaN()},
-			{math.NaN(), 1},
-			{1, math.NaN(), 10},
-			{1, math.NaN()},
+		for _, tc := range []struct {
+			name       string
+			boundaries []float64
+		}{
+			{name: "OnlyNaN", boundaries: []float64{math.NaN()}},
+			{name: "NaNFirst", boundaries: []float64{math.NaN(), 1}},
+			{name: "NaNMiddle", boundaries: []float64{1, math.NaN(), 10}},
+			{name: "NaNLast", boundaries: []float64{1, math.NaN()}},
 		} {
-			assert.ErrorIs(t, AggregationExplicitBucketHistogram{Boundaries: b}.err(), errAgg, "boundaries %v", b)
+			t.Run("NaNBoundary/"+tc.name, func(t *testing.T) {
+				assert.ErrorIs(t, AggregationExplicitBucketHistogram{Boundaries: tc.boundaries}.err(), errAgg)
+			})
 		}
 	})
 
