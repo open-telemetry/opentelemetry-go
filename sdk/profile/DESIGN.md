@@ -56,7 +56,7 @@ flowchart LR
 
 ## Data model (`profiledata`)
 
-`go.opentelemetry.io/otel/sdk/profile/profiledata` mirrors the OTLP Profiles `v1development` hierarchy without exposing protobuf generated types in the SDK API:
+`go.opentelemetry.io/otel/sdk/profile/profiledata` mirrors the OTLP Profiles `v1development` hierarchy as a direct Go object graph without exposing protobuf generated types or `ProfilesDictionary` indices in the SDK API:
 
 - `ResourceProfiles` holds `*resource.Resource` and `[]ScopeProfiles`.
 - `ScopeProfiles` holds `instrumentation.Scope` and `[]Profile`.
@@ -64,7 +64,9 @@ flowchart LR
 - `Sample` holds `Stack []*Location`, `Values []int64`, `Timestamps []time.Time`, `Attributes []Attribute`, and `Link`.
 - `Location`, `Mapping`, `Line`, `Function`, `ValueType`, `Link` (`trace.TraceID`, `trace.SpanID`), and `Attribute` (`attribute.Key`, `attribute.Value`, optional UCUM `Unit`).
 
-`profiledata.Attribute` reuses `go.opentelemetry.io/otel/attribute` for keys and structured `attribute.Value` (matching `go.opentelemetry.io/otel/sdk/log`) while adding the optional UCUM `Unit` field required by OTLP `KeyValueAndUnit`. `Location` and `Mapping` are shared pointers within a batch so exporters can cache dictionary indices by pointer identity before falling back to content deduplication.
+`ProfilesDictionary` is an OTLP wire-encoding concern rather than an SDK data-model type. Producers and readers work with direct Go structs and shared `*Location` and `*Mapping` pointers within a batch, while OTLP exporters (`otlpprofilehttp` and `otlpprofilegrpc`) own constructing the deduplicated, orphan-free `ProfilesDictionary` (all seven tables, including `StackTable`) during serialization, caching dictionary indices by pointer identity before falling back to content deduplication.
+
+`profiledata.Attribute` reuses `go.opentelemetry.io/otel/attribute` for keys and structured `attribute.Value` (matching `go.opentelemetry.io/otel/sdk/log`) while adding the optional UCUM `Unit` field required by OTLP `KeyValueAndUnit`.
 
 `Profile`, `Sample`, `Location`, and `Mapping` store attributes as `[]Attribute` slices rather than `attribute.Set`, and `attribute.MapValue` can carry duplicate keys, while OTLP requires unique keys in each `attribute_indices` list. `sdk/profile` normalizes attributes once per collected batch at the collection boundary, before `Collect` returns or the batch reaches exporters. Top-level keys in each `[]Attribute` slice are deduplicated with last-value-wins semantics (matching `sdk/log`), and nested maps and slices are deduplicated and depth-limited in a single pass via `internal/shared/attrnorm` (`dedup.go.tmpl` generated with `DepthLimit: true`). Copy-on-change updates preserve producer-owned data, clone modified shared `*Location` and `*Mapping` pointers once per batch so pointer identity stays intact, and keep scalar attributes on the fast path.
 
