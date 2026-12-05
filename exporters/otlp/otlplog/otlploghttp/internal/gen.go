@@ -18,3 +18,6 @@ package internal
 //go:generate gotmpl --body=../../../../../internal/shared/otlp/otlplog/transform/log.go.tmpl "--data={ \"protoImportPath\": \"go.opentelemetry.io/proto/slim/otlp\" }" --out=transform/log.go
 //go:generate gotmpl --body=../../../../../internal/shared/otlp/otlplog/transform/log_attr_test.go.tmpl "--data={ \"protoImportPath\": \"go.opentelemetry.io/proto/slim/otlp\" }" --out=transform/log_attr_test.go
 //go:generate gotmpl --body=../../../../../internal/shared/otlp/otlplog/transform/log_test.go.tmpl "--data={ \"protoImportPath\": \"go.opentelemetry.io/proto/slim/otlp\" }" --out=transform/log_test.go
+
+//go:generate gotmpl --body=../../../../../internal/shared/otlp/transform/utf8.go.tmpl "--data={ \"pkg\": \"transform\", \"protoImportPath\": \"go.opentelemetry.io/proto/slim/otlp\" }" --out=transform/utf8.go
+//go:generate gotmpl --body=../../../../../internal/shared/otlp/transform/utf8_test.go.tmpl "--data={ \"pkg\": \"transform\", \"protoImportPath\": \"go.opentelemetry.io/proto/slim/otlp\" }" --out=transform/utf8_test.go

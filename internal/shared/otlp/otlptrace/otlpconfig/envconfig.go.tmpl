@@ -192,9 +192,7 @@ func WithEnvCompression(n string, fn func(Compression)) func(e *envconfig.EnvOpt
 				cp = NoCompression
 			default:
 				global.Warn(
-					e.Namespace+"_"+n+" is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
-					"value",
-					v,
+					e.Namespace + "_" + n + " is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
 				)
 				return
 			}

@@ -4,7 +4,7 @@
 package otlptracegrpc
 
 import (
-	"fmt"
+	"errors"
 	"time"
 
 	"google.golang.org/grpc"
@@ -117,7 +117,7 @@ func compressorToCompression(compressor string) otlpconfig.Compression {
 		return otlpconfig.NoCompression
 	}
 
-	otel.Handle(fmt.Errorf("invalid compression type: '%s', using no compression as default", compressor))
+	otel.Handle(errors.New("invalid compression type, using no compression as default"))
 	return otlpconfig.NoCompression
 }
 
