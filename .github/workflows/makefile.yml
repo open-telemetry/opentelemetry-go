@@ -12,7 +12,7 @@ on:
       - ".markdownlint-cli2.yaml"
       - ".markdownlintignore"
       - "dependencies.Dockerfile"
-      - "Makefile
+      - "Makefile"
 # Declare default permissions as read only.
 permissions: read-all
 jobs:
