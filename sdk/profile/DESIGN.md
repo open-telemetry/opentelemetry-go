@@ -14,7 +14,7 @@ This design is part of [#8449](https://github.com/open-telemetry/opentelemetry-g
 
 ## Background
 
-Out-of-process eBPF profilers such as [opentelemetry-ebpf-profiler](https://github.com/open-telemetry/opentelemetry-ebpf-profiler) collect low-overhead CPU profiles across hosts without code changes, but cannot capture Go runtime profiles cheaply: live heap (`inuse_space`, `inuse_objects`), allocation rates (`alloc_space`, `alloc_objects`), goroutine stacks, mutex contention, and blocking profiles.
+Out-of-process eBPF profilers such as [opentelemetry-ebpf-profiler](https://github.com/open-telemetry/opentelemetry-ebpf-profiler) collect low-overhead profiles across hosts without code changes, but cannot run in restricted environments without eBPF privileges and do not yet cover every Go runtime-internal profile kind: live heap (`inuse_space`, `inuse_objects`), Go allocation rates (`alloc_space`, `alloc_objects`), goroutine stacks, mutex contention, and blocking profiles.
 
 The Go Profiles SDK fills that gap with four design goals:
 
