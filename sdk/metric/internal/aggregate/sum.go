@@ -20,6 +20,16 @@ type sumValue[N int64 | float64] struct {
 	dropExemplars bool
 }
 
+// cumulativeSumValue is the value of a cumulative sum. Unlike sumValue, its
+// counter is safe to read while measurements are being recorded.
+type cumulativeSumValue[N int64 | float64] struct {
+	n             cumulativeCounter[N]
+	res           FilteredExemplarReservoir[N]
+	attrs         attribute.Set
+	startTime     time.Time
+	dropExemplars bool
+}
+
 // newDeltaSum returns an aggregator that summarizes a set of measurements as
 // their arithmetic sum. Each sum is scoped by attributes and the aggregation
 // cycle the measurements were made in.
@@ -122,7 +132,7 @@ func newCumulativeSum[N int64 | float64](
 	return &cumulativeSum[N]{
 		monotonic: monotonic,
 		start:     now(),
-		values:    limitedSyncMap[*sumValue[N]]{aggLimit: limit},
+		values:    limitedSyncMap[*cumulativeSumValue[N]]{aggLimit: limit},
 		newRes:    r,
 	}
 }
@@ -132,15 +142,15 @@ type cumulativeSum[N int64 | float64] struct {
 	monotonic bool
 	start     time.Time
 
-	values limitedSyncMap[*sumValue[N]]
+	values limitedSyncMap[*cumulativeSumValue[N]]
 	newRes func(attribute.Set) FilteredExemplarReservoir[N]
 }
 
 func (s *cumulativeSum[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
-	sv := s.values.LoadOrStoreAttr(lazy, func(attr attribute.Set) *sumValue[N] {
+	sv := s.values.LoadOrStoreAttr(lazy, func(attr attribute.Set) *cumulativeSumValue[N] {
 		r := s.newRes(attr)
 		_, isDrop := r.(*dropRes[N])
-		return &sumValue[N]{
+		return &cumulativeSumValue[N]{
 			res:           r,
 			attrs:         attr,
 			startTime:     now(),
@@ -175,7 +185,7 @@ func (s *cumulativeSum[N]) collect(
 
 	var i int
 	s.values.Range(func(_, value any) bool {
-		val := value.(*sumValue[N])
+		val := value.(*cumulativeSumValue[N])
 
 		startTime := s.start
 		if perSeriesStartTimeEnabled {
