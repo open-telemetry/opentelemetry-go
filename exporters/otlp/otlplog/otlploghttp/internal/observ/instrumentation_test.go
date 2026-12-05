@@ -490,6 +490,7 @@ func TestSetPresetAttrsError(t *testing.T) {
 
 		assert.Equal(t, 8, l.level, "expected Debug log level")
 		assert.Equal(t, "failed to parse target", l.msg)
+		assert.Empty(t, l.keysAndValues, "diagnostic must not include the raw "+"target")
 	}
 }
 
