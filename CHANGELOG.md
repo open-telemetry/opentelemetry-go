@@ -33,6 +33,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Do not detect numbers in systemd unit names as container IDs with `WithContainerID` in `go.opentelemetry.io/otel/sdk/resource`. (#9628)
   Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
+- Count valid U+FFFD replacement characters toward attribute value length limits, and truncate string attribute values to empty strings when the configured limit is zero, in `go.opentelemetry.io/otel/auto/sdk`. (#9735)
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
