@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -1328,6 +1330,10 @@ type panicError struct{}
 
 func (panicError) Error() string { panic("boom") }
 
+type nilPanicError struct{}
+
+func (nilPanicError) Error() string { panic(nil) }
+
 func TestRecordErrorTypedNil(t *testing.T) {
 	const pkg = "*trace."
 	testcases := []struct {
@@ -1383,7 +1389,31 @@ func TestRecordErrorTypedNil(t *testing.T) {
 		tp := NewTracerProvider()
 		_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
 		assert.PanicsWithValue(t, "boom", func() { span.RecordError(panicError{}) })
+		assert.PanicsWithValue(t, "boom", func() { span.RecordError(&panicError{}) })
 	})
+}
+
+func TestRecordErrorNilPanicPropagates(t *testing.T) {
+	// With GODEBUG=panicnil=1, recover returns nil for panic(nil), so a
+	// recover-based check cannot tell it apart from a normal return.
+	const env = "OTEL_TEST_RECORD_ERROR_PANICNIL"
+	if os.Getenv(env) != "1" {
+		cmd := exec.CommandContext(
+			t.Context(),
+			os.Args[0],
+			"-test.run=^TestRecordErrorNilPanicPropagates$",
+		)
+		cmd.Env = append(os.Environ(), env+"=1", "GODEBUG=panicnil=1")
+
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "subprocess output:\n%s", output)
+		return
+	}
+
+	tp := NewTracerProvider()
+	_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+	assert.Panics(t, func() { span.RecordError(nilPanicError{}) })
+	assert.Panics(t, func() { span.RecordError(&nilPanicError{}) })
 }
 
 func TestRecordErrorAfterEnd(t *testing.T) {

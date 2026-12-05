@@ -425,7 +425,7 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 			defer panic(recovered)
 			opts := []trace.EventOption{
 				trace.WithAttributes(
-					semconv.ExceptionType(typeStr(recovered)),
+					semconv.ExceptionType(typeStr(reflect.TypeOf(recovered))),
 					semconv.ExceptionMessage(fmt.Sprint(recovered)),
 				),
 			}
@@ -498,9 +498,10 @@ func (s *recordingSpan) RecordError(err error, opts ...trace.EventOption) {
 		return
 	}
 
-	msg, ok := errorMessage(err)
+	v := reflect.ValueOf(err)
+	msg, ok := errorMessage(err, v)
 	attrs := []attribute.KeyValue{
-		semconv.ExceptionType(typeStr(err)),
+		semconv.ExceptionType(typeStr(v.Type())),
 		semconv.ExceptionMessage(msg),
 	}
 	if !ok {
@@ -518,21 +519,22 @@ func (s *recordingSpan) RecordError(err error, opts ...trace.EventOption) {
 	s.AddEvent(semconv.ExceptionEventName, opts...)
 }
 
-// errorMessage returns the result of err.Error(). If it panics and err is a
-// typed nil pointer, ok is false. Other panics are propagated.
-func errorMessage(err error) (msg string, ok bool) {
+// errorMessage returns the result of err.Error(). v must be
+// reflect.ValueOf(err). Only when err is a typed nil pointer is a panic from
+// Error recovered, and then ok is false. Other panics are propagated.
+func errorMessage(err error, v reflect.Value) (msg string, ok bool) {
+	if v.Kind() != reflect.Pointer || !v.IsNil() {
+		return err.Error(), true
+	}
 	defer func() {
-		if r := recover(); r != nil {
-			if v := reflect.ValueOf(err); v.Kind() != reflect.Pointer || !v.IsNil() {
-				panic(r)
-			}
+		if recover() != nil {
+			msg, ok = "", false
 		}
 	}()
 	return err.Error(), true
 }
 
-func typeStr(i any) string {
-	t := reflect.TypeOf(i)
+func typeStr(t reflect.Type) string {
 	if t.PkgPath() == "" && t.Name() == "" {
 		// Likely a builtin type.
 		return t.String()
