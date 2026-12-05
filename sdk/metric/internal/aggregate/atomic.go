@@ -67,6 +67,64 @@ func (n *atomicCounter[N]) reset() {
 	n.nInt.Store(0)
 }
 
+// cumulativeCounter is an atomicCounter alternative for cumulative sums, which
+// are read while measurements are still being recorded.
+//
+// The integer and fractional portions of a float64 value live in separate
+// words, so reading them independently while writers are active could pair
+// portions that were never in place together and report a total that was never
+// recorded. To prevent that, fractional adds and loads share a mutex: while a
+// load holds it, the fractional portion cannot change, so the integer portion
+// read in the same critical section pairs with it. Whole-number adds never take
+// the mutex, and are a single atomic add.
+type cumulativeCounter[N int64 | float64] struct {
+	// nInt contains only the integer portion of the counter.
+	nInt atomic.Int64
+	// mu guards nFrac.
+	mu sync.Mutex
+	// nFrac contains only the non-integer portion of the counter.
+	nFrac float64
+}
+
+// load returns the current value. It is safe to call concurrently with add.
+func (n *cumulativeCounter[N]) load() (value N) {
+	switch any(value).(type) {
+	case int64:
+		value = N(n.nInt.Load())
+	case float64:
+		n.mu.Lock()
+		frac := n.nFrac
+		// Fractional adds are excluded while mu is held, so this integer
+		// portion was in place together with frac.
+		ival := n.nInt.Load()
+		n.mu.Unlock()
+		value = N(frac + float64(ival))
+	default:
+		panic("unsupported type")
+	}
+	return value
+}
+
+func (n *cumulativeCounter[N]) add(value N) {
+	ival := int64(value)
+	// This case is where the value is an int, or if it is a whole-numbered float.
+	if float64(ival) == float64(value) {
+		n.nInt.Add(ival)
+		return
+	}
+
+	// Value must be a float below.
+	n.mu.Lock()
+	n.nFrac += float64(value)
+	n.mu.Unlock()
+}
+
+// reset resets the internal state, and is not safe to call concurrently.
+func (n *cumulativeCounter[N]) reset() {
+	n.nFrac = 0
+	n.nInt.Store(0)
+}
+
 // atomicN is a generic atomic number value.
 type atomicN[N int64 | float64] struct {
 	val atomic.Uint64
