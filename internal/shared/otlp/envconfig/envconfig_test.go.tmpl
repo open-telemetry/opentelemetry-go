@@ -14,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+
+	"go.opentelemetry.io/otel/internal/global"
 )
 
 const WeakKey = `
@@ -227,6 +230,99 @@ func TestEnvConfig(t *testing.T) {
 			expectedOptions: []testOption{},
 		},
 		{
+			name: "with a zero duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "0"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{
+				{
+					TestDuration: 0,
+				},
+			},
+		},
+		{
+			name: "with a negative duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "-1"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{},
+		},
+		{
+			name: "with the largest duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "9223372036854"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{
+				{
+					TestDuration: 9223372036854 * time.Millisecond,
+				},
+			},
+		},
+		{
+			name: "with an overflowing duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "9223372036855"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{},
+		},
+		{
+			name: "with a max int64 duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "9223372036854775807"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{},
+		},
+		{
 			name: "with headers",
 			reader: EnvOptionsReader{
 				GetEnv: func(n string) string {
@@ -276,7 +372,7 @@ func TestEnvConfig(t *testing.T) {
 			reader: EnvOptionsReader{
 				GetEnv: func(n string) string {
 					if n == "HELLO" {
-						return "user%2Did=42,user%20name=alice%20smith"
+						return "user-id=42,user-name=alice%20smith"
 					}
 					return ""
 				},
@@ -289,8 +385,8 @@ func TestEnvConfig(t *testing.T) {
 			expectedOptions: []testOption{
 				{
 					TestHeaders: map[string]string{
-						"user%2Did":   "42",
-						"user%20name": "alice smith",
+						"user-id":   "42",
+						"user-name": "alice smith",
 					},
 				},
 			},
@@ -459,6 +555,36 @@ func TestStringToHeader(t *testing.T) {
 			want:  map[string]string{"userId": "alice"},
 		},
 		{
+			name:  "encoded surrounding spaces",
+			value: "tag=%20demo%20",
+			want:  map[string]string{"tag": " demo "},
+		},
+		{
+			name:  "raw and encoded spaces",
+			value: " tag = %20demo%20 ",
+			want:  map[string]string{"tag": " demo "},
+		},
+		{
+			name:  "encoded tabs",
+			value: "tag=%09demo%09",
+			want:  map[string]string{"tag": "\tdemo\t"},
+		},
+		{
+			name:  "encoded unicode whitespace",
+			value: "tag=%C2%A0demo%C2%A0",
+			want:  map[string]string{"tag": "\u00a0demo\u00a0"},
+		},
+		{
+			name:  "encoded whitespace only",
+			value: "tag=%20",
+			want:  map[string]string{"tag": " "},
+		},
+		{
+			name:  "empty value",
+			value: "tag=",
+			want:  map[string]string{"tag": ""},
+		},
+		{
 			name:  "simple test with spaces",
 			value: " userId = alice  ",
 			want:  map[string]string{"userId": "alice"},
@@ -496,8 +622,12 @@ func TestStringToHeader(t *testing.T) {
 			name:  "invalid key",
 			value: "%XX=missing,userId=alice",
 			want: map[string]string{
+{{- if .isHTTP }}
 				"%XX":    "missing",
 				"userId": "alice",
+{{- else }}
+				"userId": "alice",
+{{- end }}
 			},
 		},
 		{
@@ -511,7 +641,118 @@ func TestStringToHeader(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, stringToHeader(tt.value))
+			assert.Equal(t, tt.want, stringToHeader(tt.value, "OTEL_EXPORTER_OTLP_HEADERS"))
 		})
 	}
 }
+
+func TestErrorContext(t *testing.T) {
+	const secret = "sentinel-credential"
+	for _, prefix := range []string{"", "TRACES_", "METRICS_"} {
+		for _, tc := range []struct {
+			name, value, category string
+			option                func(string) ConfigFn
+			header                bool
+		}{
+			{"TIMEOUT", secret, "invalid duration", func(n string) ConfigFn {
+				return WithDuration(n, func(time.Duration) { t.Error("invalid duration accepted") })
+			}, false},
+			{"ENDPOINT", "https://user:" + secret + "@localhost/%XX", "invalid URL", func(n string) ConfigFn { return WithURL(n, func(*url.URL) { t.Error("invalid URL accepted") }) }, false},
+			{"HEADERS", "valid=value," + secret, "missing", func(n string) ConfigFn {
+				return WithHeaders(n, func(v map[string]string) { assert.Equal(t, map[string]string{"valid": "value"}, v) })
+			}, true},
+			{"HEADERS", "valid=value,invalid " + secret + "=value", "invalid header key", func(n string) ConfigFn {
+				return WithHeaders(n, func(v map[string]string) { assert.Equal(t, map[string]string{"valid": "value"}, v) })
+			}, true},
+			{"HEADERS", "valid=value,authorization=" + secret + "%XX", "invalid header value", func(n string) ConfigFn {
+				return WithHeaders(n, func(v map[string]string) { assert.Equal(t, map[string]string{"valid": "value"}, v) })
+			}, true},
+		} {
+			t.Run(prefix+tc.name+"/"+tc.category, func(t *testing.T) {
+				var output string
+				original := global.GetLogger()
+				global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+				t.Cleanup(func() { global.SetLogger(original) })
+				name := prefix + tc.name
+				key := "OTEL_EXPORTER_OTLP_" + name
+				reader := EnvOptionsReader{Namespace: "OTEL_EXPORTER_OTLP", GetEnv: func(n string) string {
+					if n == key {
+						return tc.value
+					}
+					return ""
+				}}
+				reader.Apply(tc.option(name))
+				assert.Contains(t, output, key)
+				assert.Contains(t, output, tc.category)
+				assert.NotContains(t, output, secret)
+				if tc.header {
+					assert.Contains(t, output, `"header entry"=2`)
+				}
+			})
+		}
+	}
+}
+
+func TestWithDurationRangeRedaction(t *testing.T) {
+	for _, tc := range []struct{ name, value, category string }{
+		{"negative", "-123456789", "negative duration"},
+		{"overflow", "9223372036855", "duration overflows time.Duration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output string
+			original := global.GetLogger()
+			global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+			t.Cleanup(func() { global.SetLogger(original) })
+			reader := EnvOptionsReader{Namespace: "OTEL_EXPORTER_OTLP", GetEnv: func(n string) string {
+				if n == "OTEL_EXPORTER_OTLP_TIMEOUT" {
+					return tc.value
+				}
+				return ""
+			}}
+			reader.Apply(WithDuration("TIMEOUT", func(time.Duration) { t.Error("invalid duration accepted") }))
+			assert.Contains(t, output, "OTEL_EXPORTER_OTLP_TIMEOUT")
+			assert.Contains(t, output, tc.category)
+			assert.NotContains(t, output, tc.value)
+		})
+	}
+}
+
+{{- if not .isHTTP }}
+
+func TestWithHeadersRejectsKeysInvalidForGRPC(t *testing.T) {
+	const secret = "sentinel-credential"
+	var output string
+	original := global.GetLogger()
+	global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+	t.Cleanup(func() { global.SetLogger(original) })
+
+	// Valid HTTP header names that gRPC metadata rejects.
+	// U+212A (Kelvin sign) lowercases to the ASCII "k".
+	for _, key := range []string{secret + "%", secret + "!", "\u212A" + secret} {
+		output = ""
+		reader := EnvOptionsReader{Namespace: "OTEL_EXPORTER_OTLP", GetEnv: func(n string) string {
+			if n == "OTEL_EXPORTER_OTLP_HEADERS" {
+				return "valid=value," + key + "=value"
+			}
+			return ""
+		}}
+		reader.Apply(WithHeaders("HEADERS", func(v map[string]string) {
+			assert.Equal(t, map[string]string{"valid": "value"}, v)
+		}))
+		assert.Contains(t, output, "invalid header key")
+		assert.NotContains(t, output, secret)
+	}
+
+	output = ""
+	reader := EnvOptionsReader{Namespace: "OTEL_EXPORTER_OTLP", GetEnv: func(n string) string {
+		if n == "OTEL_EXPORTER_OTLP_HEADERS" {
+			return "Valid-UPPER=value"
+		}
+		return ""
+	}}
+	reader.Apply(WithHeaders("HEADERS", func(v map[string]string) {
+		assert.Equal(t, map[string]string{"Valid-UPPER": "value"}, v)
+	}))
+	assert.Empty(t, output)
+}
+{{- end }}

@@ -19,7 +19,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-	semconv "go.opentelemetry.io/otel/semconv/v1.44.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -155,6 +155,30 @@ func TestLinks(t *testing.T) {
 	l[1].SpanContext = l[1].SpanContext.WithTraceID(trace.TraceID{})
 	assert.Equal(t, expected, got[1])
 	assert.Equal(t, l[1].DroppedAttributeCount, int(got[1].DroppedAttributesCount))
+}
+
+func TestLinkTraceState(t *testing.T) {
+	ts, err := trace.ParseTraceState("vendor1=opaque,vendor2=value")
+	require.NoError(t, err)
+
+	got := links([]tracesdk.Link{
+		{
+			SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID:    trace.TraceID{0x01},
+				SpanID:     trace.SpanID{0x02},
+				TraceState: ts,
+			}),
+		},
+		{
+			SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID: trace.TraceID{0x01},
+				SpanID:  trace.SpanID{0x02},
+			}),
+		},
+	})
+	require.Len(t, got, 2)
+	assert.Equal(t, "vendor1=opaque,vendor2=value", got[0].TraceState)
+	assert.Empty(t, got[1].TraceState)
 }
 
 func TestStatus(t *testing.T) {
@@ -438,6 +462,44 @@ func TestSpanDataNilResource(t *testing.T) {
 			{},
 		}.Snapshots())
 	})
+}
+
+func TestSpansInvalidUTF8(t *testing.T) {
+	const invalid = "test-\xff"
+	const fixed = "test-\uFFFD"
+
+	got := Spans([]tracesdk.ReadOnlySpan{
+		tracetest.SpanStub{
+			Name:   invalid,
+			Status: tracesdk.Status{Code: codes.Error, Description: invalid},
+			Events: []tracesdk.Event{{Name: invalid}},
+			InstrumentationScope: instrumentation.Scope{
+				Name:      invalid,
+				Version:   invalid,
+				SchemaURL: invalid,
+			},
+			Resource: resource.NewWithAttributes(invalid),
+		}.Snapshot(),
+	})
+	require.Len(t, got, 1)
+
+	rs := got[0]
+	assert.Equal(t, fixed, rs.SchemaUrl)
+	require.Len(t, rs.ScopeSpans, 1)
+	ss := rs.ScopeSpans[0]
+	assert.Equal(t, fixed, ss.SchemaUrl)
+	assert.Equal(t, fixed, ss.Scope.Name)
+	assert.Equal(t, fixed, ss.Scope.Version)
+	require.Len(t, ss.Spans, 1)
+	s := ss.Spans[0]
+	assert.Equal(t, fixed, s.Name)
+	assert.Equal(t, fixed, s.Status.Message)
+	require.Len(t, s.Events, 1)
+	assert.Equal(t, fixed, s.Events[0].Name)
+
+	// The exported request must be encodable.
+	_, err := proto.Marshal(rs)
+	assert.NoError(t, err)
 }
 
 func BenchmarkSpans(b *testing.B) {

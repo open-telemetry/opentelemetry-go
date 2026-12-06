@@ -9,19 +9,27 @@ package oconf
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
 	"time"
+{{- if .isHTTP }}
+	"unicode"
+{{- end }}
+{{- if not .isHTTP }}
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
-{{ if not .isHTTP }}
+{{- end }}
+
+	"go.opentelemetry.io/otel"
+{{- if not .isHTTP }}
 	"{{ .grpcEndpointImportPath }}"
 {{- end }}
 	"{{ .retryImportPath }}"
@@ -83,8 +91,11 @@ type (
 		TemporalitySelector metric.TemporalitySelector
 		AggregationSelector metric.AggregationSelector
 
+{{- if not .isHTTP }}
+
 		// gRPC configurations
 		GRPCCredentials credentials.TransportCredentials
+{{- end }}
 
 		// HTTP configurations
 		Proxy      HTTPTransportProxyFunc
@@ -98,11 +109,14 @@ type (
 
 		RetryConfig retry.Config
 
+{{- if not .isHTTP }}
+
 		// gRPC configurations
 		ReconnectionPeriod time.Duration
 		ServiceConfig      string
 		DialOptions        []grpc.DialOption
 		GRPCConn           *grpc.ClientConn
+{{- end }}
 	}
 )
 
@@ -147,6 +161,8 @@ func cleanPath(urlPath, defaultPath string) string {
 	}
 	return tmp
 }
+
+{{- if not .isHTTP }}
 
 // NewGRPCConfig returns a new Config with all settings applied from opts and
 // any unset setting using the default gRPC config values.
@@ -202,6 +218,7 @@ func NewGRPCConfig(opts ...GRPCOption) Config {
 
 	return cfg
 }
+{{- end }}
 
 type (
 	// GenericOption applies an option to the HTTP or gRPC driver.
@@ -328,13 +345,13 @@ func WithEndpointURL(v string) GenericOption {
 	return newGenericOption(func(cfg Config) Config {
 		u, err := url.Parse(v)
 		if err != nil {
-			global.Error(err, "otlpmetric: parse endpoint url", "url", v)
+			global.Error(errors.New("invalid URL"), "otlpmetric: parse endpoint url")
 			return cfg
 		}
 {{ else }}
 	u, err := url.Parse(v)
 	if err != nil {
-		global.Error(err, "otlpmetric: parse endpoint url", "url", v)
+		global.Error(errors.New("invalid URL"), "otlpmetric: parse endpoint url")
 		return newGenericOption(func(cfg Config) Config { return cfg })
 	}
 
@@ -402,6 +419,12 @@ func WithRetry(rc retry.Config) GenericOption {
 // WithTLSClientConfig configures the TLS configuration used by the
 // exporter's client.
 func WithTLSClientConfig(tlsCfg *tls.Config) GenericOption {
+{{- if .isHTTP }}
+	return newGenericOption(func(cfg Config) Config {
+		cfg.Metrics.TLSCfg = tlsCfg.Clone()
+		return cfg
+	})
+{{- else }}
 	return newSplitOption(func(cfg Config) Config {
 		cfg.Metrics.TLSCfg = tlsCfg.Clone()
 		return cfg
@@ -409,6 +432,7 @@ func WithTLSClientConfig(tlsCfg *tls.Config) GenericOption {
 		cfg.Metrics.GRPCCredentials = credentials.NewTLS(tlsCfg)
 		return cfg
 	})
+{{- end }}
 }
 
 // WithInsecure disables client transport security for the exporter's
@@ -432,10 +456,66 @@ func WithSecure() GenericOption {
 // WithHeaders configures headers sent with every export request.
 func WithHeaders(headers map[string]string) GenericOption {
 	return newGenericOption(func(cfg Config) Config {
-		cfg.Metrics.Headers = headers
+		cfg.Metrics.Headers = validHeaders(headers)
 		return cfg
 	})
 }
+
+// validHeaders returns headers without entries whose keys are invalid for this
+// exporter. Each dropped entry is reported without its key, which may have
+// been entered by mistake as a credential.
+func validHeaders(headers map[string]string) map[string]string {
+	if headers == nil {
+		return nil
+	}
+	valid := make(map[string]string, len(headers))
+	for k, v := range headers {
+		if !isValidHeaderKey(k) {
+			otel.Handle(errors.New("invalid header key"))
+			continue
+		}
+		valid[k] = v
+	}
+	return valid
+}
+
+{{- if .isHTTP }}
+
+func isValidHeaderKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for _, c := range key {
+		if !isTokenChar(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTokenChar(c rune) bool {
+	return c <= unicode.MaxASCII && (unicode.IsLetter(c) ||
+		unicode.IsDigit(c) ||
+		c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' ||
+		c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~')
+}
+{{- else }}
+
+func isValidHeaderKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	// gRPC lowercases ASCII metadata keys and only accepts [0-9a-z-_.] in them.
+	// Validate the original key: Unicode lowercasing can map a non-ASCII
+	// character to an accepted ASCII one.
+	for _, c := range key {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+{{- end }}
 
 // WithTimeout configures the max waiting time for the backend to process
 // each export batch.
