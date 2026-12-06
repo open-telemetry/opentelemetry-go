@@ -16,7 +16,6 @@ type sumValue[N int64 | float64] struct {
 	n             atomicCounter[N]
 	res           FilteredExemplarReservoir[N]
 	attrs         attribute.Set
-	startTime     time.Time
 	dropExemplars bool
 }
 
