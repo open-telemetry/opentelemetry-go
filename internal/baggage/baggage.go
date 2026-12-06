@@ -1,11 +1,13 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-/*
-Package baggage provides internal types and functionality for storing and
-retrieving baggage in Go contexts. It is used by the
-`go.opentelemetry.io/otel/baggage` package to represent W3C baggage.
-*/
+// Package baggage provides internal types and functionality for storing and
+// retrieving baggage in Go contexts. It is used by the
+// `go.opentelemetry.io/otel/baggage` package to represent W3C baggage.
+//
+// This package also maintains compatibility with previously released versions
+// of go.opentelemetry.io/otel/bridge/opentracing (up to v1.48.0), which rely on
+// hooks provided here.
 package baggage
 
 // List is the collection of baggage members. The W3C allows for duplicates,

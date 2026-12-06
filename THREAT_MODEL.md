@@ -21,8 +21,8 @@ override below.
 - All production packages in this repository are in scope. Prioritize context
   propagation and baggage parsing, SDK processing and resource management, and
   exporters that communicate over the network.
-- The deprecated `bridge/opencensus`, `bridge/opentracing`, and `exporters/zipkin`
-  modules have lower priority than active production modules.
+- The deprecated `bridge/opencensus` and `exporters/zipkin` modules have lower
+  priority than active production modules.
 - For OSS Scanner triage, set aside findings limited to development tools
   (`internal/tools`) or test-only code, as well as findings that require the
   attacker to already control operator-managed configuration, such as `OTEL_*`
