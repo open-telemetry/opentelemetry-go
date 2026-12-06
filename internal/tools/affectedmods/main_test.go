@@ -20,6 +20,8 @@ func TestOwningModule(t *testing.T) {
 		"./sdk/log/logtest",
 		"./sdk/metric/.",
 		"./sdk/metric/internal",
+		"./exporters/otlp/otlptrace",
+		"./exporters/otlp/otlptrace/otlptracegrpc",
 	}
 	sort.Slice(mods, func(i, j int) bool { return len(mods[i]) > len(mods[j]) })
 
@@ -88,6 +90,16 @@ func TestOwningModule(t *testing.T) {
 			name: "empty modules returns empty",
 			path: "sdk/log/exporter.go", modules: nil,
 			want: "",
+		},
+		{
+			name: "direct hit on exporter nested module",
+			path: "exporters/otlp/otlptrace/client.go", modules: mods,
+			want: "./exporters/otlp/otlptrace",
+		},
+		{
+			name: "nested exporter file picks longest prefix",
+			path: "exporters/otlp/otlptrace/otlptracegrpc/client.go", modules: mods,
+			want: "./exporters/otlp/otlptrace/otlptracegrpc",
 		},
 	}
 
