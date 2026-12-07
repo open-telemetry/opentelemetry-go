@@ -11,6 +11,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Added
 
+- Add experimental `MetricFilter` support in `go.opentelemetry.io/otel/sdk/metric/x` for filtering data collected by readers in `go.opentelemetry.io/otel/sdk/metric`. (#8461)
 - Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
@@ -34,7 +35,6 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 
 ### Added
 
-- Add experimental `MetricFilter` support in `go.opentelemetry.io/otel/sdk/metric/x` for filtering data collected by readers in `go.opentelemetry.io/otel/sdk/metric`. (#8461)
 - Add `go.opentelemetry.io/otel/semconv/v1.45.0` and its metric convenience subpackages from OpenTelemetry Semantic Conventions v1.45.0.
   See the [migration documentation](./semconv/v1.45.0/MIGRATION.md) for upgrading from `go.opentelemetry.io/otel/semconv/v1.44.0`. (#9484)
 - Add experimental `WithFinish` support for `Int64UpDownCounter` and `Float64UpDownCounter` Sum aggregation in `go.opentelemetry.io/otel/sdk/metric/x`. (#9251)
