@@ -1579,3 +1579,62 @@ func TestParseErrorCapAllInvalid(t *testing.T) {
 		"should cap individual parse errors at maxParseErrors")
 	assert.Contains(t, errs, "and 15 more invalid member(s)")
 }
+
+func TestParseDuplicateKeyByteLimit(t *testing.T) {
+	t.Run("overwriting non-first key preserves comma byte count", func(t *testing.T) {
+		// Raw length: 8176 + 1 + 3 + 1 + 10 = 8191 <= 8192.
+		// Encoded length if overwrite is accepted:
+		//   "a=" + 8174*'v' (8176) + "," (1) + "b=12345%EF%BF%BD" (16) = 8193 > 8192.
+		first := "a=" + strings.Repeat("v", 8174)
+		in := first + ",b=1,b=12345%ff"
+		require.LessOrEqual(t, len(in), maxBytesPerBaggageString)
+
+		b, err := Parse(in)
+		assert.ErrorIs(t, err, errBaggageBytes)
+		assert.LessOrEqual(t, len(b.String()), maxBytesPerBaggageString)
+		assert.Equal(t, "1", b.Member("b").Value())
+	})
+
+	t.Run("overwriting non-first key at exact byte limit succeeds", func(t *testing.T) {
+		// Raw length: 8175 + 1 + 3 + 1 + 10 = 8190 <= 8192.
+		// Encoded length:
+		//   "a=" + 8173*'v' (8175) + "," (1) + "b=12345%EF%BF%BD" (16) = 8192.
+		first := "a=" + strings.Repeat("v", 8173)
+		in := first + ",b=1,b=12345%ff"
+		require.LessOrEqual(t, len(in), maxBytesPerBaggageString)
+
+		b, err := Parse(in)
+		require.NoError(t, err)
+		assert.Len(t, b.String(), maxBytesPerBaggageString)
+		assert.Equal(t, "12345\uFFFD", b.Member("b").Value())
+	})
+
+	t.Run("multiple overwritten non-first keys do not accumulate comma undercount", func(t *testing.T) {
+		// Raw length: 8153 + 24 + 12 = 8189 <= 8192.
+		// Encoded length before "e": 8153 + 4 + 4 + 4 = 8165.
+		// Encoded ",e=%EF%BF%BD%EF%BF%BD%EF%BF%BD" adds 30 bytes -> 8195 > 8192.
+		first := "a=" + strings.Repeat("v", 8151)
+		in := first + ",b=1,b=2,c=1,c=2,d=1,d=2,e=%ff%ff%ff"
+		require.LessOrEqual(t, len(in), maxBytesPerBaggageString)
+
+		b, err := Parse(in)
+		assert.ErrorIs(t, err, errBaggageBytes)
+		assert.LessOrEqual(t, len(b.String()), maxBytesPerBaggageString)
+		assert.Equal(t, Member{}, b.Member("e"))
+	})
+
+	t.Run("shrinking overwritten key frees capacity for subsequent member", func(t *testing.T) {
+		// Raw length: 8160 + 6 + 4 + 22 = 8192 <= 8192.
+		// Without shrinking "b" from "b=012" to "b=1", encoded length would be 8194 > 8192.
+		// With shrinking: 8160 + 4 + 28 = 8192.
+		first := "a=" + strings.Repeat("v", 8158)
+		in := first + ",b=012,b=1,c=0123456789abcdef%ff"
+		require.LessOrEqual(t, len(in), maxBytesPerBaggageString)
+
+		b, err := Parse(in)
+		require.NoError(t, err)
+		assert.Len(t, b.String(), maxBytesPerBaggageString)
+		assert.Equal(t, "1", b.Member("b").Value())
+		assert.Equal(t, "0123456789abcdef\uFFFD", b.Member("c").Value())
+	})
+}
