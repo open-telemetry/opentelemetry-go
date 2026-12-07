@@ -201,7 +201,10 @@ func WithContainerID() Option {
 	return WithDetectors(cgroupContainerIDDetector{})
 }
 
-// WithService adds all the Service attributes to the configured Resource.
+// WithService adds the service.name and service.instance.id attributes to the
+// configured Resource. service.name defaults to "unknown_service:" followed by
+// the executable name, and service.instance.id is a randomly generated UUID.
+// Use [WithFromEnv] to also add values set through environment variables.
 func WithService() Option {
 	return WithDetectors(
 		defaultServiceInstanceIDDetector{},
