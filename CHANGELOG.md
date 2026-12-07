@@ -18,6 +18,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
 - Record a copy of the attributes attached to a span link, so a caller that reuses or modifies the `trace.Link` attribute slice after `AddLink` or `trace.WithLinks` no longer changes the recorded span in `go.opentelemetry.io/otel/sdk/trace`. (#9623)
 - Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
