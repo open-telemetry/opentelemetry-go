@@ -300,6 +300,50 @@ func TestFilterScopeMetricsAcceptPartialAggregations(t *testing.T) {
 	}
 }
 
+func TestFilterSharedHistogramOwnsNestedSlices(t *testing.T) {
+	keep := attribute.NewSet(attribute.Bool("keep", true))
+	for _, tc := range []struct {
+		name   string
+		result int
+	}{{"Accept", metricFilterAccept}, {"AcceptPartial", metricFilterAcceptPartial}} {
+		t.Run(tc.name, func(t *testing.T) {
+			point := metricdata.HistogramDataPoint[int64]{
+				Attributes: keep, Bounds: []float64{10}, BucketCounts: []uint64{1, 0},
+				Exemplars: []metricdata.Exemplar[int64]{{SpanID: []byte{1}}},
+			}
+			hist := metricdata.Histogram[int64]{DataPoints: []metricdata.HistogramDataPoint[int64]{{}, point}}
+			filter := testAggregationMetricFilter{
+				testMetric: func(instrumentation.Scope, string, uint8, string) int { return tc.result },
+				testAttrs: func(_ instrumentation.Scope, _ string, _ uint8, _ string, attrs attribute.Set) int {
+					if attrs.Equals(&keep) {
+						return metricFilterAttrAccept
+					}
+					return metricFilterAttrDrop
+				},
+			}
+			got := filterScopeMetrics(
+				[]metricdata.ScopeMetrics{{Metrics: []metricdata.Metrics{{Data: hist}}}},
+				filter,
+				filterSharedData,
+			)
+			require.Len(t, got, 1)
+			pts := got[0].Metrics[0].Data.(metricdata.Histogram[int64]).DataPoints
+			if tc.result == metricFilterAccept {
+				require.Len(t, pts, 2)
+			} else {
+				require.Len(t, pts, 1)
+			}
+			kept := pts[len(pts)-1]
+			kept.Bounds[0] = 20
+			kept.BucketCounts[0] = 2
+			kept.Exemplars[0].SpanID[0] = 2
+			assert.Equal(t, []float64{10}, point.Bounds)
+			assert.Equal(t, []uint64{1, 0}, point.BucketCounts)
+			assert.Equal(t, []byte{1}, point.Exemplars[0].SpanID)
+		})
+	}
+}
+
 func TestFilterHistogramDataPointsPreservesStorage(t *testing.T) {
 	drop := attribute.NewSet(attribute.String("id", "drop"))
 	keep1 := attribute.NewSet(attribute.String("id", "keep1"))
@@ -313,7 +357,7 @@ func TestFilterHistogramDataPointsPreservesStorage(t *testing.T) {
 
 	filtered := filterHistogramDataPoints(points, func(attrs attribute.Set) bool {
 		return !attrs.Equals(&drop)
-	}, filterInPlace)
+	})
 
 	require.Len(t, filtered, 2)
 	assert.Equal(t, keep1, filtered[0].Attributes)

@@ -4,6 +4,8 @@
 package metric
 
 import (
+	"slices"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -53,7 +55,7 @@ type metricFilter interface {
 }
 
 // filterScopeMetrics compacts scopes and metrics in-place. Shared data points
-// are copied during partial filtering. Empty scopes are dropped.
+// are copied when kept. Empty scopes are dropped.
 func filterScopeMetrics(
 	sm []metricdata.ScopeMetrics,
 	filter metricFilter,
@@ -85,6 +87,9 @@ func filterMetrics(
 		kind := aggregationKind(metrics[i].Data)
 		switch filter.TestMetric(scope, metrics[i].Name, kind, metrics[i].Unit) {
 		case metricFilterAccept:
+			if storage == filterSharedData {
+				metrics[i].Data = cloneAggregation(metrics[i].Data)
+			}
 		case metricFilterAcceptPartial:
 			keep := func(attrs attribute.Set) bool {
 				return filter.TestAttributes(
@@ -95,7 +100,11 @@ func filterMetrics(
 					attrs,
 				) == metricFilterAttrAccept
 			}
-			metrics[i].Data = filterAggregation(metrics[i].Data, keep, storage)
+			if storage == filterSharedData {
+				metrics[i].Data = cloneMatchingAggregation(metrics[i].Data, keep)
+			} else {
+				metrics[i].Data = filterAggregationInPlace(metrics[i].Data, keep)
+			}
 			if dataPointCount(metrics[i].Data) == 0 {
 				continue
 			}
@@ -153,68 +162,173 @@ func dataPointCount(data metricdata.Aggregation) int {
 	}
 }
 
-// filterAggregation applies keep to each data point in data. The type
-// switch is required because the attribute filter operates on the concrete
-// DataPoints slice, which lives on concrete structs behind the Aggregation
-// interface. The reconstructed value is returned to the caller since the
-// original interface value cannot be mutated in-place.
-func filterAggregation(
-	data metricdata.Aggregation,
-	keep func(attribute.Set) bool,
-	storage filterStorage,
-) metricdata.Aggregation {
+func cloneAggregation(data metricdata.Aggregation) metricdata.Aggregation {
 	switch d := data.(type) {
 	case metricdata.Sum[int64]:
-		d.DataPoints = filterDataPoints(d.DataPoints, keep, storage)
+		d.DataPoints = clonePoints(d.DataPoints, clonePoint[int64])
 		return d
 	case metricdata.Sum[float64]:
-		d.DataPoints = filterDataPoints(d.DataPoints, keep, storage)
+		d.DataPoints = clonePoints(d.DataPoints, clonePoint[float64])
 		return d
 	case metricdata.Gauge[int64]:
-		d.DataPoints = filterDataPoints(d.DataPoints, keep, storage)
+		d.DataPoints = clonePoints(d.DataPoints, clonePoint[int64])
 		return d
 	case metricdata.Gauge[float64]:
-		d.DataPoints = filterDataPoints(d.DataPoints, keep, storage)
+		d.DataPoints = clonePoints(d.DataPoints, clonePoint[float64])
 		return d
 	case metricdata.Histogram[int64]:
-		d.DataPoints = filterHistogramDataPoints(d.DataPoints, keep, storage)
+		d.DataPoints = clonePoints(d.DataPoints, cloneHistogramPoint[int64])
 		return d
 	case metricdata.Histogram[float64]:
-		d.DataPoints = filterHistogramDataPoints(d.DataPoints, keep, storage)
+		d.DataPoints = clonePoints(d.DataPoints, cloneHistogramPoint[float64])
 		return d
 	case metricdata.ExponentialHistogram[int64]:
-		d.DataPoints = filterExponentialHistogramDataPoints(d.DataPoints, keep, storage)
+		d.DataPoints = clonePoints(d.DataPoints, cloneExponentialHistogramPoint[int64])
 		return d
 	case metricdata.ExponentialHistogram[float64]:
-		d.DataPoints = filterExponentialHistogramDataPoints(d.DataPoints, keep, storage)
+		d.DataPoints = clonePoints(d.DataPoints, cloneExponentialHistogramPoint[float64])
 		return d
 	case metricdata.Summary:
-		d.DataPoints = filterSummaryDataPoints(d.DataPoints, keep, storage)
+		d.DataPoints = clonePoints(d.DataPoints, cloneSummaryPoint)
 		return d
 	default:
-		return d
+		return data
 	}
 }
 
-// filterDataPoints filters in-place. All four filter helpers share the same
-// compaction shape. They differ only in the concrete data point type: Go
-// generics can't abstract over struct field access.
+func cloneMatchingAggregation(data metricdata.Aggregation, keep func(attribute.Set) bool) metricdata.Aggregation {
+	switch d := data.(type) {
+	case metricdata.Sum[int64]:
+		d.DataPoints = cloneMatchingDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Sum[float64]:
+		d.DataPoints = cloneMatchingDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Gauge[int64]:
+		d.DataPoints = cloneMatchingDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Gauge[float64]:
+		d.DataPoints = cloneMatchingDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Histogram[int64]:
+		d.DataPoints = cloneMatchingHistogramDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Histogram[float64]:
+		d.DataPoints = cloneMatchingHistogramDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.ExponentialHistogram[int64]:
+		d.DataPoints = cloneMatchingExponentialHistogramDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.ExponentialHistogram[float64]:
+		d.DataPoints = cloneMatchingExponentialHistogramDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Summary:
+		d.DataPoints = cloneMatchingSummaryDataPoints(d.DataPoints, keep)
+		return d
+	default:
+		return data
+	}
+}
+
+func filterAggregationInPlace(data metricdata.Aggregation, keep func(attribute.Set) bool) metricdata.Aggregation {
+	switch d := data.(type) {
+	case metricdata.Sum[int64]:
+		d.DataPoints = filterDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Sum[float64]:
+		d.DataPoints = filterDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Gauge[int64]:
+		d.DataPoints = filterDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Gauge[float64]:
+		d.DataPoints = filterDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Histogram[int64]:
+		d.DataPoints = filterHistogramDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Histogram[float64]:
+		d.DataPoints = filterHistogramDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.ExponentialHistogram[int64]:
+		d.DataPoints = filterExponentialHistogramDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.ExponentialHistogram[float64]:
+		d.DataPoints = filterExponentialHistogramDataPoints(d.DataPoints, keep)
+		return d
+	case metricdata.Summary:
+		d.DataPoints = filterSummaryDataPoints(d.DataPoints, keep)
+		return d
+	default:
+		return data
+	}
+}
+
+func cloneExemplars[N int64 | float64](src []metricdata.Exemplar[N]) []metricdata.Exemplar[N] {
+	out := slices.Clone(src)
+	for i := range out {
+		out[i].FilteredAttributes = slices.Clone(out[i].FilteredAttributes)
+		out[i].SpanID = slices.Clone(out[i].SpanID)
+		out[i].TraceID = slices.Clone(out[i].TraceID)
+	}
+	return out
+}
+
+func clonePoint[N int64 | float64](p metricdata.DataPoint[N]) metricdata.DataPoint[N] {
+	p.Exemplars = cloneExemplars(p.Exemplars)
+	return p
+}
+
+func cloneHistogramPoint[N int64 | float64](p metricdata.HistogramDataPoint[N]) metricdata.HistogramDataPoint[N] {
+	p.Bounds = slices.Clone(p.Bounds)
+	p.BucketCounts = slices.Clone(p.BucketCounts)
+	p.Exemplars = cloneExemplars(p.Exemplars)
+	return p
+}
+
+func cloneExponentialHistogramPoint[N int64 | float64](
+	p metricdata.ExponentialHistogramDataPoint[N],
+) metricdata.ExponentialHistogramDataPoint[N] {
+	p.PositiveBucket.Counts = slices.Clone(p.PositiveBucket.Counts)
+	p.NegativeBucket.Counts = slices.Clone(p.NegativeBucket.Counts)
+	p.Exemplars = cloneExemplars(p.Exemplars)
+	return p
+}
+
+func cloneSummaryPoint(p metricdata.SummaryDataPoint) metricdata.SummaryDataPoint {
+	p.QuantileValues = slices.Clone(p.QuantileValues)
+	return p
+}
+
+func clonePoints[P any](pts []P, clone func(P) P) []P {
+	if pts == nil {
+		return nil
+	}
+	out := make([]P, len(pts))
+	for i := range pts {
+		out[i] = clone(pts[i])
+	}
+	return out
+}
+
+func cloneMatchingDataPoints[N int64 | float64](
+	pts []metricdata.DataPoint[N],
+	keep func(attribute.Set) bool,
+) []metricdata.DataPoint[N] {
+	var kept []metricdata.DataPoint[N]
+	for _, point := range pts {
+		if keep(point.Attributes) {
+			kept = append(kept, clonePoint(point))
+		}
+	}
+	return kept
+}
+
 func filterDataPoints[N int64 | float64](
 	pts []metricdata.DataPoint[N],
 	keep func(attribute.Set) bool,
-	storage filterStorage,
 ) []metricdata.DataPoint[N] {
 	j := 0
-	if storage == filterSharedData {
-		var kept []metricdata.DataPoint[N]
-		for _, point := range pts {
-			if keep(point.Attributes) {
-				kept = append(kept, point)
-			}
-		}
-		return kept
-	}
-
 	for i := range pts {
 		if keep(pts[i].Attributes) {
 			pts[j], pts[i] = pts[i], pts[j]
@@ -222,22 +336,25 @@ func filterDataPoints[N int64 | float64](
 		}
 	}
 	return pts[:j]
+}
+
+func cloneMatchingHistogramDataPoints[N int64 | float64](
+	pts []metricdata.HistogramDataPoint[N],
+	keep func(attribute.Set) bool,
+) []metricdata.HistogramDataPoint[N] {
+	var kept []metricdata.HistogramDataPoint[N]
+	for _, point := range pts {
+		if keep(point.Attributes) {
+			kept = append(kept, cloneHistogramPoint(point))
+		}
+	}
+	return kept
 }
 
 func filterHistogramDataPoints[N int64 | float64](
 	pts []metricdata.HistogramDataPoint[N],
 	keep func(attribute.Set) bool,
-	storage filterStorage,
 ) []metricdata.HistogramDataPoint[N] {
-	if storage == filterSharedData {
-		var kept []metricdata.HistogramDataPoint[N]
-		for _, point := range pts {
-			if keep(point.Attributes) {
-				kept = append(kept, point)
-			}
-		}
-		return kept
-	}
 	j := 0
 	for i := range pts {
 		if keep(pts[i].Attributes) {
@@ -246,22 +363,25 @@ func filterHistogramDataPoints[N int64 | float64](
 		}
 	}
 	return pts[:j]
+}
+
+func cloneMatchingExponentialHistogramDataPoints[N int64 | float64](
+	pts []metricdata.ExponentialHistogramDataPoint[N],
+	keep func(attribute.Set) bool,
+) []metricdata.ExponentialHistogramDataPoint[N] {
+	var kept []metricdata.ExponentialHistogramDataPoint[N]
+	for _, point := range pts {
+		if keep(point.Attributes) {
+			kept = append(kept, cloneExponentialHistogramPoint(point))
+		}
+	}
+	return kept
 }
 
 func filterExponentialHistogramDataPoints[N int64 | float64](
 	pts []metricdata.ExponentialHistogramDataPoint[N],
 	keep func(attribute.Set) bool,
-	storage filterStorage,
 ) []metricdata.ExponentialHistogramDataPoint[N] {
-	if storage == filterSharedData {
-		var kept []metricdata.ExponentialHistogramDataPoint[N]
-		for _, point := range pts {
-			if keep(point.Attributes) {
-				kept = append(kept, point)
-			}
-		}
-		return kept
-	}
 	j := 0
 	for i := range pts {
 		if keep(pts[i].Attributes) {
@@ -272,20 +392,23 @@ func filterExponentialHistogramDataPoints[N int64 | float64](
 	return pts[:j]
 }
 
+func cloneMatchingSummaryDataPoints(
+	pts []metricdata.SummaryDataPoint,
+	keep func(attribute.Set) bool,
+) []metricdata.SummaryDataPoint {
+	var kept []metricdata.SummaryDataPoint
+	for _, point := range pts {
+		if keep(point.Attributes) {
+			kept = append(kept, cloneSummaryPoint(point))
+		}
+	}
+	return kept
+}
+
 func filterSummaryDataPoints(
 	pts []metricdata.SummaryDataPoint,
 	keep func(attribute.Set) bool,
-	storage filterStorage,
 ) []metricdata.SummaryDataPoint {
-	if storage == filterSharedData {
-		var kept []metricdata.SummaryDataPoint
-		for _, point := range pts {
-			if keep(point.Attributes) {
-				kept = append(kept, point)
-			}
-		}
-		return kept
-	}
 	j := 0
 	for i := range pts {
 		if keep(pts[i].Attributes) {

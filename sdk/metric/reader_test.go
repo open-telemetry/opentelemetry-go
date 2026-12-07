@@ -179,6 +179,39 @@ func (ts *readerTestSuite) TestMetricFilterExternalProducerReusesSlices() {
 	}
 }
 
+func (ts *readerTestSuite) TestMetricFilterExternalProducerReusedResourceMetrics() {
+	ctx := ts.T().Context()
+	points := []metricdata.DataPoint[int64]{{Value: 42}}
+	cached := []metricdata.ScopeMetrics{{
+		Scope: instrumentation.Scope{Name: "external"},
+		Metrics: []metricdata.Metrics{{
+			Name: "external.sum", Data: metricdata.Sum[int64]{DataPoints: points},
+		}},
+	}}
+	ts.Reader = ts.Factory(
+		WithProducer(testExternalProducer{produceFunc: func(context.Context) ([]metricdata.ScopeMetrics, error) {
+			ts.Equal(int64(42), points[0].Value, "SDK collection overwrote the producer's cached sum")
+			return cached, nil
+		}}),
+		testAggregationMetricFilter{testMetric: func(scope instrumentation.Scope, _ string, _ uint8, _ string) int {
+			if scope.Name == "external" {
+				return metricFilterAccept
+			}
+			return metricFilterDrop
+		}},
+	)
+	mp := NewMeterProvider(WithReader(ts.Reader))
+	counter, err := mp.Meter("sdk").Int64Counter("sdk.counter")
+	ts.Require().NoError(err)
+	counter.Add(ctx, 7)
+
+	var rm metricdata.ResourceMetrics
+	for range 2 {
+		ts.Require().NoError(ts.Reader.Collect(ctx, &rm))
+		ts.Equal(cached, rm.ScopeMetrics)
+	}
+}
+
 func TestNilMetricFilterPassThrough(t *testing.T) {
 	ctx := t.Context()
 
