@@ -755,9 +755,24 @@ func TestConfig(t *testing.T) {
 		}
 
 		// A timed-out priming request can still reach the collector later and
-		// take a queued result, so mark the data of this export to tell its
-		// requests apart.
+		// take a queued result, so the checks below count only requests that
+		// carry the data of this export.
 		const boundedEventName = "bounded"
+		// boundedRequests returns the number of requests of this export the
+		// collector stored since the last call.
+		boundedRequests := func() int {
+			var stored int
+			for _, rl := range coll.Collect().Dump() {
+				for _, sl := range rl.GetScopeLogs() {
+					for _, lr := range sl.GetLogRecords() {
+						if lr.GetEventName() == boundedEventName {
+							stored++
+						}
+					}
+				}
+			}
+			return stored
+		}
 		records := make([]log.Record, 1)
 		records[0].SetEventName(boundedEventName)
 		start := time.Now()
@@ -769,20 +784,12 @@ func TestConfig(t *testing.T) {
 			assert.ErrorContains(t, err, "exporter export timeout")
 		}
 		assert.Less(t, elapsed, 5*time.Second, "export retried until MaxElapsedTime")
-		var boundedReceived bool
-		for _, rl := range coll.Collect().Dump() {
-			for _, sl := range rl.GetScopeLogs() {
-				for _, lr := range sl.GetLogRecords() {
-					boundedReceived = boundedReceived || lr.GetEventName() == boundedEventName
-				}
-			}
-		}
-		assert.True(t, boundedReceived, "collector received no requests")
+		assert.Positive(t, boundedRequests(), "collector received no requests")
 
 		time.Sleep(50 * time.Millisecond)
-		remaining := len(rCh)
+		boundedRequests() // Discard requests still in flight when Export returned.
 		time.Sleep(50 * time.Millisecond)
-		assert.Len(t, rCh, remaining, "requests continued after the export timeout")
+		assert.Zero(t, boundedRequests(), "requests continued after the export timeout")
 	})
 
 	t.Run("WithHTTPClient ignores WithTimeout", func(t *testing.T) {
