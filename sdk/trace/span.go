@@ -419,10 +419,23 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 	}
 
 	config := trace.NewSpanEndConfig(options...)
+	// Setting endTime to non-zero marks the span as ended and not recording.
+	// It is set before s.mu is released so a concurrent or reentrant call to
+	// End returns early instead of ending the span again.
+	if config.Timestamp().IsZero() {
+		s.endTime = et
+	} else {
+		s.endTime = config.Timestamp()
+	}
+	executionTracerTaskEnd := s.executionTracerTaskEnd
+	s.mu.Unlock()
+
 	if !s.tracer.provider.panicRecordingDisabled {
 		if recovered := recover(); recovered != nil {
 			// Record but don't stop the panic.
 			defer panic(recovered)
+			// The panic value is formatted without holding s.mu as its Error
+			// or String method may call methods of this span.
 			opts := []trace.EventOption{
 				trace.WithAttributes(
 					semconv.ExceptionType(typeStr(recovered)),
@@ -436,23 +449,15 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 				))
 			}
 
+			s.mu.Lock()
 			s.addEvent(semconv.ExceptionEventName, opts...)
+			s.mu.Unlock()
 		}
 	}
 
-	if s.executionTracerTaskEnd != nil {
-		s.mu.Unlock()
-		s.executionTracerTaskEnd()
-		s.mu.Lock()
+	if executionTracerTaskEnd != nil {
+		executionTracerTaskEnd()
 	}
-
-	// Setting endTime to non-zero marks the span as ended and not recording.
-	if config.Timestamp().IsZero() {
-		s.endTime = et
-	} else {
-		s.endTime = config.Timestamp()
-	}
-	s.mu.Unlock()
 
 	if s.tracer.inst.Enabled() {
 		ctx := s.origCtx

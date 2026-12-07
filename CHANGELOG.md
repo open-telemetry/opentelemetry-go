@@ -22,6 +22,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
 - Fix equality for float-slice values containing NaN in `go.opentelemetry.io/otel/attribute` by comparing their raw bits and preserving the original bits when reading them. Float-slice attribute values that differ only by `+0` and `-0` now compare unequal. (#9668)
+- Fix `End` of spans from `go.opentelemetry.io/otel/sdk/trace` deadlocking when the recovered panic value's `Error` or `String` method calls a method of the same span, and exporting the span twice when `End` is called concurrently while `runtime/trace` is enabled.
 
 <!-- Released section -->
 <!-- Don't change this section unless doing release -->
