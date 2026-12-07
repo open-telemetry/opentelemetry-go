@@ -181,8 +181,8 @@ type AggregationSelector func(InstrumentKind) Aggregation
 // that will be used to summarize measurement made from an instrument of
 // InstrumentKind. This AggregationSelector using the following selection
 // mapping: Counter ⇨ Sum, Observable Counter ⇨ Sum, UpDownCounter ⇨ Sum,
-// Observable UpDownCounter ⇨ Sum, Observable Gauge ⇨ LastValue,
-// Histogram ⇨ ExplicitBucketHistogram.
+// Observable UpDownCounter ⇨ Sum, Gauge ⇨ LastValue,
+// Observable Gauge ⇨ LastValue, Histogram ⇨ ExplicitBucketHistogram.
 //
 // The default ExplicitBucketHistogram boundaries are designed for
 // millisecond-scale latency values. Boundaries are interpreted relative to the
