@@ -464,6 +464,44 @@ func TestSpanDataNilResource(t *testing.T) {
 	})
 }
 
+func TestSpansInvalidUTF8(t *testing.T) {
+	const invalid = "test-\xff"
+	const fixed = "test-\uFFFD"
+
+	got := Spans([]tracesdk.ReadOnlySpan{
+		tracetest.SpanStub{
+			Name:   invalid,
+			Status: tracesdk.Status{Code: codes.Error, Description: invalid},
+			Events: []tracesdk.Event{{Name: invalid}},
+			InstrumentationScope: instrumentation.Scope{
+				Name:      invalid,
+				Version:   invalid,
+				SchemaURL: invalid,
+			},
+			Resource: resource.NewWithAttributes(invalid),
+		}.Snapshot(),
+	})
+	require.Len(t, got, 1)
+
+	rs := got[0]
+	assert.Equal(t, fixed, rs.SchemaUrl)
+	require.Len(t, rs.ScopeSpans, 1)
+	ss := rs.ScopeSpans[0]
+	assert.Equal(t, fixed, ss.SchemaUrl)
+	assert.Equal(t, fixed, ss.Scope.Name)
+	assert.Equal(t, fixed, ss.Scope.Version)
+	require.Len(t, ss.Spans, 1)
+	s := ss.Spans[0]
+	assert.Equal(t, fixed, s.Name)
+	assert.Equal(t, fixed, s.Status.Message)
+	require.Len(t, s.Events, 1)
+	assert.Equal(t, fixed, s.Events[0].Name)
+
+	// The exported request must be encodable.
+	_, err := proto.Marshal(rs)
+	assert.NoError(t, err)
+}
+
 func BenchmarkSpans(b *testing.B) {
 	records := []tracesdk.ReadOnlySpan{
 		tracetest.SpanStub{

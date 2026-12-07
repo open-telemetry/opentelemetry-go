@@ -410,14 +410,14 @@ func TestNewConfig(t *testing.T) {
 				retryCfg: newSetting(defaultRetryCfg),
 			},
 			errs: []string{
-				`invalid OTEL_EXPORTER_OTLP_LOGS_ENDPOINT value %invalid: parse "%invalid": invalid URL escape "%in"`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_INSECURE value not-a-bool: can't convert "not-a-bool" to bool`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: invalid URL`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_INSECURE: invalid boolean`,
 				`failed to load TLS:`,
 				`certificate not added`,
 				`tls: failed to find any PEM data in certificate input`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_HEADERS value invalid key=value: invalid header key: invalid key`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_COMPRESSION value xz: unknown compression: xz`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_TIMEOUT value 100 seconds: strconv.ParseInt: parsing "100 seconds": invalid syntax`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_HEADERS: invalid header key`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_COMPRESSION: unknown compression`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: invalid duration: expected integer milliseconds`,
 			},
 		},
 		{
@@ -432,7 +432,7 @@ func TestNewConfig(t *testing.T) {
 				retryCfg: newSetting(defaultRetryCfg),
 			},
 			errs: []string{
-				`invalid OTEL_EXPORTER_OTLP_ENDPOINT value %invalid: parse "%invalid": invalid URL escape "%in"`,
+				`invalid value for OTEL_EXPORTER_OTLP_ENDPOINT: invalid URL`,
 			},
 		},
 		{
@@ -781,8 +781,8 @@ func TestConvCompressionIsCaseInsensitive(t *testing.T) {
 		{in: "NONE", want: NoCompression},
 		{in: "NoNe", want: NoCompression},
 		{in: "", want: NoCompression},
-		{in: "xz", wantErr: "unknown compression: xz"},
-		{in: "GZIP ", wantErr: "unknown compression: GZIP "},
+		{in: "xz", wantErr: "unknown compression"},
+		{in: "GZIP ", wantErr: "unknown compression"},
 	}
 	for _, tc := range tests {
 		got, err := convCompression(tc.in)
