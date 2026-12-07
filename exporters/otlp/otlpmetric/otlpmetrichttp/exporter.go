@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	metricpb "go.opentelemetry.io/proto/slim/otlp/metrics/v1"
 
@@ -30,7 +31,10 @@ type Exporter struct {
 	temporalitySelector metric.TemporalitySelector
 	aggregationSelector metric.AggregationSelector
 
-	shutdownOnce sync.Once
+	// shutdownStarted is set by the first call to Shutdown. shutdownDone is
+	// closed when that call has finished.
+	shutdownStarted atomic.Bool
+	shutdownDone    chan struct{}
 
 	// stopCtx is canceled to abort an in-flight export when the context passed
 	// to Shutdown is done before that export completes.
@@ -57,6 +61,8 @@ func newExporter(c *client, cfg oconf.Config) (*Exporter, error) {
 		stopCtx:  stopCtx,
 		stopFunc: stopFunc,
 
+		shutdownDone: make(chan struct{}),
+
 		temporalitySelector: ts,
 		aggregationSelector: as,
 	}, nil
@@ -82,7 +88,12 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 	otlpRm, err := transform.ResourceMetrics(rm)
 	// Best effort upload of transformable metrics.
 	e.clientMu.Lock()
-	uploadCtx, release := e.cancelOnStop(ctx)
+	uploadCtx, release := ctx, func() {}
+	// Once shut down, stopCtx is canceled; keep the caller's context so the
+	// shutdown error is not masked by a cancellation error.
+	if _, stopped := e.client.(shutdownClient); !stopped {
+		uploadCtx, release = e.cancelOnStop(ctx)
+	}
 	upErr := e.client.UploadMetrics(uploadCtx, otlpRm)
 	release()
 	e.clientMu.Unlock()
@@ -128,32 +139,46 @@ func (*Exporter) ForceFlush(ctx context.Context) error {
 // that Export is canceled and the context error is returned once the Exporter
 // has released its resources.
 //
+// A Shutdown call made while another is in progress waits for it to finish, or
+// returns its own context error if ctx is done first.
+//
 // This method is safe to call concurrently.
 func (e *Exporter) Shutdown(ctx context.Context) error {
-	err := errShutdown
-	e.shutdownOnce.Do(func() {
-		// Release stopCtx.
-		defer e.stopFunc()
-
-		acquired := make(chan struct{})
-		go func() {
-			e.clientMu.Lock()
-			close(acquired)
-		}()
-
+	if e.shutdownStarted.Swap(true) {
 		select {
-		case <-acquired:
-		case <-ctx.Done():
-			e.stopFunc()
-			// The client cannot be released until the canceled export returns.
-			<-acquired
+		case <-e.shutdownDone:
+			return errShutdown
+		default:
 		}
-		client := e.client
-		e.client = shutdownClient{}
-		e.clientMu.Unlock()
-		err = client.Shutdown(ctx)
-	})
-	return err
+		// Another call is shutting down. Wait for it, but not past ctx.
+		select {
+		case <-e.shutdownDone:
+			return errShutdown
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	defer close(e.shutdownDone)
+	// Release stopCtx.
+	defer e.stopFunc()
+
+	acquired := make(chan struct{})
+	go func() {
+		e.clientMu.Lock()
+		close(acquired)
+	}()
+
+	select {
+	case <-acquired:
+	case <-ctx.Done():
+		e.stopFunc()
+		// The client cannot be released until the canceled export returns.
+		<-acquired
+	}
+	client := e.client
+	e.client = shutdownClient{}
+	e.clientMu.Unlock()
+	return client.Shutdown(ctx)
 }
 
 var errShutdown = errors.New("HTTP exporter is shutdown")
