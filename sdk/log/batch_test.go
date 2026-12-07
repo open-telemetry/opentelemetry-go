@@ -1151,8 +1151,6 @@ func TestBatchProcessorMetrics(t *testing.T) {
 	origID := counter.SetExporterID(blpComponentID)
 	t.Cleanup(func() { counter.SetExporterID(origID) })
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	origLogger := global.GetLogger()
 	origVerbosity := stdr.SetVerbosity(1)
 	t.Cleanup(func() {
@@ -1165,9 +1163,13 @@ func TestBatchProcessorMetrics(t *testing.T) {
 	orig := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(orig) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	e := &testExporter{}
 	e.ExportTrigger = make(chan struct{})
@@ -1239,14 +1241,16 @@ func TestBatchProcessorShutdownRecordsQueueFullMetrics(t *testing.T) {
 	origID := counter.SetExporterID(blpComponentID)
 	t.Cleanup(func() { counter.SetExporterID(origID) })
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	orig := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(orig) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	e := &testExporter{}
 	e.ExportTrigger = make(chan struct{})
