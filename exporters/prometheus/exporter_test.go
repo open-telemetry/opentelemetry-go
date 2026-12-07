@@ -2204,13 +2204,15 @@ func TestExponentialHistogramScaleValidation(t *testing.T) {
 }
 
 func TestInvalidExponentialHistogramScaleReportsObservabilityError(t *testing.T) {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	originalMP := otel.GetMeterProvider()
 	defer otel.SetMeterProvider(originalMP)
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into the test MeterProvider.
 	reader := metric.NewManualReader()
 	otel.SetMeterProvider(metric.NewMeterProvider(metric.WithReader(reader)))
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	now := time.Now()
 	histogram := metricdata.ExponentialHistogram[float64]{
@@ -3307,12 +3309,6 @@ func TestExporterSelfInstrumentation(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.enableObservability {
-				t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-			} else {
-				t.Setenv("OTEL_GO_X_OBSERVABILITY", "")
-			}
-
 			// Setup observability metric collection
 			var observReader *metric.ManualReader
 
@@ -3320,9 +3316,15 @@ func TestExporterSelfInstrumentation(t *testing.T) {
 				originalMP := otel.GetMeterProvider()
 				defer otel.SetMeterProvider(originalMP)
 
+				// Create ManualReader before enabling observability so it does not
+				// record its own collection metrics into observMP.
 				observReader = metric.NewManualReader()
 				observMP := metric.NewMeterProvider(metric.WithReader(observReader))
 				otel.SetMeterProvider(observMP)
+
+				t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+			} else {
+				t.Setenv("OTEL_GO_X_OBSERVABILITY", "")
 			}
 
 			ctx := t.Context()
@@ -3436,16 +3438,18 @@ func TestExporterSelfInstrumentationErrors(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Enable observability
-			t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 			// Setup observability metric collection
 			originalMP := otel.GetMeterProvider()
 			defer otel.SetMeterProvider(originalMP)
 
+			// Create ManualReader before enabling observability so it does not
+			// record its own collection metrics into observMP.
 			observReader := metric.NewManualReader()
 			observMP := metric.NewMeterProvider(metric.WithReader(observReader))
 			otel.SetMeterProvider(observMP)
+
+			// Enable observability
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 			registry := prometheus.NewRegistry()
 
@@ -3511,16 +3515,18 @@ func TestExporterSelfInstrumentationErrors(t *testing.T) {
 }
 
 func TestExporterSelfInstrumentationConcurrency(t *testing.T) {
-	// Enable observability
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	// Setup observability metric collection
 	originalMP := otel.GetMeterProvider()
 	defer otel.SetMeterProvider(originalMP)
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into observMP.
 	observReader := metric.NewManualReader()
 	observMP := metric.NewMeterProvider(metric.WithReader(observReader))
 	otel.SetMeterProvider(observMP)
+
+	// Enable observability
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	ctx := t.Context()
 	registry := prometheus.NewRegistry()
@@ -3594,16 +3600,18 @@ func TestExporterSelfInstrumentationConcurrency(t *testing.T) {
 }
 
 func TestExporterSelfInstrumentationExemplarHandling(t *testing.T) {
-	// Enable observability
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	// Setup observability metric collection
 	originalMP := otel.GetMeterProvider()
 	defer otel.SetMeterProvider(originalMP)
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into observMP.
 	observReader := metric.NewManualReader()
 	observMP := metric.NewMeterProvider(metric.WithReader(observReader))
 	otel.SetMeterProvider(observMP)
+
+	// Enable observability
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	ctx := t.Context()
 	registry := prometheus.NewRegistry()
@@ -3968,8 +3976,6 @@ func TestExporterSelfInstrumentationDroppedMetrics(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 			origMP := otel.GetMeterProvider()
 			t.Cleanup(func() { otel.SetMeterProvider(origMP) })
 
@@ -3977,8 +3983,12 @@ func TestExporterSelfInstrumentationDroppedMetrics(t *testing.T) {
 			t.Cleanup(func() { otel.SetErrorHandler(origEH) })
 			otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
 
+			// Create ManualReader before enabling observability so it does not
+			// record its own collection metrics into the test MeterProvider.
 			observReader := metric.NewManualReader()
 			otel.SetMeterProvider(metric.NewMeterProvider(metric.WithReader(observReader)))
+
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 			reg := prometheus.NewRegistry()
 			tc.setup(t, reg)
@@ -4044,13 +4054,15 @@ func TestExporterSelfInstrumentationDroppedMetrics(t *testing.T) {
 }
 
 func TestExporterSelfInstrumentationBatchInflight(t *testing.T) {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	origMP := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(origMP) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into the test MeterProvider.
 	observReader := metric.NewManualReader()
 	otel.SetMeterProvider(metric.NewMeterProvider(metric.WithReader(observReader)))
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	reg := prometheus.NewRegistry()
 	exp, err := New(WithRegisterer(reg), WithoutTargetInfo())
