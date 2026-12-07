@@ -53,3 +53,5 @@ http://go\.opentelemetry\.io/schema/v1\.0\.0
 http://go\.opentelemetry\.io/test
 # Package documentation is published with the first release that includes it.
 https://pkg\.go\.dev/go\.opentelemetry\.io/otel/auto/sdk$
+# Host with userinfo split across a Go string concatenation in OTLP envconfig tests.
+https?://user/?
