@@ -520,8 +520,12 @@ func TestConfig(t *testing.T) {
 			}}
 		}
 
+		// A timed-out priming request can still reach the collector later and
+		// take a queued result, so mark the data of this export to tell its
+		// requests apart.
+		bounded := attribute.String("export", "bounded")
 		start := time.Now()
-		err := exp.Export(ctx, &metricdata.ResourceMetrics{})
+		err := exp.Export(ctx, &metricdata.ResourceMetrics{Resource: resource.NewSchemaless(bounded)})
 		elapsed := time.Since(start)
 
 		require.Error(t, err)
@@ -529,7 +533,13 @@ func TestConfig(t *testing.T) {
 			assert.ErrorContains(t, err, "exporter export timeout")
 		}
 		assert.Less(t, elapsed, 5*time.Second, "export retried until MaxElapsedTime")
-		assert.NotEqual(t, queued, len(rCh), "collector received no requests")
+		var boundedReceived bool
+		for _, rm := range coll.Collect().Dump() {
+			for _, kv := range rm.GetResource().GetAttributes() {
+				boundedReceived = boundedReceived || kv.GetKey() == string(bounded.Key)
+			}
+		}
+		assert.True(t, boundedReceived, "collector received no requests")
 
 		time.Sleep(50 * time.Millisecond)
 		remaining := len(rCh)

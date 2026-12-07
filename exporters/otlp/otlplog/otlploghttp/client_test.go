@@ -754,8 +754,14 @@ func TestConfig(t *testing.T) {
 			}}
 		}
 
+		// A timed-out priming request can still reach the collector later and
+		// take a queued result, so mark the data of this export to tell its
+		// requests apart.
+		const boundedEventName = "bounded"
+		records := make([]log.Record, 1)
+		records[0].SetEventName(boundedEventName)
 		start := time.Now()
-		err := exp.Export(ctx, make([]log.Record, 1))
+		err := exp.Export(ctx, records)
 		elapsed := time.Since(start)
 
 		require.Error(t, err)
@@ -763,7 +769,15 @@ func TestConfig(t *testing.T) {
 			assert.ErrorContains(t, err, "exporter export timeout")
 		}
 		assert.Less(t, elapsed, 5*time.Second, "export retried until MaxElapsedTime")
-		assert.NotEqual(t, queued, len(rCh), "collector received no requests")
+		var boundedReceived bool
+		for _, rl := range coll.Collect().Dump() {
+			for _, sl := range rl.GetScopeLogs() {
+				for _, lr := range sl.GetLogRecords() {
+					boundedReceived = boundedReceived || lr.GetEventName() == boundedEventName
+				}
+			}
+		}
+		assert.True(t, boundedReceived, "collector received no requests")
 
 		time.Sleep(50 * time.Millisecond)
 		remaining := len(rCh)
