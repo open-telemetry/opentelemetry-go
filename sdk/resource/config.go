@@ -39,6 +39,9 @@ func (d detectAttributes) Detect(context.Context) (*Resource, error) {
 }
 
 // WithDetectors adds detectors to be evaluated for the configured resource.
+// Detectors run in the order they are supplied, and when two detectors set
+// the same attribute key the value from the later detector wins. See [Detect]
+// for how detector errors are handled.
 func WithDetectors(detectors ...Detector) Option {
 	return detectorsOption{detectors: detectors}
 }
