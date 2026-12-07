@@ -479,13 +479,8 @@ func TestConfig(t *testing.T) {
 
 	t.Run("WithTimeout bounds retry", func(t *testing.T) {
 		const queued = 1000
-		rCh := make(chan otest.ExportResult, queued)
-		for range queued {
-			rCh <- otest.ExportResult{Err: &otest.HTTPResponseError{
-				Status: http.StatusServiceUnavailable,
-				Err:    errors.New("unavailable"),
-			}}
-		}
+		const primingAttempts = 100
+		rCh := make(chan otest.ExportResult, queued+primingAttempts)
 		exp, coll := factoryFunc("", rCh,
 			WithTimeout(50*time.Millisecond),
 			WithRetry(RetryConfig{
@@ -499,6 +494,31 @@ func TestConfig(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, coll.Shutdown(ctx)) })
 		t.Cleanup(func() { close(rCh) })
 		t.Cleanup(func() { require.NoError(t, exp.Shutdown(ctx)) })
+
+		// The first request can take longer than the timeout on a slow
+		// machine (connecting, cold code paths). Export until one export
+		// succeeds so that the export below spends its timeout on retries.
+		for i := 0; ; i++ {
+			require.Less(t, i, primingAttempts, "priming export never succeeded")
+			rCh <- otest.ExportResult{}
+			if exp.Export(ctx, &metricdata.ResourceMetrics{}) == nil {
+				break
+			}
+		}
+		// Drop the results the priming requests did not use.
+		for drained := false; !drained; {
+			select {
+			case <-rCh:
+			default:
+				drained = true
+			}
+		}
+		for range queued {
+			rCh <- otest.ExportResult{Err: &otest.HTTPResponseError{
+				Status: http.StatusServiceUnavailable,
+				Err:    errors.New("unavailable"),
+			}}
+		}
 
 		start := time.Now()
 		err := exp.Export(ctx, &metricdata.ResourceMetrics{})
