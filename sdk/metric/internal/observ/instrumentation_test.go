@@ -98,14 +98,16 @@ func TestNewInstrumentationObservabilityDisabled(t *testing.T) {
 func setup(t *testing.T) (*observ.Instrumentation, func() metricdata.ScopeMetrics) {
 	t.Helper()
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	original := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(original) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	inst, err := observ.NewInstrumentation(ComponentType, ID)
 	require.NoError(t, err)
@@ -198,15 +200,18 @@ func TestComponentName(t *testing.T) {
 
 func setupBench(b *testing.B) *observ.Instrumentation {
 	b.Helper()
-	b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	// Set up a proper MeterProvider for benchmarks
 	original := otel.GetMeterProvider()
 	b.Cleanup(func() { otel.SetMeterProvider(original) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
 	otel.SetMeterProvider(mp)
+
+	b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	inst, err := observ.NewInstrumentation(ComponentType, ID)
 	if err != nil {
@@ -220,8 +225,8 @@ func setupBench(b *testing.B) *observ.Instrumentation {
 
 func BenchmarkInstrumentationCollectMetrics(b *testing.B) {
 	run := func(err error) func(*testing.B) {
-		inst := setupBench(b)
 		return func(b *testing.B) {
+			inst := setupBench(b)
 			ctx := b.Context()
 			b.ReportAllocs()
 			b.ResetTimer()

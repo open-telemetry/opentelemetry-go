@@ -18,10 +18,17 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
 - Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
 - Fix equality for float-slice values containing NaN in `go.opentelemetry.io/otel/attribute` by comparing their raw bits and preserving the original bits when reading them. Float-slice attribute values that differ only by `+0` and `-0` now compare unequal. (#9668)
+- Do not detect numbers in systemd unit names as container IDs with `WithContainerID` in `go.opentelemetry.io/otel/sdk/resource`. (#9628)
+  Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
+  A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)
+
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable -->
 
 <!-- Released section -->
 <!-- Don't change this section unless doing release -->
@@ -4232,6 +4239,8 @@ It contains api and sdk for trace and meter.
 [0.1.0]: https://github.com/open-telemetry/opentelemetry-go/releases/tag/v0.1.0
 
 <!-- Released section ended -->
+
+<!-- markdownlint-restore -->
 
 [Go 1.27]: https://go.dev/doc/go1.27
 [Go 1.26]: https://go.dev/doc/go1.26

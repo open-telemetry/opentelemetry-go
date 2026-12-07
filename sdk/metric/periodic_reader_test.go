@@ -906,18 +906,20 @@ func TestPeriodicReaderCollect(t *testing.T) {
 }
 
 func TestPeriodicReaderInstrumentation(t *testing.T) {
-	// Enable SDK observability.
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	// Set up a global MeterProvider to collect the instrumentation metrics.
 	// The PeriodicReader's instrumentation emits metrics to the global MeterProvider.
 	orig := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(orig) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into instrumentationMP.
 	instrumentationReader := NewManualReader()
 	instrumentationMP := NewMeterProvider(WithReader(instrumentationReader))
 	otel.SetMeterProvider(instrumentationMP)
 	t.Cleanup(func() { _ = instrumentationMP.Shutdown(t.Context()) })
+
+	// Enable SDK observability.
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	// Create a periodic reader with an exporter that returns an error on export but not shutdown
 	exp := &fnExporter{
