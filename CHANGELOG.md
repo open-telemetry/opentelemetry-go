@@ -22,6 +22,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
 - Fix equality for float-slice values containing NaN in `go.opentelemetry.io/otel/attribute` by comparing their raw bits and preserving the original bits when reading them. Float-slice attribute values that differ only by `+0` and `-0` now compare unequal. (#9668)
+- Fix the OTLP exporters to resolve the mTLS client certificate and key independently across the generic and signal-specific environment variable tiers, so that a mixed-tier pair (e.g. a signal-specific certificate with the generic key) is no longer silently dropped. An error is reported when only one of the two is configured. This affects `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`, `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`, and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9431)
 
 <!-- Released section -->
 <!-- Don't change this section unless doing release -->
@@ -223,7 +224,6 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 - Reject negative and overflowing `OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` values in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9338)
   Previously, such a value produced a negative timeout that removed the export deadline.
 - Trim surrounding whitespace from an `OTEL_RESOURCE_ATTRIBUTES` value that fails percent-decoding in `go.opentelemetry.io/otel/sdk/resource`. (#9442)
-- Fix the OTLP exporters to resolve the mTLS client certificate and key independently across the generic and signal-specific environment variable tiers, so that a mixed-tier pair (e.g. a signal-specific certificate with the generic key) is no longer silently dropped. An error is reported when only one of the two is configured. This affects `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`, `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`, and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9431)
 
 ### Removed
 
