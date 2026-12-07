@@ -1017,14 +1017,17 @@ func TestLoggerObservability(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("OTEL_GO_X_OBSERVABILITY", strconv.FormatBool(tc.enabled))
 			prev := otel.GetMeterProvider()
 			t.Cleanup(func() {
 				otel.SetMeterProvider(prev)
 			})
+			// Create ManualReader before enabling observability so it does not
+			// record its own collection metrics into mp.
 			r := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(r))
 			otel.SetMeterProvider(mp)
+
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", strconv.FormatBool(tc.enabled))
 			provider := NewLoggerProvider()
 			l := newLogger(provider, instrumentation.Scope{})
 			if tc.shutdown {
@@ -1066,12 +1069,15 @@ func TestLoggerObservability(t *testing.T) {
 }
 
 func TestLoggerObservabilityCountsBeforeFiltering(t *testing.T) {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 	original := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	createdCount := func() int64 {
 		var rm metricdata.ResourceMetrics
