@@ -70,7 +70,9 @@ func WithHostID() Option {
 	return WithDetectors(hostIDDetector{})
 }
 
-// WithTelemetrySDK adds TelemetrySDK version info to the configured resource.
+// WithTelemetrySDK adds the telemetry.sdk.name, telemetry.sdk.language and
+// telemetry.sdk.version attributes, which identify this SDK, to the configured
+// resource.
 func WithTelemetrySDK() Option {
 	return WithDetectors(telemetrySDK{})
 }
