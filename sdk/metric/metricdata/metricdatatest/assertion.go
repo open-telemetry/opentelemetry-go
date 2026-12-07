@@ -44,9 +44,10 @@ type Datatypes interface {
 	// Aggregation and Value type from metricdata are not included here.
 }
 
-// TestingT is an interface that implements [testing.T], but without the
-// private method of [testing.TB], so other testing packages can rely on it as
-// well.
+// TestingT is the subset of [testing.TB] used by the assertions in this
+// package. [*testing.T] satisfies it, and so can test doubles or other
+// testing packages that implement these methods, since it does not include
+// the private method of [testing.TB].
 // The methods in this interface must match the [testing.TB] interface.
 type TestingT interface {
 	Helper()

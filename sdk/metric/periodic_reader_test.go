@@ -904,6 +904,8 @@ func TestPeriodicReaderCollect(t *testing.T) {
 func TestPeriodicReaderInstrumentation(t *testing.T) {
 	// Set up a global MeterProvider to collect the instrumentation metrics.
 	// The PeriodicReader's instrumentation emits metrics to the global MeterProvider.
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into instrumentationMP.
 	instrumentationReader := NewManualReader()
 	instrumentationMP := NewMeterProvider(WithReader(instrumentationReader))
 	t.Cleanup(func() { _ = instrumentationMP.Shutdown(t.Context()) })

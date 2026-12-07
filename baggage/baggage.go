@@ -154,8 +154,8 @@ func (p Property) Key() string {
 }
 
 // Value returns the Property value. Additionally, a boolean value is returned
-// indicating if the returned value is the empty if the Property has a value
-// that is empty or if the value is not set.
+// that reports whether the Property has a value. It is false for a key-only
+// Property and true for a Property with an explicitly empty value.
 func (p Property) Value() (string, bool) {
 	return p.value, p.hasValue
 }
@@ -622,21 +622,18 @@ func Parse(bStr string) (Baggage, error) {
 		}
 
 		// Check byte size limit.
-		// Account for comma separator between members.
+		// sizes tracks each key's encoded length excluding comma separators.
 		memberBytes := len(m.String())
-		_, existingKey := b[m.key]
-		if !existingKey && len(b) > 0 {
-			memberBytes++ // comma separator only for new keys
-		}
-
-		// Calculate new totalBytes if we add/overwrite this key
 		var newTotalBytes int
 		if oldSize, exists := sizes[m.key]; exists {
-			// Overwriting existing key: subtract old size, add new size
+			// Overwriting existing key: subtract old size, add new size.
 			newTotalBytes = totalBytes - oldSize + memberBytes
 		} else {
-			// New key
+			// New key: account for comma separator when baggage is non-empty.
 			newTotalBytes = totalBytes + memberBytes
+			if len(b) > 0 {
+				newTotalBytes++
+			}
 		}
 
 		if newTotalBytes > maxBytesPerBaggageString {
@@ -700,8 +697,9 @@ func (b Baggage) Members() []Member {
 // baggage contains a Member with the same key, the existing Member is
 // replaced.
 //
-// If member is invalid according to the W3C Baggage specification, an error
-// is returned with the original Baggage.
+// An uninitialized (zero value) Member is rejected. A Member created by
+// [NewMemberRaw] is accepted if it follows the key rules documented there.
+// When an error is returned, it is returned with the original Baggage.
 func (b Baggage) SetMember(member Member) (Baggage, error) {
 	if !member.hasData {
 		return b, errInvalidMember

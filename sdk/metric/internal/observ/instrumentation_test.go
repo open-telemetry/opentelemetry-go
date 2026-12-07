@@ -110,6 +110,8 @@ func TestNewInstrumentationObservabilityDisabled(t *testing.T) {
 func setup(t *testing.T) (*observ.Instrumentation, func() metricdata.ScopeMetrics) {
 	t.Helper()
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
 	t.Cleanup(func() { assert.NoError(t, mp.Shutdown(t.Context())) })
@@ -209,7 +211,9 @@ func TestComponentName(t *testing.T) {
 func setupBench(b *testing.B) *observ.Instrumentation {
 	b.Helper()
 
-	// Set up a proper MeterProvider for benchmarks
+	// Set up a proper MeterProvider for benchmarks.
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
 	b.Cleanup(func() { _ = mp.Shutdown(b.Context()) })
@@ -229,8 +233,8 @@ func setupBench(b *testing.B) *observ.Instrumentation {
 
 func BenchmarkInstrumentationCollectMetrics(b *testing.B) {
 	run := func(err error) func(*testing.B) {
-		inst := setupBench(b)
 		return func(b *testing.B) {
+			inst := setupBench(b)
 			ctx := b.Context()
 			b.ReportAllocs()
 			b.ResetTimer()
