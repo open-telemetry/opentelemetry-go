@@ -31,12 +31,26 @@ func TestExporterExportAfterShutdownReportsShutdown(t *testing.T) {
 	}
 }
 
+func TestExporterShutdownAfterShutdown(t *testing.T) {
+	exp, err := New(t.Context(), WithEndpoint("127.0.0.1:0"), WithInsecure())
+	require.NoError(t, err)
+	require.NoError(t, exp.Shutdown(t.Context()))
+
+	// A completed shutdown is reported regardless of the caller's context.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, exp.Shutdown(ctx), errShutdown)
+	require.ErrorIs(t, exp.Shutdown(t.Context()), errShutdown)
+}
+
 func TestExporterConcurrentShutdownHonorsContext(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var startedOnce, releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(unblock)
 	url := startBlockingServer(t, &startedOnce, started, release)
+	// Registered after the server so it runs first: the server cannot close
+	// while a handler is still waiting on release.
+	t.Cleanup(unblock)
 
 	exp, err := New(
 		t.Context(),
