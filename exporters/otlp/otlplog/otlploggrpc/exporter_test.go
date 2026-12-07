@@ -228,6 +228,50 @@ func TestExporterShutdownCancelsInFlightExport(t *testing.T) {
 	}
 }
 
+func TestExporterShutdownWaitsForInFlightExport(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	coll, err := newGRPCCollector(t.Context(), "", nil, grpc.UnaryInterceptor(
+		func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+			startedOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+				return &collogpb.ExportLogsServiceResponse{}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	))
+	require.NoError(t, err)
+	t.Cleanup(coll.srv.Stop)
+	t.Cleanup(unblock)
+
+	e, err := New(t.Context(), WithEndpoint(coll.listener.Addr().String()), WithInsecure(), WithTimeout(time.Minute))
+	require.NoError(t, err)
+
+	exportErr := make(chan error, 1)
+	go func() { exportErr <- e.Export(t.Context(), records) }()
+	<-started
+
+	// The Shutdown context stays live, so the export must not be canceled.
+	shutdownErr := make(chan error, 1)
+	go func() { shutdownErr <- e.Shutdown(t.Context()) }()
+
+	select {
+	case err := <-shutdownErr:
+		t.Fatalf("Shutdown returned before the in-flight export completed: %v", err)
+	case err := <-exportErr:
+		t.Fatalf("in-flight export ended before the server responded: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	unblock()
+	assert.NoError(t, <-exportErr, "in-flight Export")
+	assert.NoError(t, <-shutdownErr, "Shutdown")
+}
+
 func TestExporterForceFlush(t *testing.T) {
 	ctx := t.Context()
 	e, err := New(ctx)

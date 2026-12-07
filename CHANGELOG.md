@@ -18,6 +18,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
 - Cancel an in-flight export when the context passed to `Shutdown` is done in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc`, instead of blocking until the export finishes. (#9715)
 - Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
