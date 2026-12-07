@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	metricpb "go.opentelemetry.io/proto/slim/otlp/metrics/v1"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -429,6 +429,7 @@ func TestBaseAttrsError(t *testing.T) {
 
 		assert.Equal(t, 8, l.level, "expected Debug log level")
 		assert.Equal(t, "failed to parse endpoint", l.msg)
+		assert.Empty(t, l.keysAndValues, "diagnostic must not include the raw "+"endpoint")
 	}
 }
 

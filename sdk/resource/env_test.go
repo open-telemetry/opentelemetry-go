@@ -4,12 +4,12 @@
 package resource
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
@@ -83,7 +83,7 @@ func TestMissingKeyError(t *testing.T) {
 	detector := &fromEnv{}
 	res, err := detector.Detect(t.Context())
 	assert.Error(t, err)
-	assert.Equal(t, err, fmt.Errorf("%w: %v", errMissingValue, "[key]"))
+	assert.Equal(t, errMissingValue, err)
 	assert.Equal(t, res, NewSchemaless(
 		attribute.String("key", "value"),
 	))
@@ -109,4 +109,40 @@ func TestDetectServiceNameFromEnv(t *testing.T) {
 		attribute.String("key", "value"),
 		semconv.ServiceName("bar"),
 	))
+}
+
+func TestResourceErrorRedaction(t *testing.T) {
+	const secret = "sentinel-credential"
+
+	t.Run("missing value", func(t *testing.T) {
+		t.Setenv(resourceAttrKey, "key=value,"+secret)
+		_, err := (&fromEnv{}).Detect(t.Context())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secret)
+	})
+
+	t.Run("invalid encoding", func(t *testing.T) {
+		t.Setenv(resourceAttrKey, "key="+secret+"%XX")
+		var handled []error
+		original := otel.GetErrorHandler()
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+		t.Cleanup(func() { otel.SetErrorHandler(original) })
+		_, _ = (&fromEnv{}).Detect(t.Context())
+		require.NotEmpty(t, handled)
+		for _, err := range handled {
+			assert.NotContains(t, err.Error(), secret)
+		}
+	})
+}
+
+func TestInvalidPercentDecodingTrimsValue(t *testing.T) {
+	t.Setenv(resourceAttrKey, "key= %invalid ,k=v")
+	t.Setenv(svcNameKey, "")
+	detector := &fromEnv{}
+	res, err := detector.Detect(t.Context())
+	assert.NoError(t, err)
+	assert.Equal(t, NewSchemaless(
+		attribute.String("key", "%invalid"),
+		attribute.String("k", "v"),
+	), res)
 }
