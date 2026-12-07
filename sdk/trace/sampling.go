@@ -58,8 +58,16 @@ const (
 
 // SamplingResult conveys a SamplingDecision, set of Attributes and a Tracestate.
 type SamplingResult struct {
-	Decision   SamplingDecision
+	// Decision determines whether the span records and whether the
+	// trace.FlagsSampled flag is set on its SpanContext. See [SamplingDecision].
+	Decision SamplingDecision
+	// Attributes are added to the span when it is recording, before the
+	// attributes passed when the span is started. They are ignored when
+	// Decision is [Drop].
 	Attributes []attribute.KeyValue
+	// Tracestate is the TraceState of the span's SpanContext, whatever the
+	// Decision. A Sampler that does not change it should return the TraceState
+	// of the parent SpanContext.
 	Tracestate trace.TraceState
 }
 
