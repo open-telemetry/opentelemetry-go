@@ -10,7 +10,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"go.opentelemetry.io/auto/sdk"
+
+	"go.opentelemetry.io/otel/auto/sdk"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
