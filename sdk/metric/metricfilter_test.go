@@ -300,6 +300,33 @@ func TestFilterScopeMetricsAcceptPartialAggregations(t *testing.T) {
 	}
 }
 
+func TestFilterAcceptSharedExponentialHistogramBuckets(t *testing.T) {
+	point := metricdata.ExponentialHistogramDataPoint[float64]{
+		Count:          5,
+		PositiveBucket: metricdata.ExponentialBucket{Counts: []uint64{3}},
+		NegativeBucket: metricdata.ExponentialBucket{Counts: []uint64{2}},
+	}
+	hist := metricdata.ExponentialHistogram[float64]{
+		DataPoints: []metricdata.ExponentialHistogramDataPoint[float64]{point},
+	}
+	filter := testAggregationMetricFilter{
+		testMetric: func(instrumentation.Scope, string, uint8, string) int { return metricFilterAccept },
+	}
+	got := filterScopeMetrics(
+		[]metricdata.ScopeMetrics{{Metrics: []metricdata.Metrics{{Data: hist}}}},
+		filter,
+		filterSharedData,
+	)
+	require.Len(t, got, 1)
+	require.Len(t, got[0].Metrics, 1)
+	cloned := got[0].Metrics[0].Data.(metricdata.ExponentialHistogram[float64])
+	require.Equal(t, hist, cloned)
+	cloned.DataPoints[0].PositiveBucket.Counts[0]++
+	cloned.DataPoints[0].NegativeBucket.Counts[0]++
+	assert.Equal(t, []uint64{3}, hist.DataPoints[0].PositiveBucket.Counts)
+	assert.Equal(t, []uint64{2}, hist.DataPoints[0].NegativeBucket.Counts)
+}
+
 func TestFilterSharedHistogramOwnsNestedSlices(t *testing.T) {
 	keep := attribute.NewSet(attribute.Bool("keep", true))
 	for _, tc := range []struct {
