@@ -10,7 +10,8 @@ in backwards-incompatible ways between releases.
 
 The entry point is [NewProfilerProvider], which coordinates [Reader]
 implementations ([PeriodicReader] and [ManualReader]) with their attached
-[Producer] instances, collecting and exporting
+[Producer] instances (such as [RuntimeProducer] for Go runtime heap,
+allocation, goroutine, and CPU profiles), collecting and exporting
 [go.opentelemetry.io/otel/sdk/profile/profiledata.ResourceProfiles] through an
 [Exporter].
 */

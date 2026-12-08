@@ -17,6 +17,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Added
 
+- Add `RuntimeProducer` to `go.opentelemetry.io/otel/sdk/profile` for collecting Go runtime heap, allocs, goroutine, and CPU profiles. (#9559)
 - Add experimental `go.opentelemetry.io/otel/sdk/profile` module providing `ProfilerProvider`, `ManualReader`, `PeriodicReader`, and `go.opentelemetry.io/otel/sdk/profile/profiledata`. (#9545)
 - Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.

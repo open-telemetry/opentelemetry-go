@@ -9,7 +9,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/profile/profiledata"
 )
 
-// Producer produces profile data from a profiling source.
+// Producer produces profile data from a profiling source (such as the Go
+// runtime via [RuntimeProducer]).
 //
 // Stateful producers that hold runtime resources may also implement
 // Shutdown(context.Context) error, which their owning [Reader] invokes during
