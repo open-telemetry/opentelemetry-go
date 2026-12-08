@@ -79,6 +79,10 @@ func constructOTResources(s string) (*Resource, error) {
 			continue
 		}
 		key := strings.TrimSpace(k)
+		if key == "" {
+			invalid = true
+			continue
+		}
 		v = strings.TrimSpace(v)
 		val, err := url.PathUnescape(v)
 		if err != nil {
