@@ -18,7 +18,6 @@ module-sets:
       - go.opentelemetry.io/otel/exporters/stdout/stdouttrace
       - go.opentelemetry.io/otel/exporters/zipkin
       - go.opentelemetry.io/otel/log
-      - go.opentelemetry.io/otel/log/global
       - go.opentelemetry.io/otel/metric
       - go.opentelemetry.io/otel/sdk
       - go.opentelemetry.io/otel/sdk/log
