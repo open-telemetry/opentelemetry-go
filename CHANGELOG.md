@@ -9,6 +9,12 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ## [Unreleased]
 
+### Removed
+
+- Remove the deprecated `go.opentelemetry.io/otel/log/global` module and package from the repository.
+  The v1.48.0 compatibility module remains available for applications using the old import path.
+  To migrate, use `Logger`, `GetLoggerProvider`, and `SetLoggerProvider` from `go.opentelemetry.io/otel`. (#9710)
+
 ### Added
 
 - Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
@@ -22,9 +28,12 @@ with further details in the [versioning policy](VERSIONING.md).
 - Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
 - Fix equality for float-slice values containing NaN in `go.opentelemetry.io/otel/attribute` by comparing their raw bits and preserving the original bits when reading them. Float-slice attribute values that differ only by `+0` and `-0` now compare unequal. (#9668)
+- Fix the OTLP exporters to resolve the mTLS client certificate and key independently across the generic and signal-specific environment variable tiers, so that a mixed-tier pair (e.g. a signal-specific certificate with the generic key) is no longer silently dropped. An error is reported when only one of the two is configured. This affects `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`, `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`, and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9431)
+- Resolve the mTLS client certificate and key environment variables (`OTEL_EXPORTER_OTLP_[LOGS_]CLIENT_CERTIFICATE` and `OTEL_EXPORTER_OTLP_[LOGS_]CLIENT_KEY`) independently in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`, so a signal-specific override can be paired with the generic value instead of requiring both files from the same scope. A lone certificate or key with no counterpart is now reported through the error handler. (#9255)
 - Do not detect numbers in systemd unit names as container IDs with `WithContainerID` in `go.opentelemetry.io/otel/sdk/resource`. (#9628)
   Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
+- Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - `NewBatchSpanProcessor` in `go.opentelemetry.io/otel/sdk/trace` no longer panics when `WithMaxQueueSize` or `WithMaxExportBatchSize` is given a negative size.
   The value of `OTEL_BSP_MAX_QUEUE_SIZE` or `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, or the default, is used instead. (#9758)
 
