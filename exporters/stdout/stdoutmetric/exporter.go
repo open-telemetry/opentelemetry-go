@@ -140,6 +140,20 @@ func redactAggregationTimestamps(orig metricdata.Aggregation) metricdata.Aggrega
 			Temporality: a.Temporality,
 			DataPoints:  redactHistogramTimestamps(a.DataPoints),
 		}
+	case metricdata.ExponentialHistogram[int64]:
+		return metricdata.ExponentialHistogram[int64]{
+			Temporality: a.Temporality,
+			DataPoints:  redactExponentialHistogramTimestamps(a.DataPoints),
+		}
+	case metricdata.ExponentialHistogram[float64]:
+		return metricdata.ExponentialHistogram[float64]{
+			Temporality: a.Temporality,
+			DataPoints:  redactExponentialHistogramTimestamps(a.DataPoints),
+		}
+	case metricdata.Summary:
+		return metricdata.Summary{
+			DataPoints: redactSummaryTimestamps(a.DataPoints),
+		}
 	default:
 		global.Error(errUnknownAggType, fmt.Sprintf("%T", a))
 		return orig
@@ -159,6 +173,40 @@ func redactHistogramTimestamps[T int64 | float64](
 			BucketCounts: dp.BucketCounts,
 			Min:          dp.Min,
 			Max:          dp.Max,
+		}
+	}
+	return out
+}
+
+func redactExponentialHistogramTimestamps[T int64 | float64](
+	hdp []metricdata.ExponentialHistogramDataPoint[T],
+) []metricdata.ExponentialHistogramDataPoint[T] {
+	out := make([]metricdata.ExponentialHistogramDataPoint[T], len(hdp))
+	for i, dp := range hdp {
+		out[i] = metricdata.ExponentialHistogramDataPoint[T]{
+			Attributes:     dp.Attributes,
+			Count:          dp.Count,
+			Min:            dp.Min,
+			Max:            dp.Max,
+			Sum:            dp.Sum,
+			Scale:          dp.Scale,
+			ZeroCount:      dp.ZeroCount,
+			PositiveBucket: dp.PositiveBucket,
+			NegativeBucket: dp.NegativeBucket,
+			ZeroThreshold:  dp.ZeroThreshold,
+		}
+	}
+	return out
+}
+
+func redactSummaryTimestamps(sdp []metricdata.SummaryDataPoint) []metricdata.SummaryDataPoint {
+	out := make([]metricdata.SummaryDataPoint, len(sdp))
+	for i, dp := range sdp {
+		out[i] = metricdata.SummaryDataPoint{
+			Attributes:     dp.Attributes,
+			Count:          dp.Count,
+			Sum:            dp.Sum,
+			QuantileValues: dp.QuantileValues,
 		}
 	}
 	return out
