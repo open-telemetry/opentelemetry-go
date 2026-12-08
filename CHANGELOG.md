@@ -14,6 +14,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Remove the deprecated `go.opentelemetry.io/otel/log/global` module and package from the repository.
   The v1.48.0 compatibility module remains available for applications using the old import path.
   To migrate, use `Logger`, `GetLoggerProvider`, and `SetLoggerProvider` from `go.opentelemetry.io/otel`. (#9710)
+- Remove the deprecated `go.opentelemetry.io/otel/bridge/opentracing` module. Use native OpenTelemetry APIs and SDKs instead; see [Migrating from OpenTracing](https://opentelemetry.io/docs/compatibility/migration/opentracing/). (#9708)
 
 ### Added
 
@@ -36,10 +37,6 @@ with further details in the [versioning policy](VERSIONING.md).
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
-
-### Removed
-
-- Remove the deprecated `go.opentelemetry.io/otel/bridge/opentracing` module. Use native OpenTelemetry APIs and SDKs instead; see [Migrating from OpenTracing](https://opentelemetry.io/docs/compatibility/migration/opentracing/). (#9708)
 
 <!-- Released section -->
 <!-- Don't change this section unless doing release -->
