@@ -758,6 +758,33 @@ func TestConfigs(t *testing.T) {
 			},
 		},
 		{
+			name: "Test Environment Protocol Case Insensitive",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_PROTOCOL": "HTTP/JSON",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) {
+				if grpcOption {
+					assert.Equal(t, ProtocolGRPC, c.Traces.Protocol)
+				} else {
+					assert.Equal(t, ProtocolHTTPJSON, c.Traces.Protocol)
+				}
+			},
+		},
+		{
+			name: "Test Environment Invalid Signal Specific Protocol",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_PROTOCOL":        "http/json",
+				"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/jsn",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) {
+				if grpcOption {
+					assert.Equal(t, ProtocolGRPC, c.Traces.Protocol)
+				} else {
+					assert.Equal(t, ProtocolHTTPJSON, c.Traces.Protocol)
+				}
+			},
+		},
+		{
 			name: "Test Mixed Environment and With Protocol",
 			opts: []GenericOption{
 				WithProtocol(ProtocolHTTPProtobuf),
@@ -1168,4 +1195,26 @@ func TestWithEnvCompressionInvalidValue(t *testing.T) {
 	assert.Contains(t, output.String(), "Supported values:")
 	assert.Contains(t, output.String(), "gzip")
 	assert.Contains(t, output.String(), "none")
+}
+
+func TestWithEnvProtocolInvalidValue(t *testing.T) {
+	var output strings.Builder
+	origLogger := global.GetLogger()
+	t.Cleanup(func() { global.SetLogger(origLogger) })
+	global.SetLogger(funcr.New(func(_, message string) {
+		output.WriteString(message)
+	}, funcr.Options{Verbosity: 1}))
+
+	reader := envconfig.EnvOptionsReader{
+		Namespace: "OTEL_EXPORTER_OTLP",
+		GetEnv:    func(string) string { return "BoGuS" },
+	}
+	called := false
+	reader.Apply(WithEnvProtocol("PROTOCOL", func(Protocol) { called = true }))
+	assert.False(t, called, "invalid values must not override existing configuration")
+	assert.Contains(t, output.String(), "OTEL_EXPORTER_OTLP_PROTOCOL")
+	assert.NotContains(t, output.String(), "BoGuS")
+	assert.Contains(t, output.String(), "Supported values:")
+	assert.Contains(t, output.String(), "http/protobuf")
+	assert.Contains(t, output.String(), "http/json")
 }

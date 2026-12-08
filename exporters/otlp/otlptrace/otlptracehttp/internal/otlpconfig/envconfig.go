@@ -193,14 +193,19 @@ func WithEnvCompression(n string, fn func(Compression)) func(e *envconfig.EnvOpt
 func WithEnvProtocol(n string, fn func(Protocol)) func(e *envconfig.EnvOptionsReader) {
 	return func(e *envconfig.EnvOptionsReader) {
 		if v, ok := e.GetEnvValue(n); ok {
-			protocol := ProtocolHTTPProtobuf
-			switch v {
-			case "grpc":
+			var protocol Protocol
+			switch {
+			case strings.EqualFold(v, "grpc"):
 				protocol = ProtocolGRPC
-			case "http/protobuf":
+			case strings.EqualFold(v, "http/protobuf"):
 				protocol = ProtocolHTTPProtobuf
-			case "http/json":
+			case strings.EqualFold(v, "http/json"):
 				protocol = ProtocolHTTPJSON
+			default:
+				global.Warn(
+					e.Namespace + "_" + n + " is set to an invalid value, ignoring. Supported values: \"grpc\", \"http/protobuf\", \"http/json\".",
+				)
+				return
 			}
 
 			fn(protocol)
