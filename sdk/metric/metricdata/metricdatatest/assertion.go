@@ -44,9 +44,10 @@ type Datatypes interface {
 	// Aggregation and Value type from metricdata are not included here.
 }
 
-// TestingT is an interface that implements [testing.T], but without the
-// private method of [testing.TB], so other testing packages can rely on it as
-// well.
+// TestingT is the subset of [testing.TB] used by the assertions in this
+// package. [*testing.T] satisfies it, and so can test doubles or other
+// testing packages that implement these methods, since it does not include
+// the private method of [testing.TB].
 // The methods in this interface must match the [testing.TB] interface.
 type TestingT interface {
 	Helper()
@@ -200,7 +201,17 @@ func AssertAggregationsEqual(t TestingT, expected, actual metricdata.Aggregation
 	return true
 }
 
-// AssertHasAttributes asserts that all Datapoints or HistogramDataPoints have all passed attrs.
+// AssertHasAttributes asserts that all data points contained in actual have all
+// passed attrs.
+//
+// When actual is a [metricdata.Exemplar], its FilteredAttributes are checked
+// instead. Exemplars nested inside a data point are not inspected.
+//
+// The supported types are the containers, data points, and exemplars listed in
+// [Datatypes]: metrics, scope metrics, resource metrics, gauges, sums,
+// histograms, exponential histograms, summaries, and their data points.
+// Types that carry no attributes, such as [metricdata.Extrema],
+// [metricdata.ExponentialBucket], and [metricdata.QuantileValue], always pass.
 func AssertHasAttributes[T Datatypes](t TestingT, actual T, attrs ...attribute.KeyValue) bool {
 	t.Helper()
 
