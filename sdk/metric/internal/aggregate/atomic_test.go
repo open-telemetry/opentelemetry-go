@@ -131,10 +131,18 @@ func TestCumulativeCounterLoadMultipleFractionalWriters(t *testing.T) {
 		adds    = 100_000
 	)
 	var counter cumulativeCounter[float64]
-	var wg sync.WaitGroup
+	// Every writer records once and then waits until the reader has loaded,
+	// so at least one load overlaps in-flight writers no matter how the
+	// goroutines are scheduled.
+	var started, wg sync.WaitGroup
+	started.Add(writers)
+	loaded := make(chan struct{})
 	for range writers {
 		wg.Go(func() {
-			for range adds {
+			counter.add(0.5)
+			started.Done()
+			<-loaded
+			for range adds - 1 {
 				counter.add(0.5)
 			}
 		})
@@ -145,7 +153,10 @@ func TestCumulativeCounterLoadMultipleFractionalWriters(t *testing.T) {
 		close(done)
 	}()
 
-	var loads int
+	started.Wait()
+	counter.load()
+	loads := 1
+	close(loaded)
 	for {
 		select {
 		case <-done:
@@ -278,13 +289,17 @@ func benchmarkCumulativeCounter[N int64 | float64](b *testing.B) {
 	b.Run("load", func(b *testing.B) {
 		var a cumulativeCounter[N]
 		a.add(2)
-		var v N
 		b.RunParallel(func(pb *testing.PB) {
+			// Each worker keeps its own result so workers do not race on a
+			// shared variable. A worker can get no iterations at all.
+			v, ran := N(0), false
 			for pb.Next() {
-				v = a.load()
+				v, ran = a.load(), true
+			}
+			if ran {
+				assert.Equal(b, N(2), v)
 			}
 		})
-		assert.Equal(b, N(2), v)
 	})
 	b.Run("add/load", func(b *testing.B) {
 		var a cumulativeCounter[N]
