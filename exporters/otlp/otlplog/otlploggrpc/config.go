@@ -61,18 +61,13 @@ var (
 		"OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
 		"OTEL_EXPORTER_OTLP_CERTIFICATE",
 	}
-	envTLSClient = []struct {
-		Certificate string
-		Key         string
-	}{
-		{
-			"OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",
-			"OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
-		},
-		{
-			"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
-			"OTEL_EXPORTER_OTLP_CLIENT_KEY",
-		},
+	envTLSClientCert = []string{
+		"OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",
+		"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+	}
+	envTLSClientKey = []string{
+		"OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
+		"OTEL_EXPORTER_OTLP_CLIENT_KEY",
 	}
 )
 
@@ -518,9 +513,15 @@ func convDuration(s string) (time.Duration, error) {
 // the OTLP TLS environment variables. This will load both the root CAs and
 // certificates used for mTLS.
 //
+// The client certificate and key are resolved independently: for each, the
+// signal-specific environment variable takes precedence over the generic one.
+// Setting only one of the pair is reported as an error through the OTel
+// ErrorHandler.
+//
 // If a configured filepath is invalid or does not point to a valid TLS file, an
 // error is passed to the OTel ErrorHandler and no TLS configuration is
-// provided.
+// provided. A lone client certificate or key is reported separately, so a valid
+// root CA configuration is still used.
 func loadEnvTLS[T *tls.Config]() resolver[T] {
 	return func(s setting[T]) setting[T] {
 		if s.Set {
@@ -530,23 +531,21 @@ func loadEnvTLS[T *tls.Config]() resolver[T] {
 
 		var rootCAs *x509.CertPool
 		var err error
-		for _, key := range envTLSCert {
-			if v := os.Getenv(key); v != "" {
-				rootCAs, err = loadCertPool(v)
-				break
-			}
+		if v := firstEnvValue(envTLSCert); v != "" {
+			rootCAs, err = loadCertPool(v)
 		}
 
 		var certs []tls.Certificate
-		for _, pair := range envTLSClient {
-			cert := os.Getenv(pair.Certificate)
-			key := os.Getenv(pair.Key)
-			if cert != "" && key != "" {
-				var e error
-				certs, e = loadCertificates(cert, key)
-				err = errors.Join(err, e)
-				break
-			}
+		cert := firstEnvValue(envTLSClientCert)
+		key := firstEnvValue(envTLSClientKey)
+		if cert != "" && key != "" {
+			var e error
+			certs, e = loadCertificates(cert, key)
+			err = errors.Join(err, e)
+		} else if cert != "" || key != "" {
+			otel.Handle(errors.New(
+				"failed to load TLS client certificate: both certificate and key are required",
+			))
 		}
 
 		if err != nil {
@@ -593,6 +592,17 @@ func loadCertificates(certPath, keyPath string) ([]tls.Certificate, error) {
 		return nil, err
 	}
 	return []tls.Certificate{crt}, nil
+}
+
+// firstEnvValue returns the value of the first environment variable in keys
+// that is set to a non-empty value.
+func firstEnvValue(keys []string) string {
+	for _, key := range keys {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // compressorToCompression converts compressor to a Compression. Like the
