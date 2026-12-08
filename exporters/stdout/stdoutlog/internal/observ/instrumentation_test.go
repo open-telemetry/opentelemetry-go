@@ -188,16 +188,19 @@ func logExportedDuration(err error) metricdata.Metrics {
 
 func setup(tb testing.TB) (*Instrumentation, func() metricdata.ScopeMetrics) {
 	tb.Helper()
-	tb.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	original := otel.GetMeterProvider()
 	tb.Cleanup(func() {
 		otel.SetMeterProvider(original)
 	})
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	otel.SetMeterProvider(mp)
+
+	tb.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	inst, err := NewInstrumentation(ID)
 	require.NoError(tb, err)
