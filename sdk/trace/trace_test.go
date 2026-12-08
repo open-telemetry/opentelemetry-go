@@ -3384,6 +3384,7 @@ func BenchmarkTraceStart(b *testing.B) {
 }
 
 func TestSpanLinkCopiesAttributes(t *testing.T) {
+	ctx := t.Context()
 	newAttrs := func() []attribute.KeyValue {
 		return []attribute.KeyValue{
 			attribute.String("key", "before"),
@@ -3402,7 +3403,7 @@ func TestSpanLinkCopiesAttributes(t *testing.T) {
 			name:  "AddLink",
 			limit: -1,
 			record: func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span {
-				_, span := tr.Start(context.Background(), "test")
+				_, span := tr.Start(ctx, "test")
 				span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
 				return span
 			},
@@ -3413,7 +3414,7 @@ func TestSpanLinkCopiesAttributes(t *testing.T) {
 			limit: -1,
 			record: func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span {
 				_, span := tr.Start(
-					context.Background(), "test",
+					ctx, "test",
 					trace.WithLinks(trace.Link{SpanContext: sc, Attributes: attrs}),
 				)
 				return span
@@ -3424,7 +3425,7 @@ func TestSpanLinkCopiesAttributes(t *testing.T) {
 			name:  "AttributePerLinkCountLimit",
 			limit: 1,
 			record: func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span {
-				_, span := tr.Start(context.Background(), "test")
+				_, span := tr.Start(ctx, "test")
 				span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
 				return span
 			},
@@ -3485,7 +3486,7 @@ func TestAddLinkAllocations(t *testing.T) {
 			AttributePerLinkCountLimit: 0,
 			LinkCountLimit:             1,
 		}))
-		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
 		if allocs := testing.AllocsPerRun(100, func() {
 			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
 		}); allocs != 0 {
@@ -3500,7 +3501,7 @@ func TestAddLinkAllocations(t *testing.T) {
 			AttributePerLinkCountLimit: -1,
 			LinkCountLimit:             0,
 		}))
-		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
 		if allocs := testing.AllocsPerRun(100, func() {
 			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
 		}); allocs != 0 {
@@ -3515,11 +3516,14 @@ func TestAddLinkAllocations(t *testing.T) {
 			AttributePerLinkCountLimit: -1,
 			LinkCountLimit:             0,
 		}))
-		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
 		if allocs := testing.AllocsPerRun(100, func() {
 			span.AddLink(trace.Link{SpanContext: sc, Attributes: normalized})
 		}); allocs != 0 {
-			t.Errorf("allocations per AddLink = %v, want 0 when LinkCountLimit drops the link before normalization", allocs)
+			t.Errorf(
+				"allocations per AddLink = %v, want 0 when LinkCountLimit drops the link before normalization",
+				allocs,
+			)
 		}
 	})
 
@@ -3533,11 +3537,14 @@ func TestAddLinkAllocations(t *testing.T) {
 			AttributePerLinkCountLimit: -1,
 			LinkCountLimit:             1,
 		}))
-		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
 		if allocs := testing.AllocsPerRun(100, func() {
 			span.AddLink(trace.Link{SpanContext: sc, Attributes: normalized})
 		}); allocs != baseline {
-			t.Errorf("allocations per AddLink = %v, want the %v normalization allocates without the extra copy", allocs, baseline)
+			t.Errorf(
+				"allocations per AddLink = %v, want the %v normalization allocates without the extra copy",
+				allocs, baseline,
+			)
 		}
 	})
 
@@ -3546,7 +3553,7 @@ func TestAddLinkAllocations(t *testing.T) {
 			AttributePerLinkCountLimit: -1,
 			LinkCountLimit:             1,
 		}))
-		_, span := tp.Tracer("test").Start(context.Background(), "test")
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
 		if allocs := testing.AllocsPerRun(100, func() {
 			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
 		}); allocs != 1 {
