@@ -13,9 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -29,12 +27,7 @@ type readerTestSuite struct {
 }
 
 func (ts *readerTestSuite) SetupSuite() {
-	originalLogger := global.GetLogger()
-	ts.T().Cleanup(func() {
-		global.SetLogger(originalLogger)
-	})
-
-	otel.SetLogger(testr.New(ts.T()))
+	setLogger(ts.T(), testr.New(ts.T()))
 }
 
 func (ts *readerTestSuite) TearDownTest() {
