@@ -114,6 +114,9 @@ func filterMetrics(
 		metrics[j], metrics[i] = metrics[i], metrics[j]
 		j++
 	}
+	if storage == filterSharedData {
+		clear(metrics[j:])
+	}
 	return metrics[:j]
 }
 
