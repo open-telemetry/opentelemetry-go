@@ -790,13 +790,17 @@ var dropSpanMetricsView = sdkmetric.NewView(
 
 func TestBatchSpanProcessorMetricsDisabled(t *testing.T) {
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
-	tp := basicTracerProvider(t)
+
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+
 	reader := sdkmetric.NewManualReader()
 	meterProvider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(reader),
 		sdkmetric.WithView(dropSpanMetricsView),
 	)
 	otel.SetMeterProvider(meterProvider)
+	tp := basicTracerProvider(t)
 	me := newBlockingExporter()
 	t.Cleanup(func() {
 		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
@@ -834,14 +838,20 @@ func TestBatchSpanProcessorMetrics(t *testing.T) {
 	// Reset for deterministic component ID.
 	processorIDCounter.Store(componentID)
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-	tp := basicTracerProvider(t)
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into meterProvider.
 	reader := sdkmetric.NewManualReader()
 	meterProvider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(reader),
 		sdkmetric.WithView(dropSpanMetricsView),
 	)
 	otel.SetMeterProvider(meterProvider)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	tp := basicTracerProvider(t)
 	me := newBlockingExporter()
 	t.Cleanup(func() {
 		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
@@ -881,14 +891,20 @@ func TestBatchSpanProcessorBlockingMetrics(t *testing.T) {
 	// Reset for deterministic component ID.
 	processorIDCounter.Store(componentID)
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-	tp := basicTracerProvider(t)
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into meterProvider.
 	reader := sdkmetric.NewManualReader()
 	meterProvider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(reader),
 		sdkmetric.WithView(dropSpanMetricsView),
 	)
 	otel.SetMeterProvider(meterProvider)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	tp := basicTracerProvider(t)
 	me := newBlockingExporter()
 	t.Cleanup(func() {
 		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
@@ -1038,6 +1054,7 @@ func assertObsScopeMetrics(
 		},
 		Metrics: wantMetrics,
 	}
+	require.Len(t, gotResourceMetrics.ScopeMetrics, 1)
 	metricdatatest.AssertEqual(t, wantScopeMetric, gotResourceMetrics.ScopeMetrics[0], metricdatatest.IgnoreTimestamp())
 }
 

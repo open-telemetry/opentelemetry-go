@@ -6,6 +6,7 @@ package aggregate
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"math/rand"
 	"sync"
@@ -17,7 +18,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/sdk/internal/x"
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -29,12 +29,20 @@ func (h *noErrorHandler) Handle(e error) {
 	require.NoError(h.t, e)
 }
 
-func withHandler(t *testing.T) func() {
+var initErrorHandlerOnce sync.Once
+
+func setErrorHandler(t testing.TB, eh otel.ErrorHandler) {
 	t.Helper()
-	h := &noErrorHandler{t: t}
-	original := global.GetErrorHandler()
-	global.SetErrorHandler(h)
-	return func() { global.SetErrorHandler(original) }
+	orig := otel.GetErrorHandler()
+	initErrorHandlerOnce.Do(func() {
+		// Bind the initial ErrDelegator to a stateless logger so restoring orig
+		// does not leave it delegating to a test-scoped ErrorHandler.
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+			log.Print(err)
+		}))
+	})
+	otel.SetErrorHandler(eh)
+	t.Cleanup(func() { otel.SetErrorHandler(orig) })
 }
 
 func TestExpoHistogramDataPointRecord(t *testing.T) {
@@ -112,8 +120,7 @@ func testExpoHistogramDataPointRecord[N int64 | float64](t *testing.T) {
 	}
 	for _, tt := range testCases {
 		t.Run(fmt.Sprint(tt.values), func(t *testing.T) {
-			restore := withHandler(t)
-			defer restore()
+			setErrorHandler(t, &noErrorHandler{t: t})
 
 			dp := newExpoHistogramDataPoint[N](alice, tt.maxSize, 20, false, false, nil, y2kPlus(0))
 			for _, v := range tt.values {
@@ -154,8 +161,7 @@ func testExpoHistogramMinMaxSumInt64(t *testing.T) {
 
 	for _, tt := range testCases {
 		t.Run(fmt.Sprint(tt.values), func(t *testing.T) {
-			restore := withHandler(t)
-			defer restore()
+			setErrorHandler(t, &noErrorHandler{t: t})
 
 			measure, collect := newCumulativeExpoHistogram[int64](4, 20, false, false, 0, dropExemplars[int64])
 			for _, v := range tt.values {
@@ -205,8 +211,7 @@ func testExpoHistogramMinMaxSumFloat64(t *testing.T) {
 
 	for _, tt := range testCases {
 		t.Run(fmt.Sprint(tt.values), func(t *testing.T) {
-			restore := withHandler(t)
-			defer restore()
+			setErrorHandler(t, &noErrorHandler{t: t})
 
 			measure, collect := newCumulativeExpoHistogram[float64](4, 20, false, false, 0, dropExemplars[float64])
 			for _, v := range tt.values {
@@ -292,8 +297,7 @@ func testExpoHistogramDataPointRecordFloat64(t *testing.T) {
 	}
 	for _, tt := range testCases {
 		t.Run(fmt.Sprint(tt.values), func(t *testing.T) {
-			restore := withHandler(t)
-			defer restore()
+			setErrorHandler(t, &noErrorHandler{t: t})
 
 			dp := newExpoHistogramDataPoint[float64](alice, tt.maxSize, 20, false, false, nil, y2kPlus(0))
 			for _, v := range tt.values {
@@ -1424,11 +1428,7 @@ func testExpoHistConcurrentSafeEdgeCases[N int64 | float64](temporality metricda
 		t.Run("MaxSize2ConcurrentCollectAndUnderflow", func(t *testing.T) {
 			for _, maxSize := range []int32{1, 2} {
 				t.Run(fmt.Sprintf("maxSize=%d", maxSize), func(t *testing.T) {
-					original := global.GetErrorHandler()
-					global.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
-					t.Cleanup(func() {
-						global.SetErrorHandler(original)
-					})
+					setErrorHandler(t, otel.ErrorHandlerFunc(func(error) {}))
 
 					meas, comp := Builder[N]{
 						Temporality:      temporality,
@@ -1472,13 +1472,9 @@ func testExpoHistConcurrentSafeEdgeCases[N int64 | float64](temporality metricda
 
 func TestExpoHistogramRecordUnderflow(t *testing.T) {
 	var errs []error
-	original := global.GetErrorHandler()
-	global.SetErrorHandler(otel.ErrorHandlerFunc(func(e error) {
+	setErrorHandler(t, otel.ErrorHandlerFunc(func(e error) {
 		errs = append(errs, e)
 	}))
-	t.Cleanup(func() {
-		global.SetErrorHandler(original)
-	})
 
 	dp := newExpoHistogramDataPoint[float64](attribute.NewSet(), 1, 20, false, false, nil, y2kPlus(0))
 	// Force scale to a low value
@@ -1580,13 +1576,9 @@ func TestExpoHistogramUnderflow(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var errs []error
-			original := global.GetErrorHandler()
-			global.SetErrorHandler(otel.ErrorHandlerFunc(func(e error) {
+			setErrorHandler(t, otel.ErrorHandlerFunc(func(e error) {
 				errs = append(errs, e)
 			}))
-			t.Cleanup(func() {
-				global.SetErrorHandler(original)
-			})
 
 			tt.run(t, t.Context())
 
