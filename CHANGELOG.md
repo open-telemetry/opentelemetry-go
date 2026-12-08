@@ -33,6 +33,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Do not detect numbers in systemd unit names as container IDs with `WithContainerID` in `go.opentelemetry.io/otel/sdk/resource`. (#9628)
   Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
+- Return an error wrapping `resource.ErrPartialResource` from `fromEnv.Detect` and `resource.New` when `WithFromEnv` parses an `OTEL_RESOURCE_ATTRIBUTES` entry with an empty key in `go.opentelemetry.io/otel/sdk/resource`. (#9766)
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
