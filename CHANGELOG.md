@@ -33,7 +33,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Do not detect numbers in systemd unit names as container IDs with `WithContainerID` in `go.opentelemetry.io/otel/sdk/resource`. (#9628)
   Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
-- Fix `End` of spans from `go.opentelemetry.io/otel/sdk/trace` deadlocking when the recovered panic value's `Error` or `String` method calls a method of the same span, and exporting the span twice when `End` is called concurrently while `runtime/trace` is enabled.
+- Fix `End` of spans from `go.opentelemetry.io/otel/sdk/trace` deadlocking when the recovered panic value's `Error` or `String` method calls a method of the same span, and exporting the span twice when `End` is called concurrently while `runtime/trace` is enabled. (#9763)
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
