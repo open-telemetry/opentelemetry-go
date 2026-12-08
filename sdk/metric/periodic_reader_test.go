@@ -21,7 +21,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -381,11 +380,8 @@ func TestPeriodicReaderRun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Register an error handler to validate export errors are passed to
 		// otel.Handle.
-		defer func(orig otel.ErrorHandler) {
-			otel.SetErrorHandler(orig)
-		}(otel.GetErrorHandler())
 		eh := newChErrorHandler()
-		otel.SetErrorHandler(eh)
+		setErrorHandler(t, eh)
 
 		exp := &fnExporter{
 			exportFunc: func(_ context.Context, m *metricdata.ResourceMetrics) error {
@@ -908,15 +904,12 @@ func TestPeriodicReaderCollect(t *testing.T) {
 func TestPeriodicReaderInstrumentation(t *testing.T) {
 	// Set up a global MeterProvider to collect the instrumentation metrics.
 	// The PeriodicReader's instrumentation emits metrics to the global MeterProvider.
-	orig := otel.GetMeterProvider()
-	t.Cleanup(func() { otel.SetMeterProvider(orig) })
-
 	// Create ManualReader before enabling observability so it does not
 	// record its own collection metrics into instrumentationMP.
 	instrumentationReader := NewManualReader()
 	instrumentationMP := NewMeterProvider(WithReader(instrumentationReader))
-	otel.SetMeterProvider(instrumentationMP)
 	t.Cleanup(func() { _ = instrumentationMP.Shutdown(t.Context()) })
+	setMeterProvider(t, instrumentationMP)
 
 	// Enable SDK observability.
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
@@ -994,19 +987,14 @@ func TestPeriodicReaderInstrumentationError(t *testing.T) {
 	// Enable SDK observability.
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
+	// Create an error handler to capture the error from otel.Handle().
+	eh := newChErrorHandler()
+	setErrorHandler(t, eh)
+
 	// Set up a MeterProvider that returns errors when creating instruments.
 	// This simulates the error path in NewPeriodicReader where observ.NewInstrumentation fails.
-	orig := otel.GetMeterProvider()
-	t.Cleanup(func() { otel.SetErrorHandler(otel.GetErrorHandler()) })
-	t.Cleanup(func() { otel.SetMeterProvider(orig) })
-
-	// Create an error handler to capture the error from otel.Handle()
-	eh := newChErrorHandler()
-	otel.SetErrorHandler(eh)
-
-	// Set up a MeterProvider that returns errors
 	mp := &errMeterProvider{err: assert.AnError}
-	otel.SetMeterProvider(mp)
+	setMeterProvider(t, mp)
 
 	// Create a periodic reader - this should trigger the error path
 	exp := &fnExporter{}
@@ -1187,33 +1175,20 @@ func createMetricDataTestProducer() testSDKProducer {
 
 func BenchmarkPeriodicReaderInstrumentation(b *testing.B) {
 	run := func(b *testing.B, withInstrumentationMP bool) {
-		// Save and restore the original global meter provider
-		orig := otel.GetMeterProvider()
-		defer otel.SetMeterProvider(orig)
-
 		// Suppress internal logging messages for cleaner benchmark output
-		global.SetLogger(logr.Discard())
-		b.Cleanup(func() {
-			// Logger will be reset by test cleanup naturally
-		})
+		setLogger(b, logr.Discard())
 
 		// Suppress error handler messages for cleaner benchmark output
-		origErrorHandler := otel.GetErrorHandler()
-		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
-		b.Cleanup(func() {
-			otel.SetErrorHandler(origErrorHandler)
-		})
+		setErrorHandler(b, otel.ErrorHandlerFunc(func(error) {}))
 
 		if withInstrumentationMP {
-			// Set up a meter provider for instrumentation to use
+			// Set up and register a meter provider for instrumentation to use.
 			instrumentationReader := NewManualReader()
 			instrumentationMP := NewMeterProvider(WithReader(instrumentationReader))
-			otel.SetMeterProvider(instrumentationMP)
-
-			// Clean up the instrumentation meter provider
 			b.Cleanup(func() {
 				_ = instrumentationMP.Shutdown(b.Context())
 			})
+			setMeterProvider(b, instrumentationMP)
 		}
 
 		var exportCallCount int64
@@ -1636,12 +1611,11 @@ func TestNewPeriodicReaderInstRace(t *testing.T) {
 	var initHandled atomic.Bool
 	firstCollect := make(chan struct{})
 	var once sync.Once
-	origErrorHandler := otel.GetErrorHandler()
 
 	// Collect has been set up to return a registration error when it runs. We intentionally
 	// trigger an initialization error, however. We expect that all registration errors (i.e.
 	// all runs of collect) to appear after initialization was attempted.
-	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+	setErrorHandler(t, otel.ErrorHandlerFunc(func(err error) {
 		switch {
 		case errors.Is(err, ErrReaderNotRegistered):
 			// Count number of collects and signal to our dummy meter provider to allow
@@ -1656,17 +1630,14 @@ func TestNewPeriodicReaderInstRace(t *testing.T) {
 			}
 		}
 	}))
-	t.Cleanup(func() { otel.SetErrorHandler(origErrorHandler) })
 
-	origMP := otel.GetMeterProvider()
-	otel.SetMeterProvider(&blockingErrMeterProvider{err: errInit, wait: func() {
+	setMeterProvider(t, &blockingErrMeterProvider{err: errInit, wait: func() {
 		// Doing this pauses initialization for a while so we can let some collect iterations run
 		select {
 		case <-firstCollect:
 		case <-time.After(20 * time.Millisecond):
 		}
 	}})
-	t.Cleanup(func() { otel.SetMeterProvider(origMP) })
 
 	r := NewPeriodicReader(new(fnExporter), WithInterval(time.Millisecond))
 	require.NoError(t, r.Shutdown(t.Context()))
