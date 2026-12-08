@@ -203,6 +203,47 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		}
 	})
 
+	t.Run("colliding_repaired_keys", func(t *testing.T) {
+		// "tag\uFFFD" and "tag\xff" both repair to "tag\uFFFD". Duplicate
+		// label names invalidate the descriptor, so the values have to merge
+		// the same way sanitized collisions do.
+		attrs := attribute.NewSet(
+			attribute.String("tag\uFFFD", "A"),
+			attribute.String("tag\xff", "Z"),
+		)
+
+		keys, values, err := getAttrs(attrs, otlptranslator.LabelNamer{UTF8Allowed: true})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"tag\uFFFD"}, keys)
+		assert.Equal(t, []string{"A;Z"}, values)
+
+		ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{UTF8Allowed: true}}
+		kv, err := appendScopeAttrs(keyVals{
+			keys: []string{scopeNameLabel},
+			vals: []string{"my-scope"},
+		}, attrs, ln)
+		require.NoError(t, err)
+		assert.Equal(t, []string{scopeNameLabel, "otel_scope_tag\uFFFD"}, kv.keys)
+		assert.Equal(t, []string{"my-scope", "A;Z"}, kv.vals)
+	})
+
+	t.Run("colliding_repaired_keys_map_fallback", func(t *testing.T) {
+		kvs := make([]attribute.KeyValue, 0, maxLinearScanAttrs+3)
+		for i := range maxLinearScanAttrs {
+			kvs = append(kvs, attribute.String(fmt.Sprintf("attr_%03d", i), fmt.Sprintf("v%d", i)))
+		}
+		kvs = append(kvs,
+			attribute.String("z\uFFFD", "A"),
+			attribute.String("z\xff", "Z"),
+		)
+
+		keys, values, err := getAttrs(attribute.NewSet(kvs...), otlptranslator.LabelNamer{UTF8Allowed: true})
+		require.NoError(t, err)
+		require.Len(t, keys, maxLinearScanAttrs+1)
+		assert.Equal(t, "z\uFFFD", keys[len(keys)-1])
+		assert.Equal(t, "A;Z", values[len(values)-1])
+	})
+
 	t.Run("exemplar_labels", func(t *testing.T) {
 		labels, err := attributesToLabels([]attribute.KeyValue{
 			attribute.String("user.agent", invalid),

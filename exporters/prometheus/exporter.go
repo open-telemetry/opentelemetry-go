@@ -45,6 +45,9 @@ const (
 	// label collision detection uses a linear slice scan before falling back to
 	// a key-to-index map.
 	maxLinearScanAttrs = 64
+
+	// replacementChar replaces invalid UTF-8 in label names and values.
+	replacementChar = "\uFFFD"
 )
 
 var metricsPool = sync.Pool{
@@ -118,7 +121,56 @@ func validUTF8(s string) string {
 	if utf8.ValidString(s) {
 		return s
 	}
-	return strings.ToValidUTF8(s, "�")
+	return strings.ToValidUTF8(s, replacementChar)
+}
+
+// mergeRepairedDups joins the values of the entries from startIdx onward that
+// share a key with ";", keeping the first position of each key and dropping the
+// duplicates.
+//
+// Replacing invalid UTF-8 can map distinct attribute keys onto a single label
+// name, and duplicate label names invalidate the descriptor. This mirrors how
+// the sanitizing paths merge keys that collide after sanitization: the values
+// stay in the lexicographical order of the original keys.
+func mergeRepairedDups(keys, vals []string, startIdx int) ([]string, []string) {
+	var (
+		dups   map[int][]string
+		keyIdx map[string]int
+	)
+	if len(keys)-startIdx > maxLinearScanAttrs {
+		keyIdx = make(map[string]int, len(keys)-startIdx)
+	}
+	out := startIdx
+	for i := startIdx; i < len(keys); i++ {
+		idx := -1
+		if keyIdx != nil {
+			if j, ok := keyIdx[keys[i]]; ok {
+				idx = j
+			}
+		} else if relIdx := slices.Index(keys[startIdx:out], keys[i]); relIdx >= 0 {
+			idx = startIdx + relIdx
+		}
+		if idx >= 0 {
+			if dups == nil {
+				dups = make(map[int][]string)
+			}
+			if existing, ok := dups[idx]; ok {
+				dups[idx] = append(existing, vals[i])
+			} else {
+				dups[idx] = []string{vals[idx], vals[i]}
+			}
+			continue
+		}
+		if keyIdx != nil {
+			keyIdx[keys[i]] = out
+		}
+		keys[out], vals[out] = keys[i], vals[i]
+		out++
+	}
+	for idx, v := range dups {
+		vals[idx] = strings.Join(v, ";")
+	}
+	return keys[:out], vals[:out]
 }
 
 // collector is used to implement prometheus.Collector.
@@ -783,10 +835,19 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 
 	if labelNamer.UTF8Allowed {
 		// Do not perform sanitization if prometheus supports UTF-8.
+		var repaired bool
 		for itr.Next() {
 			attr := itr.Attribute()
-			keys = append(keys, validUTF8(string(attr.Key)))
+			key := string(attr.Key)
+			if !utf8.ValidString(key) {
+				key = strings.ToValidUTF8(key, replacementChar)
+				repaired = true
+			}
+			keys = append(keys, key)
 			values = append(values, validUTF8(attr.Value.String()))
+		}
+		if repaired {
+			keys, values = mergeRepairedDups(keys, values, 0)
 		}
 	} else {
 		// It sanitizes invalid characters and handles duplicate keys
@@ -847,14 +908,23 @@ func appendScopeAttrs(kv keyVals, attrs attribute.Set, labelNamer labelNamer) (k
 	itr := attrs.Iter()
 
 	if labelNamer.UTF8Allowed {
+		startIdx := len(kv.keys)
+		var repaired bool
 		for itr.Next() {
 			attr := itr.Attribute()
-			key := validUTF8(string(attr.Key))
+			key := string(attr.Key)
+			if !utf8.ValidString(key) {
+				key = strings.ToValidUTF8(key, replacementChar)
+				repaired = true
+			}
 			if isReservedScopeLabel(key) {
 				continue
 			}
 			kv.keys = append(kv.keys, scopeLabelPrefix+key)
 			kv.vals = append(kv.vals, validUTF8(attr.Value.String()))
+		}
+		if repaired {
+			kv.keys, kv.vals = mergeRepairedDups(kv.keys, kv.vals, startIdx)
 		}
 		return kv, nil
 	}
