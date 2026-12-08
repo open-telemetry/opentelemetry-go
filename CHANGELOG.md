@@ -17,6 +17,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Added
 
+- Add experimental `go.opentelemetry.io/otel/sdk/profile` module providing `ProfilerProvider`, `ManualReader`, `PeriodicReader`, and `go.opentelemetry.io/otel/sdk/profile/profiledata`. (#9545)
 - Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
