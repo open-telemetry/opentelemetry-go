@@ -225,17 +225,14 @@ func (l *logger) newRecord(ctx context.Context, r log.Record) Record {
 	return newRecord
 }
 
-// callOnError returns the result of f, a call to a method of err. If f panics
-// and err is a typed nil pointer, it returns an empty string. Other panics are
-// propagated.
+// callOnError returns the result of f, a call to a method of err. Only when
+// err is a typed nil pointer is a panic from f recovered, and then it returns
+// an empty string. Other panics are propagated.
 func callOnError(err error, f func() string) (s string) {
-	defer func() {
-		if r := recover(); r != nil {
-			if v := reflect.ValueOf(err); v.Kind() != reflect.Pointer || !v.IsNil() {
-				panic(r)
-			}
-		}
-	}()
+	if v := reflect.ValueOf(err); v.Kind() != reflect.Pointer || !v.IsNil() {
+		return f()
+	}
+	defer func() { _ = recover() }()
 	return f()
 }
 
