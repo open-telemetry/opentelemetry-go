@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strconv"
 	"testing"
 	"time"
@@ -627,6 +629,117 @@ func TestNewRecordAddsExceptionAttrs(t *testing.T) {
 			return true
 		})
 	})
+}
+
+type ptrRecvErr struct{ msg string }
+
+func (e *ptrRecvErr) Error() string { return e.msg }
+
+type ptrRecvErrType struct{ typ string }
+
+func (*ptrRecvErrType) Error() string       { return "boom" }
+func (e *ptrRecvErrType) ErrorType() string { return e.typ }
+
+type valueRecvErr struct{}
+
+func (valueRecvErr) Error() string { return "boom" }
+
+type nilSafeErr struct{}
+
+func (*nilSafeErr) Error() string { return "nil-safe" }
+
+type panicErr struct{}
+
+func (panicErr) Error() string { panic("boom") }
+
+type nilPanicErr struct{}
+
+func (nilPanicErr) Error() string { panic(nil) }
+
+func TestNewRecordTypedNilError(t *testing.T) {
+	const pkg = "*log."
+	testcases := []struct {
+		name string
+		err  error
+		want []attribute.KeyValue
+	}{
+		{
+			name: "pointer receiver Error",
+			err:  (*ptrRecvErr)(nil),
+			want: []attribute.KeyValue{exceptionTypeKey.String(pkg + "ptrRecvErr")},
+		},
+		{
+			name: "pointer receiver ErrorType",
+			err:  (*ptrRecvErrType)(nil),
+			want: []attribute.KeyValue{
+				exceptionMessageKey.String("boom"),
+				exceptionTypeKey.String(pkg + "ptrRecvErrType"),
+			},
+		},
+		{
+			name: "value receiver Error",
+			err:  (*valueRecvErr)(nil),
+			want: []attribute.KeyValue{exceptionTypeKey.String(pkg + "valueRecvErr")},
+		},
+		{
+			name: "nil-safe Error",
+			err:  (*nilSafeErr)(nil),
+			want: []attribute.KeyValue{
+				exceptionMessageKey.String("nil-safe"),
+				exceptionTypeKey.String(pkg + "nilSafeErr"),
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newLogger(NewLoggerProvider(), instrumentation.Scope{})
+			var r log.Record
+			r.SetErr(tc.err)
+
+			var got []attribute.KeyValue
+			require.NotPanics(t, func() {
+				rec := l.newRecord(t.Context(), r)
+				rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+					got = append(got, kv)
+					return true
+				})
+			})
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("other panics propagate", func(t *testing.T) {
+		l := newLogger(NewLoggerProvider(), instrumentation.Scope{})
+		var r log.Record
+		r.SetErr(panicErr{})
+		assert.PanicsWithValue(t, "boom", func() { l.newRecord(t.Context(), r) })
+	})
+}
+
+func TestNewRecordNilPanicPropagates(t *testing.T) {
+	// With GODEBUG=panicnil=1, recover returns nil for panic(nil), so a
+	// recover-based check cannot tell it apart from a normal return.
+	const env = "OTEL_TEST_NEW_RECORD_PANICNIL"
+	if os.Getenv(env) != "1" {
+		cmd := exec.CommandContext(
+			t.Context(),
+			os.Args[0],
+			"-test.run=^TestNewRecordNilPanicPropagates$",
+		)
+		cmd.Env = append(os.Environ(), env+"=1", "GODEBUG=panicnil=1")
+
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "subprocess output:\n%s", output)
+		return
+	}
+
+	l := newLogger(NewLoggerProvider(), instrumentation.Scope{})
+	for _, err := range []error{nilPanicErr{}, &nilPanicErr{}} {
+		var r log.Record
+		r.SetErr(err)
+		assert.Panics(t, func() { l.newRecord(t.Context(), r) })
+	}
 }
 
 func TestErrorType(t *testing.T) {
