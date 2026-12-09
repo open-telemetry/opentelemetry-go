@@ -20,7 +20,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Add `go.opentelemetry.io/otel/sdk/processcontext` package implementing the SDK publishing side of
   the process context mechanism (OTEP 4719). A `Publisher` serializes resource attributes into a
   protobuf payload in a named memory-mapped region (`OTEL_CTX`) that external readers such as eBPF
-  profilers can discover via `/proc/<pid>/maps`. Linux only. (#8731)
+  profilers can discover via `/proc/<pid>/maps`. Linux only. (#9777)
 - Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
