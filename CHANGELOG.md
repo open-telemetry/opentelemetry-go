@@ -34,7 +34,7 @@ with further details in the [versioning policy](VERSIONING.md).
   Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
 - Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
-- Warn about and ignore an unsupported `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` value in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, and interpret these variables case-insensitively in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#XXXX)
+- Warn about and ignore an unsupported `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` value in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, and interpret these variables case-insensitively in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9769)
   Previously, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp` used `http/protobuf` for an unsupported value, so a misspelled `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` overrode a valid `OTEL_EXPORTER_OTLP_PROTOCOL`.
 
 <!-- markdownlint-capture -->
