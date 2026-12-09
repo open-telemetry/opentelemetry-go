@@ -586,7 +586,7 @@ func TestNewPublisherErrors(t *testing.T) {
 		},
 		{
 			name: "spill allocation fails",
-			res:  func(t *testing.T) *resource.Resource { return spillResource(t) },
+			res:  spillResource,
 			setup: func(t *testing.T) {
 				orig := mmapFunc
 				calls := 0
@@ -611,7 +611,7 @@ func TestNewPublisherErrors(t *testing.T) {
 		},
 		{
 			name:    "not discoverable with spill",
-			res:     func(t *testing.T) *resource.Resource { return spillResource(t) },
+			res:     spillResource,
 			setup:   func(t *testing.T) { noMemfd(t); prctlFails(t) },
 			wantErr: "not discoverable",
 		},
