@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
 
 	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
@@ -25,9 +24,11 @@ import (
 
 // Exporter is a OpenTelemetry metric Exporter using gRPC.
 type Exporter struct {
-	// Ensure synchronous access to the client across all functionality.
-	clientMu sync.Mutex
-	client   interface {
+	// clientSem is a one-slot semaphore that ensures synchronous access to the
+	// client across all functionality. Unlike a mutex, Shutdown can stop
+	// waiting for it when its context is done.
+	clientSem chan struct{}
+	client    interface {
 		uploadMetrics(context.Context, *metricpb.ResourceMetrics) (codes.Code, error)
 		Shutdown(context.Context) error
 	}
@@ -77,9 +78,10 @@ func newExporter(c *client, cfg oconf.Config) (*Exporter, error) {
 
 	stopCtx, stopFunc := context.WithCancel(context.Background())
 	return &Exporter{
-		client:   c,
-		stopCtx:  stopCtx,
-		stopFunc: stopFunc,
+		clientSem: make(chan struct{}, 1),
+		client:    c,
+		stopCtx:   stopCtx,
+		stopFunc:  stopFunc,
 
 		shutdownDone: make(chan struct{}),
 
@@ -117,7 +119,7 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 	defer func() { op.End(upErr, code) }()
 
 	// Best effort upload of transformable metrics.
-	e.clientMu.Lock()
+	e.clientSem <- struct{}{}
 	if e.stopCtx.Err() != nil {
 		// Shutdown is done or its context expired and it canceled stopCtx. Report
 		// that, not the cancellation Shutdown used to stop an earlier export.
@@ -127,7 +129,7 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 		code, upErr = e.client.uploadMetrics(uploadCtx, otlpRm)
 		release()
 	}
-	e.clientMu.Unlock()
+	<-e.clientSem
 
 	if upErr != nil {
 		if err == nil {
@@ -196,25 +198,20 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 		}
 	}
 	defer close(e.shutdownDone)
-	// Release stopCtx.
+	// Free stopCtx when no context-triggered cancellation happened.
 	defer e.stopFunc()
 
-	acquired := make(chan struct{})
-	go func() {
-		e.clientMu.Lock()
-		close(acquired)
-	}()
-
 	select {
-	case <-acquired:
+	case e.clientSem <- struct{}{}:
 	case <-ctx.Done():
 		e.stopFunc()
-		// The client cannot be released until the canceled export returns.
-		<-acquired
+		// The client cannot be released until the canceled export returns
+		// and gives up the semaphore.
+		e.clientSem <- struct{}{}
 	}
 	client := e.client
 	e.client = shutdownClient{}
-	e.clientMu.Unlock()
+	<-e.clientSem
 	return client.Shutdown(ctx)
 }
 
