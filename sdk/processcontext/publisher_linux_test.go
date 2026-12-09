@@ -58,23 +58,6 @@ func TestNewPublisher(t *testing.T) {
 	assert.NoError(t, pub.Shutdown(t.Context()))
 }
 
-func TestNewPublisherPayloadTooLarge(t *testing.T) {
-	attrs := make([]attribute.KeyValue, 0, 2000)
-	for i := range 2000 {
-		attrs = append(attrs, attribute.String(
-			fmt.Sprintf("key.%04d.padding.padding.padding", i),
-			strings.Repeat("value", 15),
-		))
-	}
-	r := makeResource(t, attrs...)
-	payload, encErr := encodeProcessContext(r)
-	require.NoError(t, encErr)
-	require.Greater(t, len(payload), MaxPayloadSize,
-		"encoded payload must exceed MaxPayloadSize; increase attribute count if this fails")
-	_, err := NewPublisher(r)
-	assert.Error(t, err)
-}
-
 func TestPublisherMappingDiscoverable(t *testing.T) {
 	r := makeResource(t, attribute.String("service.name", "discoverable"))
 	pub, err := NewPublisher(r)
@@ -168,29 +151,6 @@ func TestPublisherUpdate(t *testing.T) {
 	sz := binary.NativeEndian.Uint32(pub.impl.headerMem[offPayloadSz:])
 	assert.Equal(t, uint32(len(expected)), sz)
 	assert.Equal(t, expected, readPayload(pub.impl))
-}
-
-func TestPublisherUpdatePayloadTooLarge(t *testing.T) {
-	r := makeResource(t, attribute.String("k", "v"))
-	pub, err := NewPublisher(r)
-	require.NoError(t, err)
-	defer pub.Shutdown(t.Context()) //nolint:errcheck
-
-	attrs := make([]attribute.KeyValue, 0, 2000)
-	for i := range 2000 {
-		attrs = append(attrs, attribute.String(
-			fmt.Sprintf("key.%04d.padding.padding.padding", i),
-			strings.Repeat("value", 15),
-		))
-	}
-	r2 := makeResource(t, attrs...)
-	payload, encErr := encodeProcessContext(r2)
-	require.NoError(t, encErr)
-	require.Greater(t, len(payload), MaxPayloadSize,
-		"encoded payload must exceed MaxPayloadSize; increase attribute count if this fails")
-
-	err = pub.Update(r2)
-	assert.Error(t, err)
 }
 
 func TestPublisherTimestampStrictlyIncreasing(t *testing.T) {
@@ -301,7 +261,6 @@ func TestAtomicStore64(t *testing.T) {
 	got := binary.NativeEndian.Uint64(mem[16:])
 	assert.Equal(t, uint64(0xDEADBEEFCAFEBABE), got)
 }
-
 
 type noopOption struct{ applied bool }
 
@@ -435,17 +394,31 @@ func TestUpdateSpillAllocFails(t *testing.T) {
 	assert.Contains(t, updateErr.Error(), "spill")
 }
 
-// TestNameVMASuccess exercises the success return path in nameVMA (line 238)
-// by injecting a prctl implementation that always reports success.
-func TestNameVMASuccess(t *testing.T) {
-	orig := syscall6Func
-	syscall6Func = func(_, _, _, _, _, _, _ uintptr) (uintptr, uintptr, unix.Errno) {
-		return 0, 0, 0 // success
+func TestNameVMA(t *testing.T) {
+	tests := []struct {
+		name    string
+		errno   unix.Errno
+		wantErr error
+	}{
+		{name: "success"},
+		{name: "error", errno: unix.EINVAL, wantErr: unix.EINVAL},
 	}
-	defer func() { syscall6Func = orig }()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			orig := syscall6Func
+			syscall6Func = func(_, _, _, _, _, _, _ uintptr) (uintptr, uintptr, unix.Errno) {
+				return 0, 0, tt.errno
+			}
+			defer func() { syscall6Func = orig }()
 
-	mem := make([]byte, pageAlign(1))
-	assert.NoError(t, nameVMA(mem))
+			err := nameVMA(make([]byte, pageAlign(1)))
+			if tt.wantErr == nil {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, tt.wantErr)
+		})
+	}
 }
 
 // TestMonotonicNsFallbackToMonotonic exercises the CLOCK_MONOTONIC fallback
@@ -506,4 +479,157 @@ func TestNewPublisherSecondActiveFails(t *testing.T) {
 	pub2, err := NewPublisher(r)
 	require.NoError(t, err)
 	require.NoError(t, pub2.Shutdown(t.Context()))
+}
+
+// bigResource returns a resource whose encoded payload exceeds the inline area
+// of the header page. Larger n yields a larger payload.
+func bigResource(t *testing.T, n int) *resource.Resource {
+	t.Helper()
+	attrs := make([]attribute.KeyValue, 0, n)
+	for i := range n {
+		attrs = append(attrs, attribute.String(
+			fmt.Sprintf("key.%04d.padding.padding", i),
+			strings.Repeat("v", 10),
+		))
+	}
+	return makeResource(t, attrs...)
+}
+
+// tooLargeResource returns a resource whose payload exceeds MaxPayloadSize.
+func tooLargeResource(t *testing.T) *resource.Resource {
+	t.Helper()
+	attrs := make([]attribute.KeyValue, 0, 2000)
+	for i := range 2000 {
+		attrs = append(attrs, attribute.String(
+			fmt.Sprintf("key.%04d.padding.padding.padding", i),
+			strings.Repeat("value", 15),
+		))
+	}
+	r := makeResource(t, attrs...)
+	payload, err := encodeProcessContext(r)
+	require.NoError(t, err)
+	require.Greater(t, len(payload), MaxPayloadSize)
+	return r
+}
+
+// invalidResource cannot be protobuf-encoded: it holds invalid UTF-8.
+func invalidResource() *resource.Resource {
+	return resource.NewSchemaless(attribute.String("k", "\xff\xfe"))
+}
+
+func TestNewPublisherErrors(t *testing.T) {
+	noMemfd := func(t *testing.T) {
+		orig := memfdCreateFunc
+		memfdCreateFunc = func(_ string, _ int) (int, error) { return -1, unix.ENOSYS }
+		t.Cleanup(func() { memfdCreateFunc = orig })
+	}
+	prctlFails := func(t *testing.T) {
+		orig := syscall6Func
+		syscall6Func = func(_, _, _, _, _, _, _ uintptr) (uintptr, uintptr, unix.Errno) {
+			return 0, 0, unix.EINVAL
+		}
+		t.Cleanup(func() { syscall6Func = orig })
+	}
+
+	tests := []struct {
+		name    string
+		res     func(t *testing.T) *resource.Resource
+		setup   func(t *testing.T)
+		wantErr string
+	}{
+		{
+			name:    "payload too large",
+			res:     tooLargeResource,
+			wantErr: "MaxPayloadSize",
+		},
+		{
+			name:    "encode error",
+			res:     func(*testing.T) *resource.Resource { return invalidResource() },
+			wantErr: "UTF-8",
+		},
+		{
+			name: "spill allocation fails",
+			res:  func(t *testing.T) *resource.Resource { return bigResource(t, 500) },
+			setup: func(t *testing.T) {
+				orig := mmapFunc
+				calls := 0
+				mmapFunc = func(fd int, off int64, length, prot, flags int) ([]byte, error) {
+					calls++
+					if calls > 1 {
+						return nil, unix.ENOMEM
+					}
+					return orig(fd, off, length, prot, flags)
+				}
+				t.Cleanup(func() { mmapFunc = orig })
+			},
+			wantErr: "spill",
+		},
+		{
+			name: "not discoverable",
+			res: func(t *testing.T) *resource.Resource {
+				return makeResource(t, attribute.String("k", "v"))
+			},
+			setup:   func(t *testing.T) { noMemfd(t); prctlFails(t) },
+			wantErr: "not discoverable",
+		},
+		{
+			name:    "not discoverable with spill",
+			res:     func(t *testing.T) *resource.Resource { return bigResource(t, 500) },
+			setup:   func(t *testing.T) { noMemfd(t); prctlFails(t) },
+			wantErr: "not discoverable",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := tt.res(t)
+			if tt.setup != nil {
+				tt.setup(t)
+			}
+			_, err := NewPublisher(r)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.False(t, mappingInMaps(), "no mapping may remain after failure")
+
+			assert.False(t, active.Load(), "failed construction must release the active slot")
+		})
+	}
+}
+
+func TestPublisherUpdateErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		res  func(t *testing.T) *resource.Resource
+	}{
+		{name: "payload too large", res: tooLargeResource},
+		{name: "encode error", res: func(*testing.T) *resource.Resource { return invalidResource() }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pub, err := NewPublisher(makeResource(t, attribute.String("k", "v")))
+			require.NoError(t, err)
+			defer pub.Shutdown(t.Context()) //nolint:errcheck
+
+			assert.Error(t, pub.Update(tt.res(t)))
+		})
+	}
+}
+
+// TestPublisherSpillGrowth verifies an initially spilled payload, then grows
+// it past the existing spill mapping so the old mapping is replaced.
+func TestPublisherSpillGrowth(t *testing.T) {
+	pub, err := NewPublisher(bigResource(t, 500))
+	require.NoError(t, err)
+	defer pub.Shutdown(t.Context()) //nolint:errcheck
+
+	require.NotNil(t, pub.impl.payloadMem, "large initial payload must use a separate mapping")
+	oldLen := len(pub.impl.payloadMem)
+
+	r2 := bigResource(t, 1000)
+	payload2, err := encodeProcessContext(r2)
+	require.NoError(t, err)
+	require.Greater(t, len(payload2), oldLen, "new payload must outgrow the spill mapping")
+
+	require.NoError(t, pub.Update(r2))
+	assert.GreaterOrEqual(t, len(pub.impl.payloadMem), len(payload2))
+	assert.Equal(t, payload2, readPayload(pub.impl))
 }
