@@ -6,18 +6,13 @@ package metric
 import (
 	"context"
 	"fmt"
-	"log"
-	"os"
 	"strings"
 	"testing"
 
-	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
-	"github.com/go-logr/stdr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	api "go.opentelemetry.io/otel/metric"
 	metricx "go.opentelemetry.io/otel/metric/x"
@@ -114,12 +109,9 @@ func TestBindWithFinishWarns(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var msgs []string
-			t.Cleanup(func(orig logr.Logger) func() {
-				otel.SetLogger(funcr.New(func(_, args string) {
-					msgs = append(msgs, args)
-				}, funcr.Options{Verbosity: 20}))
-				return func() { otel.SetLogger(orig) }
-			}(stdr.New(log.New(os.Stderr, "", log.LstdFlags|log.Lshortfile))))
+			setLogger(t, funcr.New(func(_, args string) {
+				msgs = append(msgs, args)
+			}, funcr.Options{Verbosity: 20}))
 
 			provider := NewMeterProvider(tc.options...)
 			t.Cleanup(func() { assert.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context()))) })
