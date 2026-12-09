@@ -812,70 +812,117 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 }
 
 func TestPeriodicReaderShutdownDuringExport(t *testing.T) {
-	var (
-		mu      sync.Mutex
-		handled []error
-	)
-	setErrorHandler(t, otel.ErrorHandlerFunc(func(err error) {
-		mu.Lock()
-		defer mu.Unlock()
-		handled = append(handled, err)
-	}))
+	synctest.Test(t, func(t *testing.T) {
+		eh := newChErrorHandler()
+		setErrorHandler(t, eh)
 
-	started := make(chan struct{})
-	var calls atomic.Int64
-	exp := &fnExporter{
-		exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
-			// Only the periodic export blocks. The export Shutdown performs
-			// to flush pending data returns right away.
-			if calls.Add(1) == 1 {
-				close(started)
-				<-ctx.Done()
-				return ctx.Err()
-			}
-			return nil
-		},
-	}
-	r := NewPeriodicReader(exp, WithInterval(time.Millisecond))
-	r.register(testSDKProducer{})
+		started := make(chan struct{})
+		var calls atomic.Int64
+		exp := &fnExporter{
+			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				// Only the periodic export blocks. The export Shutdown performs
+				// to flush pending data returns right away.
+				if calls.Add(1) == 1 {
+					close(started)
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			},
+		}
+		r := NewPeriodicReader(exp)
+		r.register(testSDKProducer{})
 
-	<-started
-	require.NoError(t, r.Shutdown(t.Context()))
+		<-started
+		require.NoError(t, r.Shutdown(t.Context()))
 
-	mu.Lock()
-	defer mu.Unlock()
-	assert.Empty(t, handled, "Shutdown canceling the periodic export is not an error")
+		select {
+		case err := <-eh.Err:
+			t.Errorf("Shutdown canceling the periodic export is not an error: %v", err)
+		default:
+		}
+	})
+}
+
+func TestPeriodicReaderShutdownDuringExportKeepsOtherErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		eh := newChErrorHandler()
+		setErrorHandler(t, eh)
+
+		started := make(chan struct{})
+		var calls atomic.Int64
+		exp := &fnExporter{
+			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				switch calls.Add(1) {
+				case 1:
+					// The first batch fails.
+					return assert.AnError
+				case 2:
+					// The second batch is canceled by Shutdown.
+					close(started)
+					<-ctx.Done()
+					return ctx.Err()
+				default:
+					return nil
+				}
+			},
+		}
+		// The external producer adds a second scope, so a collection is two batches.
+		r := NewPeriodicReader(exp, WithMaxExportBatchSize(1), WithProducer(testExternalProducer{}))
+		r.register(testSDKProducer{})
+
+		<-started
+		require.NoError(t, r.Shutdown(t.Context()))
+
+		select {
+		case err := <-eh.Err:
+			assert.ErrorIs(t, err, assert.AnError, "failed batch is still reported")
+		default:
+			t.Error("a failed batch joined with a canceled one was not reported")
+		}
+	})
 }
 
 func TestPeriodicReaderExportErrorHandled(t *testing.T) {
-	var (
-		mu      sync.Mutex
-		handled []error
-	)
-	setErrorHandler(t, otel.ErrorHandlerFunc(func(err error) {
-		mu.Lock()
-		defer mu.Unlock()
-		handled = append(handled, err)
-	}))
+	synctest.Test(t, func(t *testing.T) {
+		eh := newChErrorHandler()
+		setErrorHandler(t, eh)
 
-	exp := &fnExporter{
-		exportFunc: func(context.Context, *metricdata.ResourceMetrics) error {
-			return assert.AnError
-		},
+		exp := &fnExporter{
+			exportFunc: func(context.Context, *metricdata.ResourceMetrics) error {
+				return assert.AnError
+			},
+		}
+		r := NewPeriodicReader(exp)
+		r.register(testSDKProducer{})
+
+		// Blocking here lets synctest advance the virtual clock, firing the ticker.
+		assert.ErrorIs(t, <-eh.Err, assert.AnError, "genuine export errors are still reported")
+
+		// Stop the run goroutine so the synctest bubble can exit cleanly.
+		_ = r.Shutdown(t.Context())
+	})
+}
+
+func TestOnlyCanceled(t *testing.T) {
+	testCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "Canceled", err: context.Canceled, want: true},
+		{name: "Wrapped", err: fmt.Errorf("export: %w", context.Canceled), want: true},
+		{name: "JoinedCanceled", err: errors.Join(context.Canceled, context.Canceled), want: true},
+		{name: "Other", err: assert.AnError},
+		{name: "DeadlineExceeded", err: context.DeadlineExceeded},
+		{name: "JoinedMixed", err: errors.Join(assert.AnError, context.Canceled)},
+		{name: "WrappedJoinedMixed", err: fmt.Errorf("export: %w", errors.Join(assert.AnError, context.Canceled))},
 	}
-	r := NewPeriodicReader(exp, WithInterval(time.Millisecond))
-	r.register(testSDKProducer{})
-	t.Cleanup(func() { _ = r.Shutdown(context.WithoutCancel(t.Context())) })
-
-	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(handled) > 0
-	}, 5*time.Second, time.Millisecond)
-
-	mu.Lock()
-	defer mu.Unlock()
-	assert.ErrorIs(t, handled[0], assert.AnError, "genuine export errors are still reported")
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, onlyCanceled(tc.err))
+		})
+	}
 }
 
 func TestPeriodicReaderMultipleForceFlush(t *testing.T) {

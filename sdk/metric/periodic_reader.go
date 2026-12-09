@@ -215,8 +215,9 @@ func (r *PeriodicReader) run(ctx context.Context, interval time.Duration) {
 		case <-ticker.C:
 			err := r.collectAndExport(ctx)
 			// Shutdown cancels ctx to stop an in-flight export before flushing
-			// pending data itself. That cancellation is expected, not a failure.
-			if err != nil && (ctx.Err() == nil || !errors.Is(err, context.Canceled)) {
+			// pending data itself. That cancellation is expected, not a
+			// failure, but it must not hide other errors joined with it.
+			if err != nil && (ctx.Err() == nil || !onlyCanceled(err)) {
 				otel.Handle(err)
 			}
 		case errCh := <-r.flushCh:
@@ -226,6 +227,24 @@ func (r *PeriodicReader) run(ctx context.Context, interval time.Duration) {
 			return
 		}
 	}
+}
+
+// onlyCanceled reports whether every error in err is a context.Canceled.
+func onlyCanceled(err error) bool {
+	switch e := err.(type) { //nolint:errorlint // Walks the tree of wrapped errors explicitly.
+	case interface{ Unwrap() []error }:
+		for _, c := range e.Unwrap() {
+			if !onlyCanceled(c) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		if c := e.Unwrap(); c != nil {
+			return onlyCanceled(c)
+		}
+	}
+	return errors.Is(err, context.Canceled)
 }
 
 // register registers p as the producer of this reader.
