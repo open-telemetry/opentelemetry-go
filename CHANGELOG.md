@@ -24,7 +24,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Changed
 
-- Add `go.opentelemetry.io/collector/pdata` to the `go.opentelemetry.io/otel` module graph to run the Auto SDK conversion tests in the root module.
+- Add `go.opentelemetry.io/collector/pdata` to the `go.opentelemetry.io/otel` module graph to run the Auto SDK conversion tests in the root module. (#9784)
 
 ### Fixed
 
