@@ -7,9 +7,12 @@ import "errors"
 
 // Sentinel errors for consistent error checks in tests.
 var (
-	errInvalidMetricType  = errors.New("invalid metric type")
-	errInvalidMetric      = errors.New("invalid metric")
-	errEHScaleBelowMin    = errors.New("exponential histogram scale below minimum supported")
+	errInvalidMetricType = errors.New("invalid metric type")
+	errInvalidMetric     = errors.New("invalid metric")
+	errEHScaleBelowMin   = errors.New("exponential histogram scale below minimum supported")
+	errDuplicateSeries   = errors.New(
+		"dropped a data point whose labels duplicate another after invalid UTF-8 was replaced",
+	)
 	errBridgeNotSupported = errors.New(
 		"metrics from the prometheus bridge are not supported in the prometheus exporter, and will be dropped",
 	)

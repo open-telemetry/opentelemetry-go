@@ -173,6 +173,57 @@ func mergeRepairedDups(keys, vals []string, startIdx int) ([]string, []string) {
 	return keys[:out], vals[:out]
 }
 
+// seriesDedup drops the data points of one metric whose exported labels
+// collide with an earlier point of the same metric.
+//
+// Replacing invalid UTF-8 can map distinct attribute sets onto a single series,
+// and the client_golang registry rejects a whole collection that contains
+// duplicate series. Only labels holding U+FFFD can take part in such a
+// collision, so the tracker stays dormant, and allocates nothing, for metrics
+// whose labels are untouched.
+type seriesDedup struct {
+	seen map[string]struct{}
+}
+
+// skip records a data point with these label names and values and returns the
+// error to report when an earlier point of the metric already exported them.
+func (d *seriesDedup) skip(name string, keys, vals []string) error {
+	if !hasReplacementChar(keys) && !hasReplacementChar(vals) {
+		return nil
+	}
+	n := 0
+	for i, k := range keys {
+		n += len(k) + len(vals[i]) + 2
+	}
+	b := make([]byte, 0, n)
+	for i, k := range keys {
+		b = append(b, k...)
+		b = append(b, 0)
+		b = append(b, vals[i]...)
+		b = append(b, 0)
+	}
+	id := string(b)
+	if _, ok := d.seen[id]; ok {
+		err := fmt.Errorf("%w: %s", errDuplicateSeries, name)
+		otel.Handle(err)
+		return err
+	}
+	if d.seen == nil {
+		d.seen = make(map[string]struct{}, 2)
+	}
+	d.seen[id] = struct{}{}
+	return nil
+}
+
+func hasReplacementChar(ss []string) bool {
+	for _, s := range ss {
+		if strings.Contains(s, replacementChar) {
+			return true
+		}
+	}
+	return false
+}
+
 // collector is used to implement prometheus.Collector.
 type collector struct {
 	reader metric.Reader
@@ -560,12 +611,17 @@ func addExponentialHistogramMetric[N int64 | float64](
 		success  int64
 		lastDesc *prometheus.Desc
 		lastKeys []string
+		dedup    seriesDedup
 	)
 	for j, dp := range histogram.DataPoints {
 		keys, values, e := getAttrsWithKV(dp.Attributes, kv, labelNamer)
 		if e != nil {
 			reportError(ch, nil, e)
 			err = errors.Join(err, fmt.Errorf("failed to getAttrs for histogram.DataPoints %d: %w", j, e))
+			continue
+		}
+		if e := dedup.skip(name, keys, values); e != nil {
+			err = errors.Join(err, e)
 			continue
 		}
 
@@ -661,12 +717,17 @@ func addHistogramMetric[N int64 | float64](
 		success  int64
 		lastDesc *prometheus.Desc
 		lastKeys []string
+		dedup    seriesDedup
 	)
 	for j, dp := range histogram.DataPoints {
 		keys, values, e := getAttrsWithKV(dp.Attributes, kv, labelNamer)
 		if e != nil {
 			reportError(ch, nil, e)
 			err = errors.Join(err, fmt.Errorf("failed to getAttrs for histogram.DataPoints %d: %w", j, e))
+			continue
+		}
+		if e := dedup.skip(name, keys, values); e != nil {
+			err = errors.Join(err, e)
 			continue
 		}
 
@@ -717,6 +778,7 @@ func addSumMetric[N int64 | float64](
 	var (
 		err     error
 		success int64
+		dedup   seriesDedup
 	)
 
 	valueType := prometheus.CounterValue
@@ -733,6 +795,10 @@ func addSumMetric[N int64 | float64](
 		if e != nil {
 			reportError(ch, nil, e)
 			err = errors.Join(err, fmt.Errorf("failed to getAttrs for sum.DataPoints %d: %w", i, e))
+			continue
+		}
+		if e := dedup.skip(name, keys, values); e != nil {
+			err = errors.Join(err, e)
 			continue
 		}
 
@@ -782,12 +848,17 @@ func addGaugeMetric[N int64 | float64](
 		success  int64
 		lastDesc *prometheus.Desc
 		lastKeys []string
+		dedup    seriesDedup
 	)
 	for i, dp := range gauge.DataPoints {
 		keys, values, e := getAttrsWithKV(dp.Attributes, kv, labelNamer)
 		if e != nil {
 			reportError(ch, nil, e)
 			err = errors.Join(err, fmt.Errorf("failed to getAttrs for gauge.DataPoints %d: %w", i, e))
+			continue
+		}
+		if e := dedup.skip(name, keys, values); e != nil {
+			err = errors.Join(err, e)
 			continue
 		}
 

@@ -49,7 +49,7 @@ with further details in the [versioning policy](VERSIONING.md).
   The value of `OTEL_BSP_MAX_QUEUE_SIZE` or `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, or the default, is used instead. (#9758)
 - Warn about and ignore an unsupported `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` value in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, and interpret these variables case-insensitively in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9769)
   Previously, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp` used `http/protobuf` for an unsupported value, so a misspelled `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` overrode a valid `OTEL_EXPORTER_OTLP_PROTOCOL`.
-- Replace invalid UTF-8 with U+FFFD in Prometheus label names and values in `go.opentelemetry.io/otel/exporters/prometheus`. A single attribute, scope name, or scope version that is not valid UTF-8 previously made the registry reject the whole collection, failing every scrape. (#9738)
+- Replace invalid UTF-8 with U+FFFD in Prometheus label names and values in `go.opentelemetry.io/otel/exporters/prometheus`. A single attribute, scope name, or scope version that is not valid UTF-8 previously made the registry reject the whole collection, failing every scrape. Label names and data points that collide after the replacement are merged or dropped, because the registry rejects duplicate label names and duplicate series as well. (#9738)
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
