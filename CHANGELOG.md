@@ -38,6 +38,10 @@ with further details in the [versioning policy](VERSIONING.md).
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
 
+### Removed
+
+- Remove the deprecated `go.opentelemetry.io/otel/bridge/opencensus` module. Use native OpenTelemetry APIs and SDKs instead; see [Migrating from OpenCensus](https://opentelemetry.io/docs/specs/otel/compatibility/opencensus/#migration-path). (#9236)
+
 <!-- Released section -->
 <!-- Don't change this section unless doing release -->
 
