@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/internal/global"
@@ -21,7 +23,10 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 )
 
-const defaultTracerName = "go.opentelemetry.io/otel/sdk/tracer"
+const (
+	defaultTracerName           = "go.opentelemetry.io/otel/sdk/tracer"
+	minTracerCacheSweepInterval = 64
+)
 
 // tracerProviderConfig.
 type tracerProviderConfig struct {
@@ -72,8 +77,11 @@ func (cfg tracerProviderConfig) MarshalLog() any {
 type TracerProvider struct {
 	embedded.TracerProvider
 
-	mu             sync.Mutex
-	namedTracer    map[instrumentation.Scope]*tracer
+	mu                          sync.Mutex
+	tracers                     map[instrumentation.Scope]weak.Pointer[tracer]
+	tracerCacheMissesUntilSweep int
+	tracerCachePeakSize         int
+
 	spanProcessors atomic.Pointer[spanProcessorStates]
 	// unregistering maps processors removed from spanProcessors, whose
 	// UnregisterSpanProcessor call has not finished cleaning them up yet, to
@@ -125,12 +133,13 @@ func NewTracerProvider(opts ...TracerProviderOption) *TracerProvider {
 	o = ensureValidTracerProviderConfig(o)
 
 	tp := &TracerProvider{
-		namedTracer:            make(map[instrumentation.Scope]*tracer),
-		sampler:                o.sampler,
-		idGenerator:            o.idGenerator,
-		spanLimits:             o.spanLimits,
-		resource:               o.resource,
-		panicRecordingDisabled: o.panicRecordingDisabled,
+		tracers:                     make(map[instrumentation.Scope]weak.Pointer[tracer]),
+		tracerCacheMissesUntilSweep: minTracerCacheSweepInterval,
+		sampler:                     o.sampler,
+		idGenerator:                 o.idGenerator,
+		spanLimits:                  o.spanLimits,
+		resource:                    o.resource,
+		panicRecordingDisabled:      o.panicRecordingDisabled,
 	}
 	global.Info("TracerProvider created", "config", o)
 
@@ -143,9 +152,9 @@ func NewTracerProvider(opts ...TracerProviderOption) *TracerProvider {
 	return tp
 }
 
-// Tracer returns a Tracer with the given name and options. If a Tracer for
-// the given name and options does not exist it is created, otherwise the
-// existing Tracer is returned.
+// Tracer returns a Tracer with the given name and options. The provider reuses
+// an existing Tracer with the same name and options while it remains reachable.
+// Unused Tracers can be garbage collected.
 //
 // If name is empty, DefaultTracerName is used instead.
 //
@@ -178,22 +187,27 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		if p.isShutdown.Load() {
 			return noop.NewTracerProvider().Tracer(name, opts...), true
 		}
-		t, ok := p.namedTracer[is]
-		if !ok {
-			t = &tracer{
-				provider:             p,
-				instrumentationScope: is,
-			}
-
-			var err error
-			t.inst, err = observ.NewTracer()
-			if err != nil {
-				otel.Handle(err)
-			}
-
-			p.namedTracer[is] = t
+		if t := p.tracers[is].Value(); t != nil {
+			return t, true
 		}
-		return t, ok
+
+		p.tracerCacheMissesUntilSweep--
+		if p.tracerCacheMissesUntilSweep == 0 {
+			p.sweepTracers()
+		}
+		t := &tracer{
+			provider:             p,
+			instrumentationScope: is,
+		}
+
+		var err error
+		t.inst, err = observ.NewTracer()
+		if err != nil {
+			otel.Handle(err)
+		}
+
+		p.tracers[is] = weak.Make(t)
+		return t, false
 	}()
 	if !ok {
 		// This code is outside the mutex to not hold the lock while calling third party logging code:
@@ -214,6 +228,30 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		)
 	}
 	return t
+}
+
+// sweepTracers removes stale entries and resets the sweep interval.
+// The caller must hold mu.
+func (p *TracerProvider) sweepTracers() {
+	p.tracerCachePeakSize = max(p.tracerCachePeakSize, len(p.tracers))
+	for scope, ptr := range p.tracers {
+		if ptr.Value() == nil {
+			delete(p.tracers, scope)
+		}
+	}
+
+	size := len(p.tracers)
+	interval := max(minTracerCacheSweepInterval, size)
+	if 4*interval < p.tracerCachePeakSize {
+		// Rebuild below 25% occupancy, with a floor to avoid repeatedly
+		// rebuilding small caches under steady churn.
+		tracers := make(map[instrumentation.Scope]weak.Pointer[tracer], size)
+		maps.Copy(tracers, p.tracers)
+		p.tracers = tracers
+		p.tracerCachePeakSize = size
+	}
+	// Space sweeps out by cache size to amortize the cost of the scan.
+	p.tracerCacheMissesUntilSweep = interval
 }
 
 // RegisterSpanProcessor adds the given SpanProcessor to the list of SpanProcessors.

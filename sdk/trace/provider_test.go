@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
@@ -22,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -961,6 +964,94 @@ func TestTracerProviderReturnsSameTracer(t *testing.T) {
 	assert.Same(t, t0, t3)
 	assert.Same(t, t1, t4)
 	assert.Same(t, t2, t5)
+}
+
+func TestTracerProviderCollectsUnusedTracers(t *testing.T) {
+	p := NewTracerProvider()
+	live := p.Tracer("live")
+	discardedScope := instrumentation.Scope{Name: "discarded"}
+	discarded := weak.Make(p.Tracer(discardedScope.Name).(*tracer))
+
+	// Weak pointers may take more than one GC cycle to clear.
+	for range 5 {
+		runtime.GC()
+		if discarded.Value() == nil {
+			break
+		}
+	}
+	require.Nil(t, discarded.Value(), "discarded tracer is still reachable")
+	require.Contains(t, p.tracers, discardedScope)
+
+	for i := range p.tracerCacheMissesUntilSweep {
+		p.Tracer(fmt.Sprintf("sweep-%d", i))
+	}
+	require.NotContains(t, p.tracers, discardedScope)
+	require.Same(t, live, p.Tracer("live"))
+
+	tr := p.Tracer(discardedScope.Name).(*tracer)
+	require.Equal(t, discardedScope, tr.instrumentationScope)
+	require.Same(t, tr, p.Tracer(discardedScope.Name))
+}
+
+func TestTracerProviderSweepRebuildsLargeSparseCache(t *testing.T) {
+	for _, peak := range []int{minTracerCacheSweepInterval + 1, 4*minTracerCacheSweepInterval + 1} {
+		t.Run(fmt.Sprint(peak), func(t *testing.T) {
+			p := NewTracerProvider()
+			live := p.Tracer("live").(*tracer)
+			p.mu.Lock()
+			defer p.mu.Unlock()
+
+			original := p.tracers
+			for i := range peak - 1 {
+				original[instrumentation.Scope{Name: fmt.Sprint(i)}] = weak.Pointer[tracer]{}
+			}
+			p.sweepTracers()
+			require.Len(t, p.tracers, 1)
+			require.Same(t, live, p.tracers[live.instrumentationScope].Value())
+
+			// Updating the original map only affects the small cache.
+			scope := instrumentation.Scope{Name: "after-sweep"}
+			original[scope] = weak.Pointer[tracer]{}
+			_, reused := p.tracers[scope]
+			require.Equal(t, peak <= 4*minTracerCacheSweepInterval, reused)
+		})
+	}
+}
+
+func BenchmarkTracerProviderTracer(b *testing.B) {
+	const batchSize = 4096
+	var names [batchSize]string
+	for i := range names {
+		names[i] = fmt.Sprintf("tracer-%d", i)
+	}
+
+	p := NewTracerProvider()
+	var tracers [batchSize]trace.Tracer
+	i := 0
+	b.ReportAllocs()
+	for b.Loop() {
+		// Bound cache growth while measuring one Tracer call per iteration.
+		if i == batchSize {
+			runtime.KeepAlive(&tracers)
+			clear(tracers[:])
+			p = NewTracerProvider()
+			i = 0
+		}
+		tracers[i] = p.Tracer(names[i])
+		i++
+	}
+	runtime.KeepAlive(&tracers)
+}
+
+func BenchmarkTracerProviderCachedTracer(b *testing.B) {
+	p := NewTracerProvider()
+	tr := p.Tracer("scope")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		p.Tracer("scope")
+	}
+	runtime.KeepAlive(tr)
 }
 
 func TestTracerProviderObservability(t *testing.T) {
