@@ -139,92 +139,88 @@ func TestExporterExportConcurrentShutdown(t *testing.T) {
 
 func TestExporterShutdownCancelsInFlightExport(t *testing.T) {
 	testCases := []struct {
-		name string
-		ctx  func(context.Context) (context.Context, context.CancelFunc)
-		want error
+		name     string
+		injected bool          // Use a caller-owned connection via WithGRPCConn.
+		timeout  time.Duration // Shutdown context deadline, or 0 to cancel it manually.
+		want     error
 	}{
+		{name: "DeadlineExceeded/OwnedConnection", timeout: 10 * time.Millisecond, want: context.DeadlineExceeded},
 		{
-			name: "DeadlineExceeded",
-			ctx: func(parent context.Context) (context.Context, context.CancelFunc) {
-				return context.WithTimeout(parent, 10*time.Millisecond)
-			},
-			want: context.DeadlineExceeded,
+			name:     "DeadlineExceeded/InjectedConnection",
+			injected: true,
+			timeout:  10 * time.Millisecond,
+			want:     context.DeadlineExceeded,
 		},
-		{
-			name: "Canceled",
-			ctx: func(parent context.Context) (context.Context, context.CancelFunc) {
-				ctx, cancel := context.WithCancel(parent)
-				cancel()
-				return ctx, cancel
-			},
-			want: context.Canceled,
-		},
+		{name: "Canceled/OwnedConnection", want: context.Canceled},
+		{name: "Canceled/InjectedConnection", injected: true, want: context.Canceled},
 	}
 
 	for _, tc := range testCases {
-		for _, injected := range []bool{false, true} {
-			name := tc.name + "/OwnedConnection"
-			if injected {
-				name = tc.name + "/InjectedConnection"
+		t.Run(tc.name, func(t *testing.T) {
+			// The collector does not respond until released.
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var startedOnce, releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			coll, err := newGRPCCollector(t.Context(), "", nil, grpc.UnaryInterceptor(
+				func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+					startedOnce.Do(func() { close(started) })
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+					return &collogpb.ExportLogsServiceResponse{}, nil
+				},
+			))
+			require.NoError(t, err)
+			t.Cleanup(coll.srv.Stop)
+			t.Cleanup(unblock)
+
+			endpoint := coll.listener.Addr().String()
+			// No export timeout: only Shutdown can end the export.
+			opts := []Option{WithEndpoint(endpoint), WithInsecure(), WithTimeout(0)}
+			var conn *grpc.ClientConn
+			if tc.injected {
+				conn, err = grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+				opts = append(opts, WithGRPCConn(conn))
 			}
-			t.Run(name, func(t *testing.T) {
-				// The collector does not respond until released.
-				started := make(chan struct{})
-				release := make(chan struct{})
-				var startedOnce, releaseOnce sync.Once
-				unblock := func() { releaseOnce.Do(func() { close(release) }) }
-				coll, err := newGRPCCollector(t.Context(), "", nil, grpc.UnaryInterceptor(
-					func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
-						startedOnce.Do(func() { close(started) })
-						select {
-						case <-release:
-						case <-ctx.Done():
-						}
-						return &collogpb.ExportLogsServiceResponse{}, nil
-					},
-				))
-				require.NoError(t, err)
-				t.Cleanup(coll.srv.Stop)
-				t.Cleanup(unblock)
+			e, err := New(t.Context(), opts...)
+			require.NoError(t, err)
 
-				endpoint := coll.listener.Addr().String()
-				// No export timeout: only Shutdown can end the export.
-				opts := []Option{WithEndpoint(endpoint), WithInsecure(), WithTimeout(0)}
-				var conn *grpc.ClientConn
-				if injected {
-					conn, err = grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
-					require.NoError(t, err)
-					t.Cleanup(func() { assert.NoError(t, conn.Close()) })
-					opts = append(opts, WithGRPCConn(conn))
-				}
-				e, err := New(t.Context(), opts...)
-				require.NoError(t, err)
+			exportErr := make(chan error, 1)
+			go func() { exportErr <- e.Export(t.Context(), records) }()
+			<-started
 
-				exportErr := make(chan error, 1)
-				go func() { exportErr <- e.Export(t.Context(), records) }()
-				<-started
+			// The blocked export holds the client, so Shutdown can only
+			// return by taking the cancellation path.
+			ctx, cancel := context.WithCancel(t.Context())
+			if tc.timeout > 0 {
+				ctx, cancel = context.WithTimeout(t.Context(), tc.timeout)
+			}
+			defer cancel()
+			shutdownErr := make(chan error, 1)
+			go func() { shutdownErr <- e.Shutdown(ctx) }()
+			if tc.timeout == 0 {
+				cancel()
+			}
 
-				ctx, cancel := tc.ctx(t.Context())
-				defer cancel()
-				shutdownErr := make(chan error, 1)
-				go func() { shutdownErr <- e.Shutdown(ctx) }()
+			select {
+			case err := <-shutdownErr:
+				assert.ErrorIs(t, err, tc.want)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Shutdown blocked after its context was done")
+			}
+			assert.Error(t, <-exportErr, "in-flight Export")
 
-				select {
-				case err := <-shutdownErr:
-					assert.ErrorIs(t, err, tc.want)
-				case <-time.After(5 * time.Second):
-					t.Fatal("Shutdown blocked after its context was done")
-				}
-				assert.Error(t, <-exportErr, "in-flight Export")
-
-				if injected {
-					unblock()
-					_, err := collogpb.NewLogsServiceClient(conn).
-						Export(t.Context(), &collogpb.ExportLogsServiceRequest{})
-					assert.NoError(t, err, "injected connection remains usable")
-				}
-			})
-		}
+			if tc.injected {
+				unblock()
+				_, err := collogpb.NewLogsServiceClient(conn).
+					Export(t.Context(), &collogpb.ExportLogsServiceRequest{})
+				assert.NoError(t, err, "injected connection remains usable")
+			}
+		})
 	}
 }
 

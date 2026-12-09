@@ -5,7 +5,6 @@ package otlploggrpc
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 
 	logpb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -23,9 +22,11 @@ type logClient interface {
 // OTLP protobufs using gRPC.
 // All Exporter values must be created with [New].
 type Exporter struct {
-	// Ensure synchronous access to the client across all functionality.
-	clientMu sync.Mutex
-	client   logClient
+	// clientSem is a one-slot semaphore that ensures synchronous access to the
+	// client across all functionality. Unlike a mutex, Shutdown can stop
+	// waiting for it when its context is done.
+	clientSem chan struct{}
+	client    logClient
 
 	stopped atomic.Bool
 
@@ -53,6 +54,7 @@ func New(_ context.Context, options ...Option) (*Exporter, error) {
 
 func newExporter(c logClient) *Exporter {
 	var e Exporter
+	e.clientSem = make(chan struct{}, 1)
 	e.client = c
 	e.stopCtx, e.stopFunc = context.WithCancel(context.Background())
 	return &e
@@ -76,8 +78,8 @@ func (e *Exporter) Export(ctx context.Context, records []log.Record) error {
 		return nil
 	}
 
-	e.clientMu.Lock()
-	defer e.clientMu.Unlock()
+	e.clientSem <- struct{}{}
+	defer func() { <-e.clientSem }()
 
 	if e.stopped.Load() {
 		return log.ErrExporterShutdown
@@ -107,23 +109,18 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 		return nil
 	}
 
-	// Release stopCtx.
+	// Free stopCtx when no context-triggered cancellation happened.
 	defer e.stopFunc()
 
-	acquired := make(chan struct{})
-	go func() {
-		e.clientMu.Lock()
-		close(acquired)
-	}()
-
 	select {
-	case <-acquired:
+	case e.clientSem <- struct{}{}:
 	case <-ctx.Done():
 		e.stopFunc()
-		// The client cannot be released until the canceled export returns.
-		<-acquired
+		// The client cannot be released until the canceled export returns
+		// and gives up the semaphore.
+		e.clientSem <- struct{}{}
 	}
-	defer e.clientMu.Unlock()
+	defer func() { <-e.clientSem }()
 
 	err := e.client.Shutdown(ctx)
 	e.client = newNoopClient()
