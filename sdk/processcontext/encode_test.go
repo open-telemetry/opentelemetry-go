@@ -206,3 +206,68 @@ func TestAttrValueToOTLPEmpty(t *testing.T) {
 	assert.NotNil(t, v)
 	assert.Nil(t, v.GetValue())
 }
+
+func TestEncodeProcessContextInvalidUTF8(t *testing.T) {
+	const bad = "a\xffb"
+	tests := []struct {
+		name  string
+		attr  attribute.KeyValue
+		check func(t *testing.T, kv *otlpcommon.KeyValue)
+	}{
+		{
+			name: "key",
+			attr: attribute.String(bad, "v"),
+			check: func(t *testing.T, kv *otlpcommon.KeyValue) {
+				assert.Equal(t, "a�b", kv.Key)
+				assert.Equal(t, "v", kv.Value.GetStringValue())
+			},
+		},
+		{
+			name: "string value",
+			attr: attribute.String("k", bad),
+			check: func(t *testing.T, kv *otlpcommon.KeyValue) {
+				assert.Equal(t, []byte(bad), kv.Value.GetBytesValue())
+			},
+		},
+		{
+			name: "string slice",
+			attr: attribute.StringSlice("k", []string{"ok", bad}),
+			check: func(t *testing.T, kv *otlpcommon.KeyValue) {
+				vals := kv.Value.GetArrayValue().GetValues()
+				require.Len(t, vals, 2)
+				assert.Equal(t, "ok", vals[0].GetStringValue())
+				assert.Equal(t, []byte(bad), vals[1].GetBytesValue())
+			},
+		},
+		{
+			name: "nested slice",
+			attr: attribute.Slice("k", attribute.StringValue(bad)),
+			check: func(t *testing.T, kv *otlpcommon.KeyValue) {
+				vals := kv.Value.GetArrayValue().GetValues()
+				require.Len(t, vals, 1)
+				assert.Equal(t, []byte(bad), vals[0].GetBytesValue())
+			},
+		},
+		{
+			name: "map",
+			attr: attribute.Map("k", attribute.String(bad, bad)),
+			check: func(t *testing.T, kv *otlpcommon.KeyValue) {
+				pairs := kv.Value.GetKvlistValue().GetValues()
+				require.Len(t, pairs, 1)
+				assert.Equal(t, "a�b", pairs[0].Key)
+				assert.Equal(t, []byte(bad), pairs[0].Value.GetBytesValue())
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, err := encodeProcessContext(resource.NewSchemaless(tt.attr))
+			require.NoError(t, err)
+
+			var msg processcontextpb.ProcessContext
+			require.NoError(t, proto.Unmarshal(b, &msg))
+			require.Len(t, msg.Resource.Attributes, 1)
+			tt.check(t, msg.Resource.Attributes[0])
+		})
+	}
+}

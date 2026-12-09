@@ -8,6 +8,7 @@ package processcontext
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -523,9 +525,12 @@ func tooLargeResource(t *testing.T) *resource.Resource {
 	return r
 }
 
-// invalidResource cannot be protobuf-encoded: it holds invalid UTF-8.
-func invalidResource() *resource.Resource {
-	return resource.NewSchemaless(attribute.String("k", "\xff\xfe"))
+// failMarshal makes protobuf encoding fail for the duration of the test.
+func failMarshal(t *testing.T) {
+	t.Helper()
+	orig := marshalFunc
+	marshalFunc = func(proto.Message) ([]byte, error) { return nil, errors.New("marshal failed") }
+	t.Cleanup(func() { marshalFunc = orig })
 }
 
 func TestNewPublisherErrors(t *testing.T) {
@@ -554,9 +559,12 @@ func TestNewPublisherErrors(t *testing.T) {
 			wantErr: "MaxPayloadSize",
 		},
 		{
-			name:    "encode error",
-			res:     func(*testing.T) *resource.Resource { return invalidResource() },
-			wantErr: "UTF-8",
+			name: "encode error",
+			res: func(t *testing.T) *resource.Resource {
+				return makeResource(t, attribute.String("k", "v"))
+			},
+			setup:   failMarshal,
+			wantErr: "marshal failed",
 		},
 		{
 			name: "spill allocation fails",
@@ -608,11 +616,18 @@ func TestNewPublisherErrors(t *testing.T) {
 
 func TestPublisherUpdateErrors(t *testing.T) {
 	tests := []struct {
-		name string
-		res  func(t *testing.T) *resource.Resource
+		name  string
+		res   func(t *testing.T) *resource.Resource
+		setup func(t *testing.T)
 	}{
 		{name: "payload too large", res: tooLargeResource},
-		{name: "encode error", res: func(*testing.T) *resource.Resource { return invalidResource() }},
+		{
+			name: "encode error",
+			res: func(t *testing.T) *resource.Resource {
+				return makeResource(t, attribute.String("k", "v2"))
+			},
+			setup: failMarshal,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -620,7 +635,11 @@ func TestPublisherUpdateErrors(t *testing.T) {
 			require.NoError(t, err)
 			defer pub.Shutdown(t.Context()) //nolint:errcheck
 
-			assert.Error(t, pub.Update(tt.res(t)))
+			r := tt.res(t)
+			if tt.setup != nil {
+				tt.setup(t)
+			}
+			assert.Error(t, pub.Update(r))
 		})
 	}
 }

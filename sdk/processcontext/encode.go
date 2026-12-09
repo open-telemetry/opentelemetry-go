@@ -13,6 +13,10 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 )
 
+// marshalFunc serializes a protobuf message. Overridable in tests to exercise
+// encoding failures, which valid input cannot otherwise trigger.
+var marshalFunc = proto.Marshal
+
 // encodeProcessContext serializes r as a ProcessContext protobuf message.
 func encodeProcessContext(r *resource.Resource) ([]byte, error) {
 	msg := &processcontextpb.ProcessContext{
@@ -20,7 +24,7 @@ func encodeProcessContext(r *resource.Resource) ([]byte, error) {
 			Attributes: resourceToOTLPAttrs(r),
 		},
 	}
-	return proto.Marshal(msg)
+	return marshalFunc(msg)
 }
 
 func resourceToOTLPAttrs(r *resource.Resource) []*otlpcommon.KeyValue {
@@ -29,7 +33,7 @@ func resourceToOTLPAttrs(r *resource.Resource) []*otlpcommon.KeyValue {
 	for iter.Next() {
 		a := iter.Attribute()
 		kvs = append(kvs, &otlpcommon.KeyValue{
-			Key:   string(a.Key),
+			Key:   validUTF8(string(a.Key)),
 			Value: attrValueToOTLP(a.Value),
 		})
 	}
@@ -40,7 +44,7 @@ func attrValueToOTLP(v attribute.Value) *otlpcommon.AnyValue {
 	av := new(otlpcommon.AnyValue)
 	switch v.Type() {
 	case attribute.STRING:
-		av.Value = &otlpcommon.AnyValue_StringValue{StringValue: v.AsString()}
+		setString(av, v.AsString())
 	case attribute.BOOL:
 		av.Value = &otlpcommon.AnyValue_BoolValue{BoolValue: v.AsBool()}
 	case attribute.INT64:
@@ -51,7 +55,9 @@ func attrValueToOTLP(v attribute.Value) *otlpcommon.AnyValue {
 		ss := v.AsStringSlice()
 		vals := make([]*otlpcommon.AnyValue, len(ss))
 		for i, s := range ss {
-			vals[i] = &otlpcommon.AnyValue{Value: &otlpcommon.AnyValue_StringValue{StringValue: s}}
+			elem := new(otlpcommon.AnyValue)
+			setString(elem, s)
+			vals[i] = elem
 		}
 		av.Value = &otlpcommon.AnyValue_ArrayValue{ArrayValue: &otlpcommon.ArrayValue{Values: vals}}
 	case attribute.BOOLSLICE:
@@ -88,7 +94,7 @@ func attrValueToOTLP(v attribute.Value) *otlpcommon.AnyValue {
 		kvs := v.AsMap()
 		pairs := make([]*otlpcommon.KeyValue, len(kvs))
 		for i, kv := range kvs {
-			pairs[i] = &otlpcommon.KeyValue{Key: string(kv.Key), Value: attrValueToOTLP(kv.Value)}
+			pairs[i] = &otlpcommon.KeyValue{Key: validUTF8(string(kv.Key)), Value: attrValueToOTLP(kv.Value)}
 		}
 		av.Value = &otlpcommon.AnyValue_KvlistValue{
 			KvlistValue: &otlpcommon.KeyValueList{Values: pairs},
