@@ -450,7 +450,7 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 	s.mu.Unlock()
 
 	if ctx := s.origCtx; ctx != nil {
-		defer s.tracer.inst.Load().SpanEnded(ctx, s)
+		defer s.tracer.provider.inst.SpanEnded(ctx, s)
 	}
 
 	sps := s.tracer.provider.getSpanProcessors()

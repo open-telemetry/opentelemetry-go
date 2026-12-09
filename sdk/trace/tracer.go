@@ -5,11 +5,9 @@ package trace
 
 import (
 	"context"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/sdk/instrumentation"
-	"go.opentelemetry.io/otel/sdk/trace/internal/observ"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/embedded"
 )
@@ -19,12 +17,6 @@ type tracer struct {
 
 	provider             *TracerProvider
 	instrumentationScope instrumentation.Scope
-
-	// inst is published once, after the tracer is available from its provider.
-	inst atomic.Pointer[observ.Tracer]
-	// retryObservability is set if setup exited before returning. It is
-	// protected by provider.mu.
-	retryObservability bool
 }
 
 var _ trace.Tracer = &tracer{}
@@ -55,7 +47,7 @@ func (tr *tracer) Start(
 
 	s := tr.newSpan(ctx, name, &config)
 	newCtx := trace.ContextWithSpan(ctx, s)
-	if inst := tr.inst.Load(); inst != nil {
+	if inst := tr.provider.inst; inst != nil {
 		if rs, ok := s.(*recordingSpan); ok {
 			rs.origCtx = newCtx
 			inst.SpanLive(newCtx, rs)

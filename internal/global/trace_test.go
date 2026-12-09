@@ -139,6 +139,30 @@ func TestTraceProviderReentrantDelegation(t *testing.T) {
 	assert.Equal(t, 2, calls)
 }
 
+func TestTraceProviderReentrantDelegateInstallation(t *testing.T) {
+	p := new(tracerProvider)
+	boot := p.Tracer("boot").(*tracer)
+	want := new(noop.Tracer)
+	var calls []string
+
+	p.setDelegate(fnTracerProvider{
+		tracer: func(name string, _ ...trace.TracerOption) trace.Tracer {
+			calls = append(calls, name)
+			if name == "boot" {
+				// Fail before attempting the reentrant lookup if it would deadlock.
+				if assert.True(t, p.mtx.TryLock(), "forwarding mutex held during delegate installation") {
+					p.mtx.Unlock()
+					assert.Same(t, want, p.Tracer("diagnostics"))
+				}
+			}
+			return want
+		},
+	})
+
+	assert.Same(t, want, boot.delegate.Load())
+	assert.Equal(t, []string{"boot", "diagnostics"}, calls)
+}
+
 func TestTraceProviderDelegatesConcurrentSafe(t *testing.T) {
 	ResetForTest(t)
 
