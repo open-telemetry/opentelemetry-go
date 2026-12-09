@@ -27,6 +27,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -1067,7 +1069,7 @@ func TestTracerProviderObservability(t *testing.T) {
 	require.IsType(t, &tracer{}, tr)
 
 	tStruct := tr.(*tracer)
-	assert.True(t, tStruct.inst.Enabled(), "observability should be enabled")
+	assert.NotNil(t, tStruct.inst.Load(), "observability should be enabled")
 
 	// Verify errors are passed to the otel handler
 	handlerErrs := handler.errs
@@ -1104,6 +1106,68 @@ func TestTracerProviderObservabilityReentrantLogging(t *testing.T) {
 
 	p.Tracer("discarded")
 	require.True(t, logged, "observability initialization should emit a diagnostic")
+}
+
+func TestTracerProviderObservabilityReentrantSameScope(t *testing.T) {
+	for _, name := range []string{"FirstLookup", "AfterGC"} {
+		t.Run(name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			origMP := otel.GetMeterProvider()
+			t.Cleanup(func() { otel.SetMeterProvider(origMP) })
+			otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
+			const scope = "diagnostics"
+			p := NewTracerProvider()
+			if name == "AfterGC" {
+				discarded := weak.Make(p.Tracer(scope).(*tracer))
+				for range 5 {
+					runtime.GC()
+					if discarded.Value() == nil {
+						break
+					}
+				}
+				require.Nil(t, discarded.Value(), "diagnostics tracer is still reachable")
+			}
+
+			origLogger := global.GetLogger()
+			t.Cleanup(func() { global.SetLogger(origLogger) })
+			var called int
+			var loggedTracer trace.Tracer
+			var loggedSpan trace.Span
+			global.SetLogger(funcr.New(func(_, msg string) {
+				if strings.Contains(msg, "Meter created") {
+					called++
+					require.Equal(t, 1, called, "same-scope lookup restarted observability setup")
+					loggedTracer = p.Tracer(scope)
+					_, loggedSpan = loggedTracer.Start(t.Context(), "diagnostic")
+				}
+			}, funcr.Options{Verbosity: 4}))
+
+			tr := p.Tracer(scope)
+			require.Equal(t, 1, called)
+			require.Same(t, tr, loggedTracer)
+
+			_, span := tr.Start(t.Context(), "after initialization")
+			defer span.End()
+			loggedSpan.End()
+
+			// Only the span started after initialization contributes to the live count.
+			var data metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(t.Context(), &data))
+			for _, scopeMetrics := range data.ScopeMetrics {
+				for _, m := range scopeMetrics.Metrics {
+					if m.Name == (otelconv.SDKSpanLive{}).Name() {
+						points := m.Data.(metricdata.Sum[int64]).DataPoints
+						require.Len(t, points, 1)
+						require.Equal(t, int64(1), points[0].Value)
+						return
+					}
+				}
+			}
+			t.Fatal("live span metric was not recorded")
+		})
+	}
 }
 
 func TestTracerProviderObservabilityErrorsHandled(t *testing.T) {

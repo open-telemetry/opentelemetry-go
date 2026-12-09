@@ -179,31 +179,15 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		Attributes: attrs,
 	}
 
-	t, created, err := func() (trace.Tracer, bool, error) {
-		p.mu.Lock()
-		if p.isShutdown.Load() {
-			p.mu.Unlock()
-			return noop.NewTracerProvider().Tracer(name, opts...), false, nil
-		}
-		if t := p.tracers[is].Value(); t != nil {
-			p.mu.Unlock()
-			return t, false, nil
-		}
-		p.mu.Unlock()
-
-		// Meter providers can call back into Tracer during observability setup.
-		inst, err := observ.NewTracer()
-
+	t, created := func() (*tracer, bool) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		// Shutdown or another lookup for this scope may have completed during setup.
 		if p.isShutdown.Load() {
-			return noop.NewTracerProvider().Tracer(name, opts...), false, nil
+			return nil, false
 		}
 		if t := p.tracers[is].Value(); t != nil {
-			return t, false, nil
+			return t, false
 		}
-
 		p.tracerCacheMissesUntilSweep--
 		if p.tracerCacheMissesUntilSweep == 0 {
 			p.sweepTracers()
@@ -211,32 +195,41 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		t := &tracer{
 			provider:             p,
 			instrumentationScope: is,
-			inst:                 inst,
 		}
 		p.tracers[is] = weak.Make(t)
-		return t, true, err
+		return t, true
 	}()
+	if t == nil {
+		return noop.NewTracerProvider().Tracer(name, opts...)
+	}
+	if !created {
+		return t
+	}
+
+	// Meter providers may call back into Tracer, including for this scope.
+	// Cache the tracer first and initialize its metrics outside the lock.
+	inst, err := observ.NewTracer()
+	if p.isShutdown.Load() {
+		return noop.NewTracerProvider().Tracer(name, opts...)
+	}
+	if inst.Enabled() {
+		t.inst.Store(new(inst))
+	}
 	if err != nil {
 		otel.Handle(err)
 	}
-	if created {
-		// This code is outside the mutex to not hold the lock while calling third party logging code:
-		// - That code may do slow things like I/O, which would prolong the duration the lock is held,
-		//   slowing down all tracing consumers.
-		// - Logging code may be instrumented with tracing and deadlock because it could try
-		//   acquiring the same non-reentrant mutex.
-		global.Info(
-			"Tracer created",
-			"name",
-			name,
-			"version",
-			is.Version,
-			"schemaURL",
-			is.SchemaURL,
-			"attributes",
-			is.Attributes,
-		)
-	}
+	// Logging can also call back into Tracer, so do it outside the lock.
+	global.Info(
+		"Tracer created",
+		"name",
+		name,
+		"version",
+		is.Version,
+		"schemaURL",
+		is.SchemaURL,
+		"attributes",
+		is.Attributes,
+	)
 	return t
 }
 

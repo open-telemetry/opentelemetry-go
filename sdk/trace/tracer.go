@@ -5,6 +5,7 @@ package trace
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/sdk/instrumentation"
@@ -19,7 +20,8 @@ type tracer struct {
 	provider             *TracerProvider
 	instrumentationScope instrumentation.Scope
 
-	inst observ.Tracer
+	// inst is published once, after the tracer is available from its provider.
+	inst atomic.Pointer[observ.Tracer]
 }
 
 var _ trace.Tracer = &tracer{}
@@ -50,20 +52,16 @@ func (tr *tracer) Start(
 
 	s := tr.newSpan(ctx, name, &config)
 	newCtx := trace.ContextWithSpan(ctx, s)
-	if tr.inst.Enabled() {
-		if o, ok := s.(interface{ setOrigCtx(context.Context) }); ok {
-			// If this is a recording span, store the original context.
-			// This allows later retrieval of baggage and other information
-			// that may have been stored in the context at span start time and
-			// to avoid the allocation of repeatedly calling
-			// trace.ContextWithSpan.
-			o.setOrigCtx(newCtx)
+	if inst := tr.inst.Load(); inst != nil {
+		if rs, ok := s.(*recordingSpan); ok {
+			rs.origCtx = newCtx
+			inst.SpanLive(newCtx, rs)
 		}
 		var psc trace.SpanContext
 		if !config.NewRoot() {
 			psc = trace.SpanContextFromContext(ctx)
 		}
-		tr.inst.SpanStarted(newCtx, psc, s)
+		inst.SpanStarted(newCtx, psc, s)
 	}
 
 	if rw, ok := s.(ReadWriteSpan); ok && s.IsRecording() {
@@ -132,12 +130,11 @@ func (tr *tracer) newSpan(ctx context.Context, name string, config *trace.SpanCo
 	if !isRecording(samplingResult) {
 		return tr.newNonRecordingSpan(sc)
 	}
-	return tr.newRecordingSpan(ctx, psc, sc, name, samplingResult, config)
+	return tr.newRecordingSpan(psc, sc, name, samplingResult, config)
 }
 
 // newRecordingSpan returns a new configured recordingSpan.
 func (tr *tracer) newRecordingSpan(
-	ctx context.Context,
 	psc, sc trace.SpanContext,
 	name string,
 	sr SamplingResult,
@@ -173,13 +170,6 @@ func (tr *tracer) newRecordingSpan(
 
 	s.SetAttributes(sr.Attributes...)
 	s.SetAttributes(config.Attributes()...)
-
-	if tr.inst.Enabled() {
-		// Propagate any existing values from the context with the new span to
-		// the measurement context.
-		ctx = trace.ContextWithSpan(ctx, s)
-		tr.inst.SpanLive(ctx, s)
-	}
 
 	return s
 }
