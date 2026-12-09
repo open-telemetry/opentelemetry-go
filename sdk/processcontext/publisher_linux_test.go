@@ -181,14 +181,7 @@ func TestPublisherPayloadSpill(t *testing.T) {
 	assert.Nil(t, pub.impl.payloadMem, "initially no separate payload mapping")
 
 	// Build a resource whose encoded payload exceeds the inline area.
-	attrs := make([]attribute.KeyValue, 0, 500)
-	for i := range 500 {
-		attrs = append(attrs, attribute.String(
-			fmt.Sprintf("key.%04d.padding.padding", i),
-			strings.Repeat("v", 10),
-		))
-	}
-	r2 := makeResource(t, attrs...)
+	r2 := makeResource(t, attribute.String("k", strings.Repeat("v", len(pub.impl.headerMem)-headerSize)))
 	payload2, encErr := encodeProcessContext(r2)
 	require.NoError(t, encErr)
 	require.Greater(t, headerSize+len(payload2), len(pub.impl.headerMem),
