@@ -40,9 +40,9 @@ const _Severity_name = "UNDEFINEDTRACETRACE2TRACE3TRACE4DEBUGDEBUG2DEBUG3DEBUG4I
 var _Severity_index = [...]uint8{0, 9, 14, 20, 26, 32, 37, 43, 49, 55, 59, 64, 69, 74, 78, 83, 88, 93, 98, 104, 110, 116, 121, 127, 133, 139}
 
 func (i Severity) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_Severity_index)-1 {
+	if i < 0 || i > 24 {
 		return "Severity(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := int64(i) - 0
 	return _Severity_name[_Severity_index[idx]:_Severity_index[idx+1]]
 }
