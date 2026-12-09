@@ -735,7 +735,7 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 	// A link dropped by LinkCountLimit never needs its attributes normalized:
 	// the queue counts it and logs the drop without reading the value.
 	if s.tracer.provider.spanLimits.LinkCountLimit == 0 {
-		s.links.add(Link{})
+		s.links.drop()
 		return
 	}
 
@@ -756,18 +756,18 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 
 	// KeyValuesDedupLimitDepth returns the caller's slice when nothing needs
 	// normalizing, and a fresh slice when something does.
-	attrs, depthLimited, deduplicated := attrnorm.KeyValuesDedupLimitDepth(
+	attrs, _, _ := attrnorm.KeyValuesDedupLimitDepth(
 		attributes,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
 	)
 	l := Link{SpanContext: link.SpanContext, Attributes: attrs, DroppedAttributeCount: dropped}
 
 	// The caller owns link.Attributes and is free to reuse or modify it after
-	// this call, so record a copy of what was kept. The copy is only needed when
-	// the kept attributes are still the caller's slice: when normalization
-	// replaced the slice there is nothing to copy.
-	if len(l.Attributes) > 0 && !depthLimited && !deduplicated {
-		l.Attributes = append([]attribute.KeyValue(nil), l.Attributes...)
+	// this call, so record a copy of what was kept. The copy is only needed
+	// when the kept attributes are still the caller's slice: when
+	// normalization replaced the slice there is nothing to copy.
+	if len(attrs) > 0 && &attrs[0] == &attributes[0] {
+		l.Attributes = slices.Clone(attrs)
 	}
 
 	s.links.add(l)
