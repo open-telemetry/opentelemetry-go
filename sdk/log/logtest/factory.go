@@ -41,6 +41,11 @@ type RecordFactory struct {
 }
 
 // NewRecord returns a [sdklog.Record] configured from the values of f.
+//
+// NewRecord disables attribute count, value length, and value depth limits for
+// the returned test record. In contrast, the [sdklog.LoggerProvider] production
+// defaults limit attribute count to 128 and value depth to 64; value length is
+// unlimited by default.
 func (f RecordFactory) NewRecord() sdklog.Record {
 	// r needs to be addressable for set() below.
 	r := new(sdklog.Record)
