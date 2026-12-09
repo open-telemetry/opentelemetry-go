@@ -271,3 +271,29 @@ func TestEncodeProcessContextInvalidUTF8(t *testing.T) {
 		})
 	}
 }
+
+func TestResourceToOTLPAttrsKeyCollision(t *testing.T) {
+	// Both keys normalize to "a�b"; the last value in sorted
+	// original-key order ("\\xff" sorts after "\\uFFFD") wins.
+	r := resource.NewSchemaless(
+		attribute.String("a\xffb", "first"),
+		attribute.String("a\uFFFDb", "second"),
+	)
+	kvs := resourceToOTLPAttrs(r)
+	require.Len(t, kvs, 1)
+	assert.Equal(t, "a\uFFFDb", kvs[0].Key)
+	assert.Equal(t, "first", kvs[0].Value.GetStringValue())
+}
+
+func TestAttrValueToOTLPMapKeyCollision(t *testing.T) {
+	v := attrValueToOTLP(attribute.MapValue(
+		attribute.String("a\xffb", "first"),
+		attribute.String("a\uFFFDb", "second"),
+		attribute.String("other", "x"),
+	))
+	pairs := v.GetKvlistValue().GetValues()
+	require.Len(t, pairs, 2)
+	assert.Equal(t, "a\uFFFDb", pairs[0].Key)
+	assert.Equal(t, "first", pairs[0].Value.GetStringValue())
+	assert.Equal(t, "other", pairs[1].Key)
+}

@@ -29,15 +29,36 @@ func encodeProcessContext(r *resource.Resource) ([]byte, error) {
 
 func resourceToOTLPAttrs(r *resource.Resource) []*otlpcommon.KeyValue {
 	iter := r.Iter()
-	kvs := make([]*otlpcommon.KeyValue, 0, iter.Len())
+	d := newKVDeduper(iter.Len())
 	for iter.Next() {
 		a := iter.Attribute()
-		kvs = append(kvs, &otlpcommon.KeyValue{
-			Key:   validUTF8(string(a.Key)),
-			Value: attrValueToOTLP(a.Value),
-		})
+		d.add(string(a.Key), attrValueToOTLP(a.Value))
 	}
-	return kvs
+	return d.kvs
+}
+
+// kvDeduper builds a key-value list with unique keys. Keys are normalized to
+// valid UTF-8, which can make distinct keys collide; the last value wins.
+type kvDeduper struct {
+	kvs   []*otlpcommon.KeyValue
+	index map[string]int
+}
+
+func newKVDeduper(n int) *kvDeduper {
+	return &kvDeduper{
+		kvs:   make([]*otlpcommon.KeyValue, 0, n),
+		index: make(map[string]int, n),
+	}
+}
+
+func (d *kvDeduper) add(key string, val *otlpcommon.AnyValue) {
+	key = validUTF8(key)
+	if i, ok := d.index[key]; ok {
+		d.kvs[i].Value = val
+		return
+	}
+	d.index[key] = len(d.kvs)
+	d.kvs = append(d.kvs, &otlpcommon.KeyValue{Key: key, Value: val})
 }
 
 func attrValueToOTLP(v attribute.Value) *otlpcommon.AnyValue {
@@ -92,12 +113,12 @@ func attrValueToOTLP(v attribute.Value) *otlpcommon.AnyValue {
 		av.Value = &otlpcommon.AnyValue_ArrayValue{ArrayValue: &otlpcommon.ArrayValue{Values: vals}}
 	case attribute.MAP:
 		kvs := v.AsMap()
-		pairs := make([]*otlpcommon.KeyValue, len(kvs))
-		for i, kv := range kvs {
-			pairs[i] = &otlpcommon.KeyValue{Key: validUTF8(string(kv.Key)), Value: attrValueToOTLP(kv.Value)}
+		d := newKVDeduper(len(kvs))
+		for _, kv := range kvs {
+			d.add(string(kv.Key), attrValueToOTLP(kv.Value))
 		}
 		av.Value = &otlpcommon.AnyValue_KvlistValue{
-			KvlistValue: &otlpcommon.KeyValueList{Values: pairs},
+			KvlistValue: &otlpcommon.KeyValueList{Values: d.kvs},
 		}
 	case attribute.EMPTY:
 		// Value field stays nil; an empty value is a valid value.
