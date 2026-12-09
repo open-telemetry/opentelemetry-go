@@ -31,12 +31,26 @@ type Sampler interface {
 
 // SamplingParameters contains the values passed to a Sampler.
 type SamplingParameters struct {
+	// ParentContext is the context the span is started with, and holds the
+	// parent span context, if any. When the span is started with
+	// trace.WithNewRoot, the parent span context is replaced with an empty one.
 	ParentContext context.Context
-	TraceID       trace.TraceID
-	Name          string
-	Kind          trace.SpanKind
-	Attributes    []attribute.KeyValue
-	Links         []trace.Link
+
+	// TraceID identifies the trace the span belongs to.
+	TraceID trace.TraceID
+
+	// Name is the name of the span.
+	Name string
+
+	// Kind is the role the span plays in a trace.
+	Kind trace.SpanKind
+
+	// Attributes are the attributes the span is created with. Attributes
+	// added to the span later are not included.
+	Attributes []attribute.KeyValue
+
+	// Links are the links the span is created with.
+	Links []trace.Link
 }
 
 // SamplingDecision indicates whether a span is dropped, recorded and/or sampled.
