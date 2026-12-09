@@ -21,6 +21,9 @@ func (finishingOption) FinishEnabled() bool { return true }
 // Float64Counter, Int64UpDownCounter, and Float64UpDownCounter instruments using
 // Sum aggregation, and Int64Gauge and Float64Gauge instruments using LastValue
 // aggregation. Finish is a no-op for other aggregations.
+//
+// Combining this option with other experimental MeterProvider meter options
+// (such as [WithBinding] or [WithMeterConfigurator]) is not yet supported.
 func WithFinish() sdkmetric.Option {
 	return finishingOption{}
 }
