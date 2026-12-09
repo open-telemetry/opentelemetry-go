@@ -244,6 +244,43 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		assert.Equal(t, "A;Z", values[len(values)-1])
 	})
 
+	t.Run("colliding_repaired_series", func(t *testing.T) {
+		// Two distinct data points whose attribute values differ only in
+		// their invalid bytes export the same series once repaired. The
+		// registry rejects a collection holding duplicate series, so the
+		// later point is dropped and reported instead.
+		ctx := t.Context()
+
+		var handled error
+		originalHandler := otel.GetErrorHandler()
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+			handled = errors.Join(handled, err)
+		}))
+		defer otel.SetErrorHandler(originalHandler)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo(), WithoutScopeInfo())
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		counter, err := provider.Meter("scope").Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("user_agent", "Mozilla\xfe/5.0")))
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("user_agent", "Mozilla\xff/5.0")))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+		require.Len(t, got[0].Metric[0].Label, 1)
+		assert.Equal(t, "user_agent", got[0].Metric[0].Label[0].GetName())
+		assert.Equal(t, "Mozilla\uFFFD/5.0", got[0].Metric[0].Label[0].GetValue())
+		assert.ErrorIs(t, handled, errDuplicateSeries)
+	})
+
 	t.Run("exemplar_labels", func(t *testing.T) {
 		labels, err := attributesToLabels([]attribute.KeyValue{
 			attribute.String("user.agent", invalid),
