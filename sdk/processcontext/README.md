@@ -52,6 +52,7 @@ func main() {
     pub, err := processcontext.NewPublisher(res)
     if err != nil {
         // Not fatal, as external readers simply won't see the attributes.
+        // pub is nil here, so it must not be used.
         _ = err
     } else {
         defer pub.Shutdown(context.Background())
@@ -60,6 +61,8 @@ func main() {
     // ...run the application...
 
     // When resource attributes change (e.g., late K8s label injection):
-    _ = pub.Update(updatedRes)
+    if pub != nil {
+        _ = pub.Update(updatedRes)
+    }
 }
 ```
