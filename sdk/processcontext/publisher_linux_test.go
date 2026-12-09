@@ -80,16 +80,57 @@ func TestPublisherShutdownRemovesMapping(t *testing.T) {
 	assert.False(t, mappingInMaps(), "mapping must be absent after Shutdown")
 }
 
-func TestPublisherHeaderSignatureAndVersion(t *testing.T) {
-	r := makeResource(t, attribute.String("k", "v"))
-	pub, err := NewPublisher(r)
-	require.NoError(t, err)
-	defer pub.Shutdown(t.Context()) //nolint:errcheck
+func TestPublisherHeader(t *testing.T) {
+	tests := []struct {
+		name  string
+		check func(t *testing.T, pub *publisher, r *resource.Resource)
+	}{
+		{
+			name: "signature",
+			check: func(t *testing.T, pub *publisher, _ *resource.Resource) {
+				assert.Equal(t, []byte("OTEL_CTX"), pub.headerMem[0:8])
+			},
+		},
+		{
+			name: "version",
+			check: func(t *testing.T, pub *publisher, _ *resource.Resource) {
+				assert.Equal(t, uint32(2), binary.NativeEndian.Uint32(pub.headerMem[offVersion:]))
+			},
+		},
+		{
+			name: "payload pointer points into mapping",
+			check: func(t *testing.T, pub *publisher, _ *resource.Resource) {
+				hdr := pub.headerMem
+				payloadPtr := binary.NativeEndian.Uint64(hdr[offPayloadPtr:])
+				hdrStart := uint64(uintptr(unsafe.Pointer(&hdr[0])))
+				hdrEnd := hdrStart + uint64(len(hdr))
 
-	hdr := pub.impl.headerMem
-	require.GreaterOrEqual(t, len(hdr), headerSize)
-	assert.Equal(t, []byte("OTEL_CTX"), hdr[0:8])
-	assert.Equal(t, uint32(2), binary.NativeEndian.Uint32(hdr[offVersion:]))
+				// Small resource: payload fits inline, so PayloadPtr is within the header page.
+				assert.GreaterOrEqual(t, payloadPtr, hdrStart+headerSize)
+				assert.Less(t, payloadPtr, hdrEnd)
+			},
+		},
+		{
+			name: "payload size matches encoded",
+			check: func(t *testing.T, pub *publisher, r *resource.Resource) {
+				expected, err := encodeProcessContext(r)
+				require.NoError(t, err)
+				sz := binary.NativeEndian.Uint32(pub.headerMem[offPayloadSz:])
+				assert.Equal(t, uint32(len(expected)), sz)
+				assert.Equal(t, expected, readPayload(pub))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := makeResource(t, attribute.String("service.name", "header-test"))
+			pub, err := NewPublisher(r)
+			require.NoError(t, err)
+			defer pub.Shutdown(t.Context()) //nolint:errcheck
+
+			tt.check(t, pub.impl, r)
+		})
+	}
 }
 
 func TestPublisherTimestampNonZero(t *testing.T) {
@@ -103,35 +144,6 @@ func TestPublisherTimestampNonZero(t *testing.T) {
 	after := monotonicNs()
 	assert.GreaterOrEqual(t, ts, before, "timestamp must not predate publisher creation")
 	assert.LessOrEqual(t, ts, after, "timestamp must not exceed current time")
-}
-
-func TestPublisherPayloadPtrPointsIntoMapping(t *testing.T) {
-	r := makeResource(t, attribute.String("service.name", "ptr-test"))
-	pub, err := NewPublisher(r)
-	require.NoError(t, err)
-	defer pub.Shutdown(t.Context()) //nolint:errcheck
-
-	hdr := pub.impl.headerMem
-	payloadPtr := binary.NativeEndian.Uint64(hdr[offPayloadPtr:])
-	hdrStart := uint64(uintptr(unsafe.Pointer(&hdr[0])))
-	hdrEnd := hdrStart + uint64(len(hdr))
-
-	// Small resource: payload fits inline, so PayloadPtr is within the header page.
-	assert.GreaterOrEqual(t, payloadPtr, hdrStart+headerSize)
-	assert.Less(t, payloadPtr, hdrEnd)
-}
-
-func TestPublisherPayloadSizeMatchesEncoded(t *testing.T) {
-	r := makeResource(t, attribute.String("service.name", "size-test"))
-	pub, err := NewPublisher(r)
-	require.NoError(t, err)
-	defer pub.Shutdown(t.Context()) //nolint:errcheck
-
-	expected, err := encodeProcessContext(r)
-	require.NoError(t, err)
-	sz := binary.NativeEndian.Uint32(pub.impl.headerMem[offPayloadSz:])
-	assert.Equal(t, uint32(len(expected)), sz)
-	assert.Equal(t, expected, readPayload(pub.impl))
 }
 
 func TestPublisherUpdate(t *testing.T) {
@@ -183,11 +195,11 @@ func TestPublisherPayloadSpill(t *testing.T) {
 	assert.Nil(t, pub.impl.payloadMem, "initially no separate payload mapping")
 
 	// Build a resource whose encoded payload exceeds the inline area.
-	r2 := makeResource(t, attribute.String("k", strings.Repeat("v", len(pub.impl.headerMem)-headerSize)))
+	r2 := spillResource(t)
 	payload2, encErr := encodeProcessContext(r2)
 	require.NoError(t, encErr)
 	require.Greater(t, headerSize+len(payload2), len(pub.impl.headerMem),
-		"payload must exceed the inline area; increase attribute count if this fails")
+		"payload must exceed the inline area")
 
 	require.NoError(t, pub.Update(r2))
 
@@ -378,18 +390,11 @@ func TestUpdateSpillAllocFails(t *testing.T) {
 	defer pub.Shutdown(t.Context()) //nolint:errcheck
 
 	// Build a resource large enough to exceed the inline area of the header page.
-	attrs := make([]attribute.KeyValue, 0, 200)
-	for i := range 200 {
-		attrs = append(attrs, attribute.String(
-			fmt.Sprintf("key.%04d", i),
-			strings.Repeat("v", 20),
-		))
-	}
-	r2 := makeResource(t, attrs...)
+	r2 := spillResource(t)
 	payload, encErr := encodeProcessContext(r2)
 	require.NoError(t, encErr)
 	require.Greater(t, headerSize+len(payload), len(pub.impl.headerMem),
-		"payload must exceed the inline area; increase attribute count if this fails")
+		"payload must exceed the inline area")
 
 	origMemfd := memfdCreateFunc
 	memfdCreateFunc = func(_ string, _ int) (int, error) { return -1, unix.ENOSYS }
@@ -494,18 +499,31 @@ func TestNewPublisherSecondActiveFails(t *testing.T) {
 	require.NoError(t, pub2.Shutdown(t.Context()))
 }
 
-// bigResource returns a resource whose encoded payload exceeds the inline area
-// of the header page. Larger n yields a larger payload.
-func bigResource(t *testing.T, n int) *resource.Resource {
+// sizedResource returns a resource whose encoded payload is exactly size
+// bytes. It is independent of the system page size.
+func sizedResource(t *testing.T, size int) *resource.Resource {
 	t.Helper()
-	attrs := make([]attribute.KeyValue, 0, n)
-	for i := range n {
-		attrs = append(attrs, attribute.String(
-			fmt.Sprintf("key.%04d.padding.padding", i),
-			strings.Repeat("v", 10),
-		))
+	require.LessOrEqual(t, size, MaxPayloadSize)
+	n := size
+	for range 8 {
+		r := makeResource(t, attribute.String("k", strings.Repeat("v", n)))
+		payload, err := encodeProcessContext(r)
+		require.NoError(t, err)
+		if len(payload) == size {
+			return r
+		}
+		n -= len(payload) - size
+		require.Positive(t, n)
 	}
-	return makeResource(t, attrs...)
+	t.Fatalf("could not build a resource with a %d byte payload", size)
+	return nil
+}
+
+// spillResource returns a resource whose payload is the smallest that no
+// longer fits inline in a single page, so it must spill to its own mapping.
+func spillResource(t *testing.T) *resource.Resource {
+	t.Helper()
+	return sizedResource(t, pageAlign(1)-headerSize+1)
 }
 
 // tooLargeResource returns a resource whose payload exceeds MaxPayloadSize.
@@ -568,7 +586,7 @@ func TestNewPublisherErrors(t *testing.T) {
 		},
 		{
 			name: "spill allocation fails",
-			res:  func(t *testing.T) *resource.Resource { return bigResource(t, 500) },
+			res:  func(t *testing.T) *resource.Resource { return spillResource(t) },
 			setup: func(t *testing.T) {
 				orig := mmapFunc
 				calls := 0
@@ -593,7 +611,7 @@ func TestNewPublisherErrors(t *testing.T) {
 		},
 		{
 			name:    "not discoverable with spill",
-			res:     func(t *testing.T) *resource.Resource { return bigResource(t, 500) },
+			res:     func(t *testing.T) *resource.Resource { return spillResource(t) },
 			setup:   func(t *testing.T) { noMemfd(t); prctlFails(t) },
 			wantErr: "not discoverable",
 		},
@@ -647,14 +665,18 @@ func TestPublisherUpdateErrors(t *testing.T) {
 // TestPublisherSpillGrowth verifies an initially spilled payload, then grows
 // it past the existing spill mapping so the old mapping is replaced.
 func TestPublisherSpillGrowth(t *testing.T) {
-	pub, err := NewPublisher(bigResource(t, 500))
+	page := pageAlign(1)
+	if page >= MaxPayloadSize {
+		t.Skip("the first spill mapping already holds the maximum payload")
+	}
+	pub, err := NewPublisher(spillResource(t))
 	require.NoError(t, err)
 	defer pub.Shutdown(t.Context()) //nolint:errcheck
 
 	require.NotNil(t, pub.impl.payloadMem, "large initial payload must use a separate mapping")
 	oldLen := len(pub.impl.payloadMem)
 
-	r2 := bigResource(t, 1000)
+	r2 := sizedResource(t, oldLen+1)
 	payload2, err := encodeProcessContext(r2)
 	require.NoError(t, err)
 	require.Greater(t, len(payload2), oldLen, "new payload must outgrow the spill mapping")
