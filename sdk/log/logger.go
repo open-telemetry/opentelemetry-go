@@ -39,24 +39,13 @@ type logger struct {
 
 	provider             *LoggerProvider
 	instrumentationScope instrumentation.Scope
-
-	// recCntIncr increments the count of log records created. It will be nil
-	// if observability is disabled.
-	recCntIncr func(context.Context)
 }
 
 func newLogger(p *LoggerProvider, scope instrumentation.Scope) *logger {
-	l := &logger{
+	return &logger{
 		provider:             p,
 		instrumentationScope: scope,
 	}
-
-	var err error
-	l.recCntIncr, err = newRecordCounterIncr()
-	if err != nil {
-		otel.Handle(err)
-	}
-	return l
 }
 
 func (l *logger) Emit(ctx context.Context, r log.Record) {
@@ -94,8 +83,8 @@ func (l *logger) emit(ctx context.Context, r log.Record, processors []Processor)
 }
 
 func (l *logger) recordCreated(ctx context.Context) {
-	if l.recCntIncr != nil {
-		l.recCntIncr(ctx)
+	if inst := l.provider.inst; inst != nil {
+		inst.recordCreated(ctx)
 	}
 }
 

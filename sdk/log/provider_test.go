@@ -6,8 +6,11 @@ package log
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +18,7 @@ import (
 	"weak"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
@@ -26,7 +30,10 @@ import (
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/noop"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 const envVarResourceAttributes = "OTEL_RESOURCE_ATTRIBUTES"
@@ -727,6 +734,134 @@ func TestLoggerProviderReleasesLoggers(t *testing.T) {
 	live.Emit(t.Context(), log.Record{})
 	require.Len(t, proc.records, 1)
 	require.Equal(t, "scope", proc.records[0].InstrumentationScope().Name)
+}
+
+func TestLoggerProviderMeterHandoffAfterGC(t *testing.T) {
+	const childEnv = "OTEL_GO_TEST_LOGGER_METER_HANDOFF"
+	if os.Getenv(childEnv) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoggerProviderMeterHandoffAfterGC$")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+		return
+	}
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	p := NewLoggerProvider()
+	discarded := weak.Make(p.Logger("diagnostics").(*logger))
+	for range 5 {
+		runtime.GC()
+		if discarded.Value() == nil {
+			break
+		}
+	}
+	require.Nil(t, discarded.Value(), "diagnostics logger is still reachable")
+
+	var called bool
+	global.SetLogger(funcr.New(func(_, msg string) {
+		if strings.Contains(msg, "Meter created") {
+			called = true
+			p.Logger("diagnostics")
+		}
+	}, funcr.Options{Verbosity: 4}))
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+	require.True(t, called, "meter handoff did not invoke the logger")
+}
+
+func TestLoggerProviderConstructionDoesNotCreateMeter(t *testing.T) {
+	const childEnv = "OTEL_GO_TEST_LOGGER_CONSTRUCTION_METER"
+	if mode := os.Getenv(childEnv); mode != "" {
+		t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+		if mode == "handoff" {
+			otel.GetMeterProvider().Meter("boot")
+		} else {
+			otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+		}
+
+		var called int
+		global.SetLogger(funcr.New(func(_, msg string) {
+			if strings.Contains(msg, "Meter created") {
+				called++
+				if called < 4 {
+					_ = NewLoggerProvider()
+				}
+			}
+		}, funcr.Options{Verbosity: 4}))
+		if mode == "handoff" {
+			otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+			require.Equal(t, 1, called, "handoff callback should not create another meter")
+		} else {
+			_ = NewLoggerProvider()
+			require.Zero(t, called, "provider construction should not create a meter")
+		}
+		return
+	}
+
+	for _, mode := range []string{"handoff", "installed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoggerProviderConstructionDoesNotCreateMeter$")
+			cmd.Env = append(os.Environ(), childEnv+"="+mode)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(output))
+		})
+	}
+}
+
+func TestLoggerProviderObservabilityFlagAtFirstLogger(t *testing.T) {
+	original := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	reader := sdkmetric.NewManualReader()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+
+	disabled := NewLoggerProvider()
+	disabled.Logger("before").Emit(t.Context(), log.Record{})
+	pending := NewLoggerProvider()
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	disabled.Logger("still-disabled").Emit(t.Context(), log.Record{})
+	pending.Logger("enabled").Emit(t.Context(), log.Record{})
+	new(LoggerProvider).Logger("zero").Emit(t.Context(), log.Record{})
+
+	require.Equal(t, int64(2), collectLogCreatedCount(t, reader))
+}
+
+func TestLoggerProviderObservabilityMeterBinding(t *testing.T) {
+	original := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	firstReader := sdkmetric.NewManualReader()
+	secondReader := sdkmetric.NewManualReader()
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(firstReader)))
+	p := NewLoggerProvider()
+	p.Logger("first")
+
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(secondReader)))
+	p.Logger("second").Emit(t.Context(), log.Record{})
+
+	require.Equal(t, int64(1), collectLogCreatedCount(t, firstReader))
+	require.Zero(t, collectLogCreatedCount(t, secondReader))
+}
+
+func collectLogCreatedCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
+	t.Helper()
+	var data metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &data))
+	var count int64
+	for _, scope := range data.ScopeMetrics {
+		for _, metric := range scope.Metrics {
+			if metric.Name == (otelconv.SDKLogCreated{}).Name() {
+				for _, point := range metric.Data.(metricdata.Sum[int64]).DataPoints {
+					count += point.Value
+				}
+			}
+		}
+	}
+	return count
 }
 
 func TestLoggerProviderSweepRebuildsBelowQuarterOccupancy(t *testing.T) {

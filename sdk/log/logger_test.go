@@ -1060,7 +1060,7 @@ func TestLoggerObservability(t *testing.T) {
 
 			t.Setenv("OTEL_GO_X_OBSERVABILITY", strconv.FormatBool(tc.enabled))
 			provider := NewLoggerProvider()
-			l := newLogger(provider, instrumentation.Scope{})
+			l := provider.Logger("logger")
 			if tc.shutdown {
 				require.NoError(t, provider.Shutdown(t.Context()))
 			}
@@ -1146,14 +1146,18 @@ func TestLoggerObservabilityCountsBeforeFiltering(t *testing.T) {
 	assert.Equal(t, int64(2), createdCount())
 }
 
-func TestNewLoggerObservabilityErrorHandled(t *testing.T) {
+func TestFirstLoggerObservabilityErrorHandled(t *testing.T) {
 	errHandler := otel.GetErrorHandler()
 	t.Cleanup(func() {
 		otel.SetErrorHandler(errHandler)
 	})
 
 	var errs []error
-	eh := otel.ErrorHandlerFunc(func(e error) { errs = append(errs, e) })
+	var p *LoggerProvider
+	eh := otel.ErrorHandlerFunc(func(e error) {
+		errs = append(errs, e)
+		p.Logger("diagnostics")
+	})
 	otel.SetErrorHandler(eh)
 
 	orig := otel.GetMeterProvider()
@@ -1161,8 +1165,8 @@ func TestNewLoggerObservabilityErrorHandled(t *testing.T) {
 	otel.SetMeterProvider(&errMeterProvider{err: assert.AnError})
 
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-	l := newLogger(NewLoggerProvider(), instrumentation.Scope{})
-	_ = l
+	p = NewLoggerProvider()
+	p.Logger("test")
 	require.Len(t, errs, 1)
 	assert.ErrorIs(t, errs[0], assert.AnError)
 }
