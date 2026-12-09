@@ -91,6 +91,46 @@ func TestExporterConcurrentShutdownHonorsContext(t *testing.T) {
 	assert.NoError(t, <-firstErr)
 }
 
+func TestExporterQueuedExportAfterShutdownTimeout(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	url := startBlockingServer(t, &startedOnce, started, release)
+	t.Cleanup(unblock)
+
+	exp, err := New(
+		t.Context(),
+		WithEndpoint(url),
+		WithInsecure(),
+		WithTimeout(time.Minute),
+		WithRetry(RetryConfig{Enabled: false}),
+	)
+	require.NoError(t, err)
+
+	rm := &metricdata.ResourceMetrics{}
+	go func() { _ = exp.Export(t.Context(), rm) }()
+	<-started
+
+	// Queue a second Export behind the blocked one.
+	queued := make(chan error, 1)
+	go func() { queued <- exp.Export(t.Context(), rm) }()
+	time.Sleep(100 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, exp.Shutdown(ctx), context.DeadlineExceeded)
+
+	// Shutdown canceled the blocked export; the queued one must report the
+	// shutdown, not the cancellation Shutdown used to stop its predecessor.
+	select {
+	case err := <-queued:
+		require.ErrorIs(t, err, errShutdown)
+		require.NotErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued Export did not return")
+	}
+}
+
 // startBlockingServer returns the address of a gRPC server that accepts
 // requests and does not respond until release is closed.
 func startBlockingServer(t *testing.T, once *sync.Once, started, release chan struct{}) string {

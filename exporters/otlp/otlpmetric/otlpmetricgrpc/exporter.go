@@ -118,14 +118,15 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 
 	// Best effort upload of transformable metrics.
 	e.clientMu.Lock()
-	uploadCtx, release := ctx, func() {}
-	// Once shut down, stopCtx is canceled; keep the caller's context so the
-	// shutdown error is not masked by a cancellation error.
-	if _, stopped := e.client.(shutdownClient); !stopped {
-		uploadCtx, release = e.cancelOnStop(ctx)
+	if e.stopCtx.Err() != nil {
+		// Shutdown is done or its context expired and it canceled stopCtx. Report
+		// that, not the cancellation Shutdown used to stop an earlier export.
+		upErr = errShutdown
+	} else {
+		uploadCtx, release := e.cancelOnStop(ctx)
+		code, upErr = e.client.uploadMetrics(uploadCtx, otlpRm)
+		release()
 	}
-	code, upErr = e.client.uploadMetrics(uploadCtx, otlpRm)
-	release()
 	e.clientMu.Unlock()
 
 	if upErr != nil {
@@ -168,7 +169,9 @@ func (*Exporter) ForceFlush(ctx context.Context) error {
 //
 // Shutdown waits for an in-flight Export to complete. If ctx is done first,
 // that Export is canceled and the context error is returned once the Exporter
-// has released its resources.
+// has released its resources. Shutdown cannot release them until that Export
+// returns, so it can still block past ctx if the in-flight upload does not
+// honor cancellation.
 //
 // A Shutdown call made while another is in progress waits for it to finish, or
 // returns its own context error if ctx is done first.
@@ -176,6 +179,9 @@ func (*Exporter) ForceFlush(ctx context.Context) error {
 // This method is safe to call concurrently.
 func (e *Exporter) Shutdown(ctx context.Context) error {
 	if e.shutdownStarted.Swap(true) {
+		// Check shutdownDone first: if it and ctx.Done() are both ready, the
+		// select below picks at random and could report ctx.Err() for a
+		// shutdown that has already finished.
 		select {
 		case <-e.shutdownDone:
 			return errShutdown
