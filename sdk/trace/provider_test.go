@@ -1170,6 +1170,39 @@ func TestTracerProviderObservabilityReentrantSameScope(t *testing.T) {
 	}
 }
 
+func TestTracerProviderObservabilityRetriesAfterPanic(t *testing.T) {
+	origMP := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(origMP) })
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
+	const scope = "diagnostics"
+	p := NewTracerProvider()
+	origLogger := global.GetLogger()
+	t.Cleanup(func() { global.SetLogger(origLogger) })
+	var calls int
+	var held trace.Tracer
+	global.SetLogger(funcr.New(func(_, msg string) {
+		if strings.Contains(msg, "Meter created") {
+			calls++
+			require.LessOrEqual(t, calls, 2, "setup re-entered during retry")
+			tr := p.Tracer(scope)
+			if calls == 1 {
+				held = tr
+				panic("transient diagnostic panic")
+			}
+			require.Same(t, held, tr)
+		}
+	}, funcr.Options{Verbosity: 4}))
+
+	require.PanicsWithValue(t, "transient diagnostic panic", func() { p.Tracer(scope) })
+	tr := p.Tracer(scope)
+	require.Same(t, held, tr)
+	require.NotNil(t, tr.(*tracer).inst.Load(), "retry should set up observability")
+	require.Same(t, held, p.Tracer(scope))
+	require.Equal(t, 2, calls, "setup should retry once")
+}
+
 func TestTracerProviderObservabilityErrorsHandled(t *testing.T) {
 	handler.Reset()
 

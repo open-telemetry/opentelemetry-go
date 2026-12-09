@@ -22,6 +22,9 @@ type tracer struct {
 
 	// inst is published once, after the tracer is available from its provider.
 	inst atomic.Pointer[observ.Tracer]
+	// retryObservability is set if setup exited before returning. It is
+	// protected by provider.mu.
+	retryObservability bool
 }
 
 var _ trace.Tracer = &tracer{}

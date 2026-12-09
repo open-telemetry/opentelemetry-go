@@ -76,11 +76,12 @@ func (p *tracerProvider) setDelegate(provider trace.TracerProvider) {
 // Tracer implements TracerProvider.
 func (p *tracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
 	p.mtx.Lock()
-	defer p.mtx.Unlock()
-
-	if p.delegate != nil {
-		return p.delegate.Tracer(name, opts...)
+	if delegate := p.delegate; delegate != nil {
+		// The delegate can call back into this provider.
+		p.mtx.Unlock()
+		return delegate.Tracer(name, opts...)
 	}
+	defer p.mtx.Unlock()
 
 	// At this moment it is guaranteed that no sdk is installed, save the tracer in the tracers map.
 

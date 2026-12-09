@@ -179,13 +179,17 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		Attributes: attrs,
 	}
 
-	t, created := func() (*tracer, bool) {
+	t, setup := func() (*tracer, bool) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.isShutdown.Load() {
 			return nil, false
 		}
 		if t := p.tracers[is].Value(); t != nil {
+			if t.retryObservability {
+				t.retryObservability = false
+				return t, true
+			}
 			return t, false
 		}
 		p.tracerCacheMissesUntilSweep--
@@ -202,13 +206,13 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 	if t == nil {
 		return noop.NewTracerProvider().Tracer(name, opts...)
 	}
-	if !created {
+	if !setup {
 		return t
 	}
 
 	// Meter providers may call back into Tracer, including for this scope.
 	// Cache the tracer first and initialize its metrics outside the lock.
-	inst, err := observ.NewTracer()
+	inst, err := p.prepareTracerObservability(t)
 	if p.isShutdown.Load() {
 		return noop.NewTracerProvider().Tracer(name, opts...)
 	}
@@ -231,6 +235,22 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		is.Attributes,
 	)
 	return t
+}
+
+func (p *TracerProvider) prepareTracerObservability(t *tracer) (observ.Tracer, error) {
+	finished := false
+	defer func() {
+		if !finished {
+			// Keep the tracer available for reentrant lookups and let the
+			// next lookup retry if a callback interrupted setup.
+			p.mu.Lock()
+			t.retryObservability = true
+			p.mu.Unlock()
+		}
+	}()
+	inst, err := observ.NewTracer()
+	finished = true
+	return inst, err
 }
 
 // sweepTracers removes stale entries and resets the sweep interval.

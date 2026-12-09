@@ -117,6 +117,28 @@ func TestTraceProviderDelegates(t *testing.T) {
 	assert.True(t, called, "expected configured TraceProvider to be called")
 }
 
+func TestTraceProviderReentrantDelegation(t *testing.T) {
+	p := new(tracerProvider)
+	want := new(noop.Tracer)
+	var calls int
+	p.setDelegate(fnTracerProvider{
+		tracer: func(name string, _ ...trace.TracerOption) trace.Tracer {
+			calls++
+			if calls == 1 {
+				// Fail instead of blocking if the delegate is called under the lock.
+				if assert.True(t, p.mtx.TryLock(), "forwarding mutex held during delegate call") {
+					p.mtx.Unlock()
+					assert.Same(t, want, p.Tracer(name))
+				}
+			}
+			return want
+		},
+	})
+
+	assert.Same(t, want, p.Tracer("diagnostics"))
+	assert.Equal(t, 2, calls)
+}
+
 func TestTraceProviderDelegatesConcurrentSafe(t *testing.T) {
 	ResetForTest(t)
 
