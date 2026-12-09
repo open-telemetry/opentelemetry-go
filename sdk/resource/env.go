@@ -24,8 +24,11 @@ const (
 	svcNameKey = "OTEL_SERVICE_NAME"
 )
 
-// errMissingValue is returned when a resource value is missing.
-var errMissingValue = fmt.Errorf("%w: missing value", ErrPartialResource)
+var (
+	// errMissingValue is returned when a resource value is missing.
+	errMissingValue = fmt.Errorf("%w: missing value", ErrPartialResource)
+	errMissingKey   = errors.New("missing key")
+)
 
 // fromEnv is a Detector that implements the Detector and collects
 // resources from environment.  This Detector is included as a
@@ -71,16 +74,16 @@ func constructOTResources(s string) (*Resource, error) {
 	}
 	pairs := strings.Split(s, ",")
 	var attrs []attribute.KeyValue
-	var invalid bool
+	var missingValue, missingKey bool
 	for _, p := range pairs {
 		k, v, found := strings.Cut(p, "=")
 		if !found {
-			invalid = true
+			missingValue = true
 			continue
 		}
 		key := strings.TrimSpace(k)
 		if key == "" {
-			invalid = true
+			missingKey = true
 			continue
 		}
 		v = strings.TrimSpace(v)
@@ -94,8 +97,11 @@ func constructOTResources(s string) (*Resource, error) {
 		attrs = append(attrs, attribute.String(key, val))
 	}
 	var err error
-	if invalid {
+	if missingValue {
 		err = errMissingValue
+	}
+	if missingKey {
+		err = errors.Join(err, fmt.Errorf("%w: %w", ErrPartialResource, errMissingKey))
 	}
 	return NewSchemaless(attrs...), err
 }
