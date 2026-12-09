@@ -711,6 +711,19 @@ func TestConfigs(t *testing.T) {
 			},
 		},
 		{
+			name: "Test Environment Invalid Signal Specific Protocol Only",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/jsn",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) {
+				if grpcOption {
+					assert.Equal(t, ProtocolGRPC, c.Traces.Protocol)
+				} else {
+					assert.Equal(t, ProtocolHTTPProtobuf, c.Traces.Protocol)
+				}
+			},
+		},
+		{
 			name: "Test Mixed Environment and With Protocol",
 			opts: []GenericOption{
 				WithProtocol(ProtocolHTTPProtobuf),
