@@ -255,6 +255,17 @@ func TestAtomicStore64(t *testing.T) {
 	assert.Equal(t, uint64(0xDEADBEEFCAFEBABE), got)
 }
 
+// TestPrctlSetVMANameFuncError calls the real prctl hook on a region that is
+// no longer mapped, which the kernel must reject.
+func TestPrctlSetVMANameFuncError(t *testing.T) {
+	mem, err := unix.Mmap(-1, 0, pageAlign(1), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	require.NoError(t, err)
+	require.NoError(t, unix.Munmap(mem))
+
+	name := []byte("OTEL_CTX\x00")
+	assert.Error(t, prctlSetVMANameFunc(unsafe.Pointer(&mem[0]), uintptr(len(mem)), &name[0]))
+}
+
 func TestInvalidateTimestamp(t *testing.T) {
 	mem := make([]byte, 64)
 	atomicStore64(mem, offTimestamp, 42)
@@ -397,19 +408,19 @@ func TestUpdateSpillAllocFails(t *testing.T) {
 func TestNameVMA(t *testing.T) {
 	tests := []struct {
 		name    string
-		errno   unix.Errno
+		hookErr error
 		wantErr error
 	}{
 		{name: "success"},
-		{name: "error", errno: unix.EINVAL, wantErr: unix.EINVAL},
+		{name: "error", hookErr: unix.EINVAL, wantErr: unix.EINVAL},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			orig := syscall6Func
-			syscall6Func = func(_, _, _, _, _, _, _ uintptr) (uintptr, uintptr, unix.Errno) {
-				return 0, 0, tt.errno
+			orig := prctlSetVMANameFunc
+			prctlSetVMANameFunc = func(_ unsafe.Pointer, _ uintptr, _ *byte) error {
+				return tt.hookErr
 			}
-			defer func() { syscall6Func = orig }()
+			defer func() { prctlSetVMANameFunc = orig }()
 
 			err := nameVMA(make([]byte, pageAlign(1)))
 			if tt.wantErr == nil {
@@ -524,11 +535,11 @@ func TestNewPublisherErrors(t *testing.T) {
 		t.Cleanup(func() { memfdCreateFunc = orig })
 	}
 	prctlFails := func(t *testing.T) {
-		orig := syscall6Func
-		syscall6Func = func(_, _, _, _, _, _, _ uintptr) (uintptr, uintptr, unix.Errno) {
-			return 0, 0, unix.EINVAL
+		orig := prctlSetVMANameFunc
+		prctlSetVMANameFunc = func(_ unsafe.Pointer, _ uintptr, _ *byte) error {
+			return unix.EINVAL
 		}
-		t.Cleanup(func() { syscall6Func = orig })
+		t.Cleanup(func() { prctlSetVMANameFunc = orig })
 	}
 
 	tests := []struct {

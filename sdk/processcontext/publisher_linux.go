@@ -242,9 +242,31 @@ var mmapFunc = unix.Mmap
 // clock-fallback paths in monotonicNs.
 var clockGettimeFunc = unix.ClockGettime
 
-// syscall6Func issues a raw 6-argument syscall. Overridable in tests to
-// exercise the nameVMA success and error paths without kernel dependency.
-var syscall6Func = unix.Syscall6
+// prctlSetVMANameFunc issues prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME) for the
+// region [addr, addr+length) with the given NUL-terminated name. Overridable
+// in tests to exercise the nameVMA success and error paths without kernel
+// dependency.
+//
+// The hook takes pointer-typed arguments, and the default implementation
+// converts them to uintptr directly in the unix.Syscall6 call expression. That
+// is the form for which the compiler keeps the referenced memory alive and
+// unmoved until the syscall returns. Converting earlier or passing a uintptr
+// through a function variable would lose that guarantee.
+var prctlSetVMANameFunc = func(addr unsafe.Pointer, length uintptr, name *byte) error {
+	_, _, errno := unix.Syscall6(
+		unix.SYS_PRCTL,
+		prSetVMA,
+		prSetVMAAnon,
+		uintptr(addr),
+		length,
+		uintptr(unsafe.Pointer(name)),
+		0,
+	)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
 
 // allocMapping creates the mmap'd region. It tries memfd first. On failure
 // falls back to a MAP_PRIVATE|MAP_ANONYMOUS mapping. Returns whether memfd
@@ -287,19 +309,7 @@ func allocMapping(size int) (mem []byte, hasMemfd bool, err error) {
 // 5.17+ with CONFIG_ANON_VMA_NAME.
 func nameVMA(mem []byte) error {
 	name := append([]byte("OTEL_CTX"), 0) // NUL-terminated
-	_, _, errno := syscall6Func(
-		unix.SYS_PRCTL,
-		prSetVMA,
-		prSetVMAAnon,
-		uintptr(unsafe.Pointer(&mem[0])),
-		uintptr(len(mem)),
-		uintptr(unsafe.Pointer(&name[0])),
-		0,
-	)
-	if errno != 0 {
-		return errno
-	}
-	return nil
+	return prctlSetVMANameFunc(unsafe.Pointer(&mem[0]), uintptr(len(mem)), &name[0])
 }
 
 // invalidateTimestamp zeroes the timestamp to tell readers an update is in
