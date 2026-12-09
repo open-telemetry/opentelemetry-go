@@ -34,6 +34,7 @@ with further details in the [versioning policy](VERSIONING.md).
   Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
 - Return an error wrapping `resource.ErrPartialResource` from `fromEnv.Detect` and `resource.New` when `WithFromEnv` parses an `OTEL_RESOURCE_ATTRIBUTES` entry with an empty key in `go.opentelemetry.io/otel/sdk/resource`. (#9766)
+- Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
