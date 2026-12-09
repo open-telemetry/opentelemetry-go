@@ -214,7 +214,9 @@ func (r *PeriodicReader) run(ctx context.Context, interval time.Duration) {
 		select {
 		case <-ticker.C:
 			err := r.collectAndExport(ctx)
-			if err != nil {
+			// Shutdown cancels ctx to stop an in-flight export before flushing
+			// pending data itself. That cancellation is expected, not a failure.
+			if err != nil && (ctx.Err() == nil || !errors.Is(err, context.Canceled)) {
 				otel.Handle(err)
 			}
 		case errCh := <-r.flushCh:

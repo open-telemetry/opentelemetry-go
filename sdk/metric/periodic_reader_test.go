@@ -811,6 +811,73 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 	})
 }
 
+func TestPeriodicReaderShutdownDuringExport(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		handled []error
+	)
+	setErrorHandler(t, otel.ErrorHandlerFunc(func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		handled = append(handled, err)
+	}))
+
+	started := make(chan struct{})
+	var calls atomic.Int64
+	exp := &fnExporter{
+		exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+			// Only the periodic export blocks. The export Shutdown performs
+			// to flush pending data returns right away.
+			if calls.Add(1) == 1 {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		},
+	}
+	r := NewPeriodicReader(exp, WithInterval(time.Millisecond))
+	r.register(testSDKProducer{})
+
+	<-started
+	require.NoError(t, r.Shutdown(t.Context()))
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, handled, "Shutdown canceling the periodic export is not an error")
+}
+
+func TestPeriodicReaderExportErrorHandled(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		handled []error
+	)
+	setErrorHandler(t, otel.ErrorHandlerFunc(func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		handled = append(handled, err)
+	}))
+
+	exp := &fnExporter{
+		exportFunc: func(context.Context, *metricdata.ResourceMetrics) error {
+			return assert.AnError
+		},
+	}
+	r := NewPeriodicReader(exp, WithInterval(time.Millisecond))
+	r.register(testSDKProducer{})
+	t.Cleanup(func() { _ = r.Shutdown(context.WithoutCancel(t.Context())) })
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(handled) > 0
+	}, 5*time.Second, time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.ErrorIs(t, handled[0], assert.AnError, "genuine export errors are still reported")
+}
+
 func TestPeriodicReaderMultipleForceFlush(t *testing.T) {
 	ctx := t.Context()
 	r := NewPeriodicReader(new(fnExporter), WithProducer(testExternalProducer{}))
