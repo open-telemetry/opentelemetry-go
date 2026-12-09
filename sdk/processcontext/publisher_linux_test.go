@@ -255,6 +255,13 @@ func TestAtomicStore64(t *testing.T) {
 	assert.Equal(t, uint64(0xDEADBEEFCAFEBABE), got)
 }
 
+func TestInvalidateTimestamp(t *testing.T) {
+	mem := make([]byte, 64)
+	atomicStore64(mem, offTimestamp, 42)
+	invalidateTimestamp(mem)
+	assert.Zero(t, readTS(mem))
+}
+
 type noopOption struct{ applied bool }
 
 func (o *noopOption) apply(_ *config) { o.applied = true }

@@ -148,7 +148,7 @@ func (p *publisher) update(r *resource.Resource) error {
 		p.payloadMem = newPayloadMem
 
 		// Seqlock update protocol: zero timestamp -> write fields -> new timestamp.
-		atomicStore64(p.headerMem, offTimestamp, 0)
+		invalidateTimestamp(p.headerMem)
 		p.writePayload(payload)
 		atomicStore64(p.headerMem, offTimestamp, p.nextTS())
 
@@ -159,7 +159,7 @@ func (p *publisher) update(r *resource.Resource) error {
 		}
 	} else {
 		// Payload fits inline or in the existing separate mapping.
-		atomicStore64(p.headerMem, offTimestamp, 0)
+		invalidateTimestamp(p.headerMem)
 		p.writePayload(payload)
 		atomicStore64(p.headerMem, offTimestamp, p.nextTS())
 	}
@@ -300,6 +300,16 @@ func nameVMA(mem []byte) error {
 		return errno
 	}
 	return nil
+}
+
+// invalidateTimestamp zeroes the timestamp to tell readers an update is in
+// progress. A plain atomic store is only a release operation on weakly ordered
+// architectures such as arm64. It orders earlier accesses but lets the payload
+// writes that follow become visible before the zero. The spec's update
+// protocol requires the zero to be visible first, so use an atomic swap, which
+// is acquire-release and keeps later writes from moving above it.
+func invalidateTimestamp(mem []byte) {
+	atomic.SwapUint64((*uint64)(unsafe.Pointer(&mem[offTimestamp])), 0)
 }
 
 // atomicStore64 writes v to mem[off:off+8] with sequential-consistency
