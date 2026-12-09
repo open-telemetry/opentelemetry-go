@@ -25,11 +25,11 @@ var _ log.LoggerProvider = (*loggerProvider)(nil)
 
 func (p *loggerProvider) Logger(name string, options ...log.LoggerOption) log.Logger {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.delegate != nil {
-		return p.delegate.Logger(name, options...)
+	if delegate := p.delegate; delegate != nil {
+		p.mu.Unlock()
+		return delegate.Logger(name, options...)
 	}
+	defer p.mu.Unlock()
 
 	cfg := log.NewLoggerConfig(options...)
 	key := il{
@@ -56,13 +56,14 @@ func (p *loggerProvider) Logger(name string, options ...log.LoggerOption) log.Lo
 
 func (p *loggerProvider) setDelegate(provider log.LoggerProvider) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	p.delegate = provider
-	for _, l := range p.loggers {
+	loggers := p.loggers
+	p.loggers = nil // Only set logger delegates once.
+	p.mu.Unlock()
+
+	for _, l := range loggers {
 		l.setDelegate(provider)
 	}
-	p.loggers = nil // Only set logger delegates once.
 }
 
 type logger struct {

@@ -15,9 +15,11 @@ import (
 	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
-// newRecordCounterIncr returns a function that increments the log record
-// counter metric. If observability is disabled, it returns nil.
-func newRecordCounterIncr() (func(context.Context), error) {
+type loggerInstrumentation struct {
+	created metric.Int64Counter
+}
+
+func newLoggerInstrumentation() (*loggerInstrumentation, error) {
 	if !x.Observability.Enabled() {
 		return nil, nil
 	}
@@ -30,10 +32,11 @@ func newRecordCounterIncr() (func(context.Context), error) {
 
 	created, err := otelconv.NewSDKLogCreated(m)
 	if err != nil {
-		err = fmt.Errorf("failed to create log created metric: %w", err)
-		return nil, err
+		return nil, fmt.Errorf("failed to create log created metric: %w", err)
 	}
-	inst := created.Inst()
-	f := func(ctx context.Context) { inst.Add(ctx, 1) }
-	return f, nil
+	return &loggerInstrumentation{created: created.Inst()}, nil
+}
+
+func (i *loggerInstrumentation) recordCreated(ctx context.Context) {
+	i.created.Add(ctx, 1)
 }

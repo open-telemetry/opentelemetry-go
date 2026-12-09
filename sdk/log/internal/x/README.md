@@ -15,6 +15,8 @@ See the [Compatibility and Stability](#compatibility-and-stability) section for 
 The Logs SDK can be configured to provide observability about itself using OpenTelemetry metrics.
 
 To opt-in, set the environment variable `OTEL_GO_X_OBSERVABILITY` to `true`.
+Set it before calling `NewLoggerProvider`; a zero-value `LoggerProvider` does not
+initialize `otel.sdk.log.created`.
 
 When enabled, the SDK will create the following metrics using the global `MeterProvider`:
 
