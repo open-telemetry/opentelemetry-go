@@ -85,7 +85,7 @@ func BenchmarkLoggerEmitObservability(b *testing.B) {
 	mp := metric.NewMeterProvider(metric.WithReader(reader), metric.WithView(dropBLPMetrics))
 	otel.SetMeterProvider(mp)
 
-	run := func(logger *logger) func(b *testing.B) {
+	run := func(logger log.Logger) func(b *testing.B) {
 		return func(b *testing.B) {
 			b.ResetTimer()
 			b.ReportAllocs()
@@ -97,13 +97,11 @@ func BenchmarkLoggerEmitObservability(b *testing.B) {
 		}
 	}
 
-	scope := instrumentation.Scope{}
-
-	b.Run("Disabled", run(newLogger(NewLoggerProvider(), scope)))
+	b.Run("Disabled", run(NewLoggerProvider().Logger("benchmark")))
 
 	b.Run("Enabled", func(b *testing.B) {
 		b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-		run(newLogger(NewLoggerProvider(), scope))(b)
+		run(NewLoggerProvider().Logger("benchmark"))(b)
 	})
 
 	var rm metricdata.ResourceMetrics

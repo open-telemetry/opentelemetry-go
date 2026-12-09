@@ -771,32 +771,144 @@ func TestLoggerProviderMeterHandoffAfterGC(t *testing.T) {
 	require.True(t, called, "meter handoff did not invoke the logger")
 }
 
-func TestLoggerProviderObservabilityFlagAtConstruction(t *testing.T) {
+func TestLoggerProviderConstructionDoesNotCreateMeter(t *testing.T) {
+	const childEnv = "OTEL_GO_TEST_LOGGER_CONSTRUCTION_METER"
+	if mode := os.Getenv(childEnv); mode != "" {
+		t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+		if mode == "handoff" {
+			otel.GetMeterProvider().Meter("boot")
+		} else {
+			otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+		}
+
+		var called int
+		global.SetLogger(funcr.New(func(_, msg string) {
+			if strings.Contains(msg, "Meter created") {
+				called++
+				if called < 4 {
+					_ = NewLoggerProvider()
+				}
+			}
+		}, funcr.Options{Verbosity: 4}))
+		if mode == "handoff" {
+			otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+			require.Equal(t, 1, called, "handoff callback should not create another meter")
+		} else {
+			_ = NewLoggerProvider()
+			require.Zero(t, called, "provider construction should not create a meter")
+		}
+		return
+	}
+
+	for _, mode := range []string{"handoff", "installed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoggerProviderConstructionDoesNotCreateMeter$")
+			cmd.Env = append(os.Environ(), childEnv+"="+mode)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(output))
+		})
+	}
+}
+
+func TestLoggerProviderObservabilityFlagAtFirstLogger(t *testing.T) {
 	original := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
 	reader := sdkmetric.NewManualReader()
 	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
-	without := NewLoggerProvider()
+	disabled := NewLoggerProvider()
+	disabled.Logger("before").Emit(t.Context(), log.Record{})
+	pending := NewLoggerProvider()
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-	without.Logger("before").Emit(t.Context(), log.Record{})
+	disabled.Logger("still-disabled").Emit(t.Context(), log.Record{})
+	pending.Logger("enabled").Emit(t.Context(), log.Record{})
 	new(LoggerProvider).Logger("zero").Emit(t.Context(), log.Record{})
-	NewLoggerProvider().Logger("after").Emit(t.Context(), log.Record{})
 
+	require.Equal(t, int64(2), collectLogCreatedCount(t, reader))
+}
+
+func TestLoggerProviderObservabilityMeterBinding(t *testing.T) {
+	original := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	firstReader := sdkmetric.NewManualReader()
+	secondReader := sdkmetric.NewManualReader()
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(firstReader)))
+	p := NewLoggerProvider()
+	p.Logger("first")
+
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(secondReader)))
+	p.Logger("second").Emit(t.Context(), log.Record{})
+
+	require.Equal(t, int64(1), collectLogCreatedCount(t, firstReader))
+	require.Zero(t, collectLogCreatedCount(t, secondReader))
+}
+
+func collectLogCreatedCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
+	t.Helper()
 	var data metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &data))
-	var created int64
+	var count int64
 	for _, scope := range data.ScopeMetrics {
 		for _, metric := range scope.Metrics {
 			if metric.Name == (otelconv.SDKLogCreated{}).Name() {
 				for _, point := range metric.Data.(metricdata.Sum[int64]).DataPoints {
-					created += point.Value
+					count += point.Value
 				}
 			}
 		}
 	}
-	require.Equal(t, int64(1), created)
+	return count
+}
+
+func TestLoggerCacheAllStale(t *testing.T) {
+	for _, size := range []int{loggerCacheSweepBatchSize, 4*minLoggerCacheSweepInterval + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			cache := loggerCache{
+				entries:          make(map[instrumentation.Scope]weak.Pointer[logger]),
+				missesUntilSweep: 1,
+				peakSize:         size,
+			}
+			if size > loggerCacheSweepBatchSize {
+				cache.scopes = new(loggerScopeQueue)
+			}
+			for i := range size {
+				scope := instrumentation.Scope{Name: strconv.Itoa(i)}
+				cache.entries[scope] = weak.Pointer[logger]{}
+				if cache.scopes != nil {
+					cache.scopes.push(scope)
+				}
+			}
+
+			if cache.scopes == nil {
+				cache.missesUntilSweep = minLoggerCacheSweepInterval
+				for range minLoggerCacheSweepInterval - 1 {
+					cache.maintain()
+				}
+				require.Len(t, cache.entries, size, "small cache swept before the interval")
+			}
+			for range max(1, (size+loggerCacheSweepBatchSize-1)/loggerCacheSweepBatchSize) {
+				cache.maintain()
+			}
+			require.Empty(t, cache.entries)
+			require.Nil(t, cache.previousEntries)
+			require.Equal(t, minLoggerCacheSweepInterval, cache.missesUntilSweep)
+			if cache.scopes != nil {
+				require.Nil(t, cache.scopes.first)
+				require.Nil(t, cache.scopes.last)
+			}
+
+			scope := instrumentation.Scope{Name: "new"}
+			l := &logger{instrumentationScope: scope}
+			cache.store(scope, l)
+			require.Same(t, l, cache.lookup(scope).Value())
+			runtime.KeepAlive(l)
+		})
+	}
 }
 
 func TestLoggerCacheBoundsSweepAndRebuildWork(t *testing.T) {

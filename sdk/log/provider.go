@@ -87,6 +87,7 @@ type LoggerProvider struct {
 	attributeValueLengthLimit int
 	attributeValueDepthLimit  int
 	allowDupKeys              bool
+	instOnce                  sync.Once
 	inst                      *loggerInstrumentation
 
 	loggersMu sync.Mutex
@@ -110,11 +111,10 @@ var _ log.LoggerProvider = (*LoggerProvider)(nil)
 // Resource and no Processors. Processors cannot be added after a LoggerProvider
 // is created. This means the returned LoggerProvider, one created with no
 // Processors, will perform no operations.
-// SDK observability is initialized during construction when its feature flag
-// is enabled.
+// SDK observability is initialized when the first Logger is requested.
 func NewLoggerProvider(opts ...LoggerProviderOption) *LoggerProvider {
 	cfg := newProviderConfig(opts)
-	p := &LoggerProvider{
+	return &LoggerProvider{
 		resource:                  cfg.resource,
 		processors:                cfg.processors,
 		attributeCountLimit:       cfg.attrCntLim.Value,
@@ -122,12 +122,6 @@ func NewLoggerProvider(opts ...LoggerProviderOption) *LoggerProvider {
 		attributeValueDepthLimit:  cfg.attrValDepthLim.Value,
 		allowDupKeys:              cfg.allowDupKeys.Value,
 	}
-	inst, err := newLoggerInstrumentation()
-	p.inst = inst
-	if err != nil {
-		otel.Handle(err)
-	}
-	return p
 }
 
 // Logger returns a new [log.Logger] with the provided name and configuration.
@@ -145,6 +139,7 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 	if p.stopped.Load() {
 		return noop.NewLoggerProvider().Logger(name, opts...)
 	}
+	p.initInstrumentation()
 
 	cfg := log.NewLoggerConfig(opts...)
 	attrs := cfg.InstrumentationAttributes()
@@ -174,6 +169,18 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 	l := newLogger(p, scope)
 	p.loggers.store(scope, l)
 	return l
+}
+
+func (p *LoggerProvider) initInstrumentation() {
+	var err error
+	p.instOnce.Do(func() {
+		p.inst, err = newLoggerInstrumentation()
+	})
+	if err != nil {
+		// Error handlers may create loggers, so call them after Once releases
+		// its lock.
+		otel.Handle(err)
+	}
 }
 
 func (p *LoggerProvider) attrValueDepthLimit() int {
