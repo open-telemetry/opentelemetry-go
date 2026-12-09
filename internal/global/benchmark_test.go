@@ -14,7 +14,7 @@ func BenchmarkLoggerProviderDelegatedLogger(b *testing.B) {
 	p.setDelegate(noop.NewLoggerProvider())
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = p.Logger("benchmark")
+		p.Logger("benchmark")
 	}
 }
 
