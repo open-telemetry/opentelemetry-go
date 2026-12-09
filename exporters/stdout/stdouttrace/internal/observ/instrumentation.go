@@ -17,8 +17,8 @@ import (
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace/internal"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace/internal/x"
 	"go.opentelemetry.io/otel/metric"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 const (
@@ -80,6 +80,8 @@ func put[T any](p *sync.Pool, s *[]T) {
 	p.Put(s)
 }
 
+// ComponentName returns the component name for the exporter with the
+// provided ID.
 func ComponentName(id int64) string {
 	return fmt.Sprintf("%s/%d", ComponentType, id)
 }
@@ -136,7 +138,7 @@ func NewInstrumentation(id int64) (*Instrumentation, error) {
 	}
 	i.exportedSpans = exportedSpans.Inst()
 
-	opDuration, e := otelconv.NewSDKExporterOperationDuration(m)
+	opDuration, e := otelconv.NewSDKExporterOperationDuration(m, metric.WithExplicitBucketBoundaries())
 	if e != nil {
 		e = fmt.Errorf("failed to create operation duration metric: %w", e)
 		err = errors.Join(err, e)

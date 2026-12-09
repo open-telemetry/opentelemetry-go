@@ -23,7 +23,7 @@ import (
 	rpb "go.opentelemetry.io/proto/otlp/resource/v1"
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc/internal"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 var (
@@ -162,6 +162,8 @@ var (
 	}
 )
 
+// Client is the interface an otlpmetric exporter's client must implement to
+// be tested by RunClientTests.
 type Client interface {
 	UploadMetrics(context.Context, *mpb.ResourceMetrics) error
 	ForceFlush(context.Context) error

@@ -11,10 +11,15 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"go.opentelemetry.io/otel/internal/global"
 )
 
 const WeakKey = `
@@ -227,6 +232,99 @@ func TestEnvConfig(t *testing.T) {
 			expectedOptions: []testOption{},
 		},
 		{
+			name: "with a zero duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "0"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{
+				{
+					TestDuration: 0,
+				},
+			},
+		},
+		{
+			name: "with a negative duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "-1"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{},
+		},
+		{
+			name: "with the largest duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "9223372036854"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{
+				{
+					TestDuration: 9223372036854 * time.Millisecond,
+				},
+			},
+		},
+		{
+			name: "with an overflowing duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "9223372036855"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{},
+		},
+		{
+			name: "with a max int64 duration config",
+			reader: EnvOptionsReader{
+				GetEnv: func(n string) string {
+					if n == "HELLO" {
+						return "9223372036854775807"
+					}
+					return ""
+				},
+			},
+			configs: []ConfigFn{
+				WithDuration("HELLO", func(v time.Duration) {
+					options = append(options, testOption{TestDuration: v})
+				}),
+			},
+			expectedOptions: []testOption{},
+		},
+		{
 			name: "with headers",
 			reader: EnvOptionsReader{
 				GetEnv: func(n string) string {
@@ -276,7 +374,7 @@ func TestEnvConfig(t *testing.T) {
 			reader: EnvOptionsReader{
 				GetEnv: func(n string) string {
 					if n == "HELLO" {
-						return "user%2Did=42,user%20name=alice%20smith"
+						return "user-id=42,user-name=alice%20smith"
 					}
 					return ""
 				},
@@ -289,8 +387,8 @@ func TestEnvConfig(t *testing.T) {
 			expectedOptions: []testOption{
 				{
 					TestHeaders: map[string]string{
-						"user%2Did":   "42",
-						"user%20name": "alice smith",
+						"user-id":   "42",
+						"user-name": "alice smith",
 					},
 				},
 			},
@@ -395,56 +493,225 @@ func TestWithTLSConfig(t *testing.T) {
 	assert.Equal(t, pool.Subjects(), option.TestTLS.RootCAs.Subjects())
 }
 
+// recordGlobalLogs captures the messages reported through the global logger for the duration of
+// the test.
+func recordGlobalLogs(t *testing.T) *strings.Builder {
+	t.Helper()
+	var output strings.Builder
+	previous := global.GetLogger()
+	global.SetLogger(funcr.New(func(_, message string) {
+		output.WriteString(message)
+		output.WriteByte('\n')
+	}, funcr.Options{Verbosity: 1}))
+	t.Cleanup(func() { global.SetLogger(previous) })
+	return &output
+}
+
 func TestWithClientCert(t *testing.T) {
 	cert, err := tls.X509KeyPair([]byte(WeakCertificate), []byte(WeakKey))
 	assert.NoError(t, err)
 
-	reader := EnvOptionsReader{
-		GetEnv: func(n string) string {
-			switch n {
-			case "CLIENT_CERTIFICATE":
-				return "/path/tls.crt"
-			case "CLIENT_KEY":
-				return "/path/tls.key"
-			}
-			return ""
-		},
-		ReadFile: func(n string) ([]byte, error) {
-			switch n {
-			case "/path/tls.crt":
-				return []byte(WeakCertificate), nil
-			case "/path/tls.key":
-				return []byte(WeakKey), nil
-			}
-			return []byte{}, nil
-		},
+	weakFiles := func(n string) ([]byte, error) {
+		switch n {
+		case "/generic/tls.crt", "/signal/tls.crt":
+			return []byte(WeakCertificate), nil
+		case "/generic/tls.key", "/signal/tls.key":
+			return []byte(WeakKey), nil
+		}
+		return []byte{}, nil
 	}
 
+	newReader := func(env map[string]string, readFile func(string) ([]byte, error)) EnvOptionsReader {
+		return EnvOptionsReader{
+			GetEnv:   func(n string) string { return env[n] },
+			ReadFile: readFile,
+		}
+	}
+
+	logs := recordGlobalLogs(t)
+
 	var option testOption
-	reader.Apply(
-		WithClientCert("CLIENT_CERTIFICATE", "CLIENT_KEY", func(c tls.Certificate) {
-			option = testOption{TestTLS: &tls.Config{Certificates: []tls.Certificate{c}}}
-		}),
-	)
-	assert.Equal(t, cert, option.TestTLS.Certificates[0])
+	apply := func(r EnvOptionsReader) (*tls.Config, bool) {
+		option.TestTLS = nil
+		invoked := false
+		r.Apply(
+			WithClientCert(
+				[]string{"METRICS_CLIENT_CERTIFICATE", "CLIENT_CERTIFICATE"},
+				[]string{"METRICS_CLIENT_KEY", "CLIENT_KEY"},
+				func(c tls.Certificate) {
+					invoked = true
+					option = testOption{TestTLS: &tls.Config{Certificates: []tls.Certificate{c}}}
+				},
+			),
+		)
+		cfg := option.TestTLS
+		option.TestTLS = nil
+		return cfg, invoked
+	}
 
-	reader.ReadFile = func(string) ([]byte, error) { return nil, errors.New("oops") }
-	option.TestTLS = nil
-	reader.Apply(
-		WithClientCert("CLIENT_CERTIFICATE", "CLIENT_KEY", func(c tls.Certificate) {
-			option = testOption{TestTLS: &tls.Config{Certificates: []tls.Certificate{c}}}
-		}),
-	)
-	assert.Nil(t, option.TestTLS)
+	// Only the generic tier is configured.
+	cfg, ok := apply(newReader(map[string]string{
+		"CLIENT_CERTIFICATE": "/generic/tls.crt",
+		"CLIENT_KEY":         "/generic/tls.key",
+	}, weakFiles))
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
 
-	reader.GetEnv = func(string) string { return "" }
-	option.TestTLS = nil
-	reader.Apply(
-		WithClientCert("CLIENT_CERTIFICATE", "CLIENT_KEY", func(c tls.Certificate) {
-			option = testOption{TestTLS: &tls.Config{Certificates: []tls.Certificate{c}}}
-		}),
-	)
-	assert.Nil(t, option.TestTLS)
+	// Only the signal-specific tier is configured.
+	cfg, ok = apply(newReader(map[string]string{
+		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
+		"METRICS_CLIENT_KEY":         "/signal/tls.key",
+	}, weakFiles))
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
+
+	// Both tiers are configured: the signal-specific variables take precedence.
+	var read []string
+	r := newReader(map[string]string{
+		"CLIENT_CERTIFICATE":         "/generic/tls.crt",
+		"CLIENT_KEY":                 "/generic/tls.key",
+		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
+		"METRICS_CLIENT_KEY":         "/signal/tls.key",
+	}, func(n string) ([]byte, error) {
+		read = append(read, n)
+		return weakFiles(n)
+	})
+	cfg, ok = apply(r)
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
+	assert.Equal(t, []string{"/signal/tls.crt", "/signal/tls.key"}, read)
+
+	// Mixed tiers: the certificate and key are resolved independently.
+	cfg, ok = apply(newReader(map[string]string{
+		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
+		"CLIENT_KEY":                 "/generic/tls.key",
+	}, weakFiles))
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
+
+	// A complete generic pair with a signal-specific certificate override: only the
+	// certificate is overridden, the key still comes from the generic tier.
+	read = nil
+	r = newReader(map[string]string{
+		"CLIENT_CERTIFICATE":         "/generic/tls.crt",
+		"CLIENT_KEY":                 "/generic/tls.key",
+		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
+	}, func(n string) ([]byte, error) {
+		read = append(read, n)
+		return weakFiles(n)
+	})
+	cfg, ok = apply(r)
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
+	assert.Equal(t, []string{"/signal/tls.crt", "/generic/tls.key"}, read)
+
+	// A complete generic pair with a signal-specific key override: only the key is
+	// overridden, the certificate still comes from the generic tier.
+	read = nil
+	r = newReader(map[string]string{
+		"CLIENT_CERTIFICATE": "/generic/tls.crt",
+		"CLIENT_KEY":         "/generic/tls.key",
+		"METRICS_CLIENT_KEY": "/signal/tls.key",
+	}, func(n string) ([]byte, error) {
+		read = append(read, n)
+		return weakFiles(n)
+	})
+	cfg, ok = apply(r)
+	require.True(t, ok, "WithClientCert callback was not invoked")
+	assert.Equal(t, cert, cfg.Certificates[0])
+	assert.Equal(t, []string{"/generic/tls.crt", "/signal/tls.key"}, read)
+
+	// A selected signal-specific certificate override that cannot be read is reported
+	// as an error and must not fall back to the readable generic certificate.
+	read = nil
+	r = newReader(map[string]string{
+		"CLIENT_CERTIFICATE":         "/generic/tls.crt",
+		"CLIENT_KEY":                 "/generic/tls.key",
+		"METRICS_CLIENT_CERTIFICATE": "/signal/missing.crt",
+	}, func(n string) ([]byte, error) {
+		read = append(read, n)
+		if n == "/signal/missing.crt" {
+			return nil, errors.New("oops")
+		}
+		return weakFiles(n)
+	})
+	cfg, ok = apply(r)
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
+	assert.Nil(t, cfg)
+	assert.Equal(t, []string{"/signal/missing.crt"}, read)
+	assert.Contains(t, logs.String(), "read tls client cert")
+	logs.Reset()
+
+	// A selected signal-specific key override that cannot be read is reported as an
+	// error and must not fall back to the readable generic key.
+	read = nil
+	r = newReader(map[string]string{
+		"CLIENT_CERTIFICATE": "/generic/tls.crt",
+		"CLIENT_KEY":         "/generic/tls.key",
+		"METRICS_CLIENT_KEY": "/signal/missing.key",
+	}, func(n string) ([]byte, error) {
+		read = append(read, n)
+		if n == "/signal/missing.key" {
+			return nil, errors.New("oops")
+		}
+		return weakFiles(n)
+	})
+	cfg, ok = apply(r)
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
+	assert.Nil(t, cfg)
+	assert.Equal(t, []string{"/generic/tls.crt", "/signal/missing.key"}, read)
+	assert.Contains(t, logs.String(), "read tls client key")
+	logs.Reset()
+
+	// Only a client certificate is configured: nothing is applied and the incomplete
+	// configuration is reported.
+	cfg, ok = apply(newReader(map[string]string{
+		"METRICS_CLIENT_CERTIFICATE": "/signal/tls.crt",
+	}, weakFiles))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
+	assert.Nil(t, cfg)
+	assert.Contains(t, logs.String(), "incomplete mTLS configuration")
+	assert.Contains(t, logs.String(), "both a client certificate and a client key are required")
+	assert.Contains(t, logs.String(), `"missing"="client key"`)
+	logs.Reset()
+
+	// Only a client key is configured: nothing is applied and the incomplete configuration is
+	// reported.
+	cfg, ok = apply(newReader(map[string]string{
+		"METRICS_CLIENT_KEY": "/signal/tls.key",
+	}, weakFiles))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
+	assert.Nil(t, cfg)
+	assert.Contains(t, logs.String(), "incomplete mTLS configuration")
+	assert.Contains(t, logs.String(), "both a client certificate and a client key are required")
+	assert.Contains(t, logs.String(), `"missing"="client certificate"`)
+	logs.Reset()
+
+	// Mismatched cert and key files: nothing is applied.
+	cfg, ok = apply(newReader(map[string]string{
+		"CLIENT_CERTIFICATE": "/generic/tls.crt",
+		"CLIENT_KEY":         "/generic/tls.crt",
+	}, weakFiles))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
+	assert.Nil(t, cfg)
+	logs.Reset()
+
+	// Read failures: nothing is applied.
+	cfg, ok = apply(newReader(map[string]string{
+		"CLIENT_CERTIFICATE": "/generic/tls.crt",
+		"CLIENT_KEY":         "/generic/tls.key",
+	}, func(string) ([]byte, error) {
+		return nil, errors.New("oops")
+	}))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
+	assert.Nil(t, cfg)
+	logs.Reset()
+
+	// No environment variables are configured: nothing is applied and nothing is reported.
+	cfg, ok = apply(newReader(nil, weakFiles))
+	assert.False(t, ok, "WithClientCert callback was invoked unexpectedly")
+	assert.Nil(t, cfg)
+	assert.Empty(t, logs.String())
 }
 
 func TestStringToHeader(t *testing.T) {
@@ -457,6 +724,36 @@ func TestStringToHeader(t *testing.T) {
 			name:  "simple test",
 			value: "userId=alice",
 			want:  map[string]string{"userId": "alice"},
+		},
+		{
+			name:  "encoded surrounding spaces",
+			value: "tag=%20demo%20",
+			want:  map[string]string{"tag": " demo "},
+		},
+		{
+			name:  "raw and encoded spaces",
+			value: " tag = %20demo%20 ",
+			want:  map[string]string{"tag": " demo "},
+		},
+		{
+			name:  "encoded tabs",
+			value: "tag=%09demo%09",
+			want:  map[string]string{"tag": "\tdemo\t"},
+		},
+		{
+			name:  "encoded unicode whitespace",
+			value: "tag=%C2%A0demo%C2%A0",
+			want:  map[string]string{"tag": "\u00a0demo\u00a0"},
+		},
+		{
+			name:  "encoded whitespace only",
+			value: "tag=%20",
+			want:  map[string]string{"tag": " "},
+		},
+		{
+			name:  "empty value",
+			value: "tag=",
+			want:  map[string]string{"tag": ""},
 		},
 		{
 			name:  "simple test with spaces",
@@ -496,8 +793,12 @@ func TestStringToHeader(t *testing.T) {
 			name:  "invalid key",
 			value: "%XX=missing,userId=alice",
 			want: map[string]string{
+{{- if .isHTTP }}
 				"%XX":    "missing",
 				"userId": "alice",
+{{- else }}
+				"userId": "alice",
+{{- end }}
 			},
 		},
 		{
@@ -511,7 +812,118 @@ func TestStringToHeader(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, stringToHeader(tt.value))
+			assert.Equal(t, tt.want, stringToHeader(tt.value, "OTEL_EXPORTER_OTLP_HEADERS"))
 		})
 	}
 }
+
+func TestErrorContext(t *testing.T) {
+	const secret = "sentinel-credential"
+	for _, prefix := range []string{"", "TRACES_", "METRICS_"} {
+		for _, tc := range []struct {
+			name, value, category string
+			option                func(string) ConfigFn
+			header                bool
+		}{
+			{"TIMEOUT", secret, "invalid duration", func(n string) ConfigFn {
+				return WithDuration(n, func(time.Duration) { t.Error("invalid duration accepted") })
+			}, false},
+			{"ENDPOINT", "https://user:" + secret + "@localhost/%XX", "invalid URL", func(n string) ConfigFn { return WithURL(n, func(*url.URL) { t.Error("invalid URL accepted") }) }, false},
+			{"HEADERS", "valid=value," + secret, "missing", func(n string) ConfigFn {
+				return WithHeaders(n, func(v map[string]string) { assert.Equal(t, map[string]string{"valid": "value"}, v) })
+			}, true},
+			{"HEADERS", "valid=value,invalid " + secret + "=value", "invalid header key", func(n string) ConfigFn {
+				return WithHeaders(n, func(v map[string]string) { assert.Equal(t, map[string]string{"valid": "value"}, v) })
+			}, true},
+			{"HEADERS", "valid=value,authorization=" + secret + "%XX", "invalid header value", func(n string) ConfigFn {
+				return WithHeaders(n, func(v map[string]string) { assert.Equal(t, map[string]string{"valid": "value"}, v) })
+			}, true},
+		} {
+			t.Run(prefix+tc.name+"/"+tc.category, func(t *testing.T) {
+				var output string
+				original := global.GetLogger()
+				global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+				t.Cleanup(func() { global.SetLogger(original) })
+				name := prefix + tc.name
+				key := "OTEL_EXPORTER_OTLP_" + name
+				reader := EnvOptionsReader{Namespace: "OTEL_EXPORTER_OTLP", GetEnv: func(n string) string {
+					if n == key {
+						return tc.value
+					}
+					return ""
+				}}
+				reader.Apply(tc.option(name))
+				assert.Contains(t, output, key)
+				assert.Contains(t, output, tc.category)
+				assert.NotContains(t, output, secret)
+				if tc.header {
+					assert.Contains(t, output, `"header entry"=2`)
+				}
+			})
+		}
+	}
+}
+
+func TestWithDurationRangeRedaction(t *testing.T) {
+	for _, tc := range []struct{ name, value, category string }{
+		{"negative", "-123456789", "negative duration"},
+		{"overflow", "9223372036855", "duration overflows time.Duration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output string
+			original := global.GetLogger()
+			global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+			t.Cleanup(func() { global.SetLogger(original) })
+			reader := EnvOptionsReader{Namespace: "OTEL_EXPORTER_OTLP", GetEnv: func(n string) string {
+				if n == "OTEL_EXPORTER_OTLP_TIMEOUT" {
+					return tc.value
+				}
+				return ""
+			}}
+			reader.Apply(WithDuration("TIMEOUT", func(time.Duration) { t.Error("invalid duration accepted") }))
+			assert.Contains(t, output, "OTEL_EXPORTER_OTLP_TIMEOUT")
+			assert.Contains(t, output, tc.category)
+			assert.NotContains(t, output, tc.value)
+		})
+	}
+}
+
+{{- if not .isHTTP }}
+
+func TestWithHeadersRejectsKeysInvalidForGRPC(t *testing.T) {
+	const secret = "sentinel-credential"
+	var output string
+	original := global.GetLogger()
+	global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+	t.Cleanup(func() { global.SetLogger(original) })
+
+	// Valid HTTP header names that gRPC metadata rejects.
+	// U+212A (Kelvin sign) lowercases to the ASCII "k".
+	for _, key := range []string{secret + "%", secret + "!", "\u212A" + secret} {
+		output = ""
+		reader := EnvOptionsReader{Namespace: "OTEL_EXPORTER_OTLP", GetEnv: func(n string) string {
+			if n == "OTEL_EXPORTER_OTLP_HEADERS" {
+				return "valid=value," + key + "=value"
+			}
+			return ""
+		}}
+		reader.Apply(WithHeaders("HEADERS", func(v map[string]string) {
+			assert.Equal(t, map[string]string{"valid": "value"}, v)
+		}))
+		assert.Contains(t, output, "invalid header key")
+		assert.NotContains(t, output, secret)
+	}
+
+	output = ""
+	reader := EnvOptionsReader{Namespace: "OTEL_EXPORTER_OTLP", GetEnv: func(n string) string {
+		if n == "OTEL_EXPORTER_OTLP_HEADERS" {
+			return "Valid-UPPER=value"
+		}
+		return ""
+	}}
+	reader.Apply(WithHeaders("HEADERS", func(v map[string]string) {
+		assert.Equal(t, map[string]string{"Valid-UPPER": "value"}, v)
+	}))
+	assert.Empty(t, output)
+}
+{{- end }}

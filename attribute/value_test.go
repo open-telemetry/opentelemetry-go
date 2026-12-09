@@ -13,6 +13,68 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
+func TestFloat64SliceNaNMapKey(t *testing.T) {
+	nan := math.Float64frombits(0x7ff8000000000042)
+	tests := []struct {
+		name string
+		vals []float64
+		want string
+	}{
+		{"short", []float64{nan}, `["NaN"]`},
+		{"long", []float64{1, nan, 2, 3}, `[1,"NaN",2,3]`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := attribute.NewSet(attribute.Float64Slice("measurements", tt.vals))
+			second := attribute.NewSet(attribute.Float64Slice("measurements", tt.vals))
+
+			if !first.Equals(&first) || !first.Equals(&second) {
+				t.Error("sets with identical float bits should compare equal")
+			}
+
+			entries := map[attribute.Set]bool{first: true}
+			if !entries[second] {
+				t.Error("lookup with an equivalent set failed")
+			}
+
+			delete(entries, second)
+			if len(entries) != 0 {
+				t.Error("deletion with an equivalent set failed")
+			}
+
+			value := attribute.Float64SliceValue(tt.vals)
+			if got := value.String(); got != tt.want {
+				t.Errorf("String() = %q, want %q", got, tt.want)
+			}
+
+			decoded := value.AsFloat64Slice()
+			if len(decoded) != len(tt.vals) {
+				t.Fatalf("decoded length = %d, want %d", len(decoded), len(tt.vals))
+			}
+			for i, want := range tt.vals {
+				if math.Float64bits(decoded[i]) != math.Float64bits(want) {
+					t.Errorf("element %d did not preserve its original bits", i)
+				}
+			}
+		})
+	}
+}
+
+func TestFloat64SliceSignedZero(t *testing.T) {
+	positive := attribute.Float64SliceValue([]float64{0})
+	negative := attribute.Float64SliceValue([]float64{math.Copysign(0, -1)})
+
+	if positive == negative {
+		t.Error("float-slice values with +0 and -0 should compare unequal")
+	}
+
+	decoded := negative.AsFloat64Slice()
+	if len(decoded) != 1 || decoded[0] != 0 || !math.Signbit(decoded[0]) {
+		t.Fatalf("AsFloat64Slice() = %v, want [-0]", decoded)
+	}
+}
+
 func TestValue(t *testing.T) {
 	k := attribute.Key("test")
 	for _, testcase := range []struct {
@@ -852,6 +914,13 @@ func TestValueString(t *testing.T) {
 				attribute.StringValue(`hello "world"`),
 			),
 			want: `[7,"hello \"world\""]`,
+		},
+		{
+			name: "map containing a float64 slice with NaN",
+			v: attribute.MapValue(
+				attribute.Float64Slice("measurements", []float64{1, math.NaN()}),
+			),
+			want: `{"measurements":[1,"NaN"]}`,
 		},
 		{
 			name: "slice len3 fast path",

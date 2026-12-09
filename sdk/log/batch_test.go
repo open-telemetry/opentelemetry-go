@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	stdlog "log"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,8 +30,8 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 type syncBuffer struct {
@@ -208,6 +209,79 @@ func TestNewBatchConfig(t *testing.T) {
 				t.Setenv(key, value)
 			}
 			assert.Equal(t, tc.want, newBatchConfig(tc.options))
+		})
+	}
+}
+
+func TestNewBatchConfigDurationEnvironment(t *testing.T) {
+	const maxMillis = int64(math.MaxInt64) / int64(time.Millisecond)
+	maxValidMillis := maxMillis
+	if strconv.IntSize == 32 {
+		maxValidMillis = math.MaxInt32
+	}
+	testcases := []struct {
+		name    string
+		value   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"Unset", "", 0, false},
+		{"Millisecond", "1", time.Millisecond, false},
+		{"Zero", "0", 0, false},
+		{"Negative", "-1", 0, false},
+		{"MaxInt32", strconv.FormatInt(math.MaxInt32, 10), time.Duration(math.MaxInt32) * time.Millisecond, false},
+		{
+			"MaxMilliseconds",
+			strconv.FormatInt(maxValidMillis, 10),
+			time.Duration(maxValidMillis) * time.Millisecond,
+			false,
+		},
+		{"MinMilliseconds", strconv.FormatInt(-maxValidMillis, 10), 0, false},
+		{"PositiveOverflow", strconv.FormatInt(maxMillis+1, 10), 0, true},
+		{"PositiveOverflowWrapsPositive", "18446744073710", 0, true},
+		{"NegativeOverflowWrapsPositive", strconv.FormatInt(-maxMillis-1, 10), 0, true},
+		{"MaxInt64", strconv.FormatInt(math.MaxInt64, 10), 0, true},
+		{"MinInt64", strconv.FormatInt(math.MinInt64, 10), 0, true},
+		{"InvalidInteger", "abc", 0, true},
+		{"IntegerOverflow", "9223372036854775808", 0, true},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envarExpInterval, tc.value)
+			t.Setenv(envarExpTimeout, tc.value)
+
+			var errs []error
+			original := otel.GetErrorHandler()
+			otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { errs = append(errs, err) }))
+			t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+			wantInterval, wantTimeout := tc.want, tc.want
+			if tc.want == 0 {
+				wantInterval, wantTimeout = dfltExpInterval, dfltExpTimeout
+			}
+			cfg := newBatchConfig(nil)
+			assert.Equal(t, wantInterval, cfg.expInterval.Value)
+			assert.Equal(t, wantTimeout, cfg.expTimeout.Value)
+			assert.True(t, cfg.expInterval.Set)
+			assert.True(t, cfg.expTimeout.Set)
+			if tc.wantErr {
+				require.Len(t, errs, 2)
+				assert.ErrorContains(t, errs[0], envarExpInterval)
+				assert.NotContains(t, errs[0].Error(), tc.value)
+				assert.ErrorContains(t, errs[1], envarExpTimeout)
+				assert.NotContains(t, errs[1].Error(), tc.value)
+			} else {
+				assert.Empty(t, errs)
+			}
+
+			errs = nil
+			cfg = newBatchConfig([]BatchProcessorOption{
+				WithExportInterval(17 * time.Millisecond),
+				WithExportTimeout(42 * time.Millisecond),
+			})
+			assert.Equal(t, 17*time.Millisecond, cfg.expInterval.Value)
+			assert.Equal(t, 42*time.Millisecond, cfg.expTimeout.Value)
+			assert.Empty(t, errs, "explicit options should take precedence")
 		})
 	}
 }
@@ -812,24 +886,30 @@ func TestQueue(t *testing.T) {
 	t.Run("Enqueue", func(t *testing.T) {
 		const size = 2
 		q := newQueue(size)
-		enqueue := func(r Record) int {
-			n, accepted := q.Enqueue(r)
+		enqueue := func(r Record) (int, bool) {
+			n, accepted, dropped := q.Enqueue(r)
 			assert.True(t, accepted)
-			return n
+			return n, dropped
 		}
 
 		var notR Record
 		notR.SetBody(attribute.IntValue(10))
 
-		assert.Equal(t, 1, enqueue(notR), "incomplete batch")
+		n, dropped := enqueue(notR)
+		assert.Equal(t, 1, n, "incomplete batch")
+		assert.False(t, dropped, "incomplete batch dropped")
 		assert.Equal(t, 1, q.len, "length")
 		assert.Equal(t, size, q.cap, "capacity")
 
-		assert.Equal(t, 2, enqueue(r), "complete batch")
+		n, dropped = enqueue(r)
+		assert.Equal(t, 2, n, "complete batch")
+		assert.False(t, dropped, "complete batch dropped")
 		assert.Equal(t, 2, q.len, "length")
 		assert.Equal(t, size, q.cap, "capacity")
 
-		assert.Equal(t, 2, enqueue(r), "overflow batch")
+		n, dropped = enqueue(r)
+		assert.Equal(t, 2, n, "overflow batch")
+		assert.True(t, dropped, "overflow batch dropped")
 		assert.Equal(t, 2, q.len, "length")
 		assert.Equal(t, size, q.cap, "capacity")
 
@@ -839,12 +919,12 @@ func TestQueue(t *testing.T) {
 	t.Run("Dropped", func(t *testing.T) {
 		q := newQueue(1)
 
-		_, _ = q.Enqueue(r)
-		_, _ = q.Enqueue(r)
+		_, _, _ = q.Enqueue(r)
+		_, _, _ = q.Enqueue(r)
 		assert.Equal(t, uint64(1), q.Dropped(), "fist")
 
-		_, _ = q.Enqueue(r)
-		_, _ = q.Enqueue(r)
+		_, _, _ = q.Enqueue(r)
+		_, _, _ = q.Enqueue(r)
 		assert.Equal(t, uint64(2), q.Dropped(), "second")
 	})
 
@@ -883,13 +963,15 @@ func TestQueue(t *testing.T) {
 
 	t.Run("Close", func(t *testing.T) {
 		q := newQueue(1)
-		_, accepted := q.Enqueue(r)
+		_, accepted, dropped := q.Enqueue(r)
 		require.True(t, accepted)
+		assert.False(t, dropped)
 
 		q.Close()
 		assert.Equal(t, []Record{r}, q.Flush())
-		_, accepted = q.Enqueue(r)
+		_, accepted, dropped = q.Enqueue(r)
 		assert.False(t, accepted)
+		assert.False(t, dropped)
 		assert.Empty(t, q.Flush())
 	})
 
@@ -913,7 +995,7 @@ func TestQueue(t *testing.T) {
 		for range goRoutines {
 			go func() {
 				defer wg.Done()
-				_, _ = b.Enqueue(Record{})
+				_, _, _ = b.Enqueue(Record{})
 				flushed <- b.Flush()
 			}()
 		}
@@ -938,7 +1020,7 @@ func TestQueueCloseConcurrentSafe(t *testing.T) {
 			<-start
 			var r Record
 			r.SetBody(attribute.IntValue(i))
-			if _, ok := q.Enqueue(r); ok {
+			if _, ok, _ := q.Enqueue(r); ok {
 				accepted <- int64(i)
 			}
 		})
@@ -964,8 +1046,9 @@ func TestQueueCloseConcurrentSafe(t *testing.T) {
 	}
 	assert.ElementsMatch(t, want, got)
 	assert.Zero(t, q.Len())
-	_, ok := q.Enqueue(Record{})
+	_, ok, dropped := q.Enqueue(Record{})
 	assert.False(t, ok)
+	assert.False(t, dropped)
 }
 
 type blockingExporter struct {
@@ -1068,8 +1151,6 @@ func TestBatchProcessorMetrics(t *testing.T) {
 	origID := counter.SetExporterID(blpComponentID)
 	t.Cleanup(func() { counter.SetExporterID(origID) })
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	origLogger := global.GetLogger()
 	origVerbosity := stdr.SetVerbosity(1)
 	t.Cleanup(func() {
@@ -1082,9 +1163,13 @@ func TestBatchProcessorMetrics(t *testing.T) {
 	orig := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(orig) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	e := &testExporter{}
 	e.ExportTrigger = make(chan struct{})
@@ -1127,7 +1212,10 @@ func TestBatchProcessorMetrics(t *testing.T) {
 		t, reader,
 		blpQCap(1),
 		blpQSize(1),
-		blpProcessed(blpDPt(blpSet(), 1)),
+		blpProcessed(
+			blpDPt(blpSet(), 1),
+			blpDPt(blpSet(observ.ErrQueueFull), 2),
+		),
 	)
 
 	releaseExporter()
@@ -1149,6 +1237,79 @@ func TestBatchProcessorMetrics(t *testing.T) {
 	require.NoError(t, bp.Shutdown(ctx))
 }
 
+func TestBatchProcessorShutdownRecordsQueueFullMetrics(t *testing.T) {
+	origID := counter.SetExporterID(blpComponentID)
+	t.Cleanup(func() { counter.SetExporterID(origID) })
+
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
+	e := &testExporter{}
+	e.ExportTrigger = make(chan struct{})
+	var release sync.Once
+	releaseExporter := func() {
+		release.Do(func() { close(e.ExportTrigger) })
+	}
+	bp := NewBatchProcessor(
+		e,
+		WithMaxQueueSize(1),
+		WithExportMaxBatchSize(1),
+		WithExportInterval(time.Hour),
+		WithExportTimeout(time.Hour),
+	)
+	ctx := t.Context()
+	defer func() {
+		releaseExporter()
+		assert.NoError(t, bp.Shutdown(t.Context()))
+	}()
+
+	r := new(Record)
+	r.SetBody(attribute.BoolValue(true))
+	require.NoError(t, bp.OnEmit(ctx, r))
+	require.Eventually(t, func() bool {
+		return e.ExportN() == 1
+	}, 2*time.Second, time.Microsecond, "export not started")
+
+	require.NoError(t, bp.OnEmit(ctx, r))
+	require.NoError(t, bp.OnEmit(ctx, r))
+	require.NoError(t, bp.OnEmit(ctx, r))
+
+	assertBLPMetrics(
+		t, reader,
+		blpQCap(1),
+		blpQSize(1),
+		blpProcessed(
+			blpDPt(blpSet(), 1),
+			blpDPt(blpSet(observ.ErrQueueFull), 2),
+		),
+	)
+
+	shutdownErr := make(chan error, 1)
+	go func() { shutdownErr <- bp.Shutdown(ctx) }()
+	require.Eventually(t, func() bool {
+		return len(bp.shutdown) == 1
+	}, 2*time.Second, time.Microsecond, "shutdown not queued")
+
+	releaseExporter()
+	require.NoError(t, <-shutdownErr)
+
+	assertBLPMetrics(
+		t, reader,
+		blpProcessed(
+			blpDPt(blpSet(), 2),
+			blpDPt(blpSet(observ.ErrQueueFull), 2),
+		),
+	)
+}
+
 func blpSet(attrs ...attribute.KeyValue) attribute.Set {
 	return attribute.NewSet(append([]attribute.KeyValue{
 		semconv.OTelComponentTypeBatchingLogProcessor,
@@ -1160,7 +1321,7 @@ func blpDPt(set attribute.Set, value int64) metricdata.DataPoint[int64] {
 	return metricdata.DataPoint[int64]{Attributes: set, Value: value}
 }
 
-func blpQCap(v int64) metricdata.Metrics {
+func blpQCap(v int64) metricdata.Metrics { //nolint:unparam // This is a reusable test utility function.
 	return metricdata.Metrics{
 		Name:        otelconv.SDKProcessorLogQueueCapacity{}.Name(),
 		Description: otelconv.SDKProcessorLogQueueCapacity{}.Description(),

@@ -6,7 +6,9 @@ package aggregate
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
+	"math/rand"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,8 +18,8 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/sdk/internal/x"
+	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
@@ -27,12 +29,20 @@ func (h *noErrorHandler) Handle(e error) {
 	require.NoError(h.t, e)
 }
 
-func withHandler(t *testing.T) func() {
+var initErrorHandlerOnce sync.Once
+
+func setErrorHandler(t testing.TB, eh otel.ErrorHandler) {
 	t.Helper()
-	h := &noErrorHandler{t: t}
-	original := global.GetErrorHandler()
-	global.SetErrorHandler(h)
-	return func() { global.SetErrorHandler(original) }
+	orig := otel.GetErrorHandler()
+	initErrorHandlerOnce.Do(func() {
+		// Bind the initial ErrDelegator to a stateless logger so restoring orig
+		// does not leave it delegating to a test-scoped ErrorHandler.
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+			log.Print(err)
+		}))
+	})
+	otel.SetErrorHandler(eh)
+	t.Cleanup(func() { otel.SetErrorHandler(orig) })
 }
 
 func TestExpoHistogramDataPointRecord(t *testing.T) {
@@ -110,17 +120,16 @@ func testExpoHistogramDataPointRecord[N int64 | float64](t *testing.T) {
 	}
 	for _, tt := range testCases {
 		t.Run(fmt.Sprint(tt.values), func(t *testing.T) {
-			restore := withHandler(t)
-			defer restore()
+			setErrorHandler(t, &noErrorHandler{t: t})
 
-			dp := newExpoHistogramDataPoint[N](alice, tt.maxSize, 20, false, false)
+			dp := newExpoHistogramDataPoint[N](alice, tt.maxSize, 20, false, false, nil, y2kPlus(0))
 			for _, v := range tt.values {
 				dp.record(v)
 				dp.record(-v)
 			}
 
-			assertBuckets(t, tt.expectedStart, tt.expectedCounts, dp.posBuckets, "positive buckets")
-			assertBuckets(t, tt.expectedStart, tt.expectedCounts, dp.negBuckets, "negative buckets")
+			assertBuckets(t, tt.expectedStart, tt.expectedCounts, &dp.posBuckets, "positive buckets")
+			assertBuckets(t, tt.expectedStart, tt.expectedCounts, &dp.negBuckets, "negative buckets")
 			assert.Equal(t, tt.expectedScale, dp.scale.Load(), "scale")
 		})
 	}
@@ -152,18 +161,26 @@ func testExpoHistogramMinMaxSumInt64(t *testing.T) {
 
 	for _, tt := range testCases {
 		t.Run(fmt.Sprint(tt.values), func(t *testing.T) {
-			restore := withHandler(t)
-			defer restore()
+			setErrorHandler(t, &noErrorHandler{t: t})
 
-			h := newExponentialHistogram[int64](4, 20, false, false, 0, dropExemplars[int64])
+			measure, collect := newCumulativeExpoHistogram[int64](4, 20, false, false, 0, dropExemplars[int64])
 			for _, v := range tt.values {
-				h.measure(t.Context(), v, newLazyFilteredAttributes(alice, nil))
+				measure(t.Context(), v, newLazyFilteredAttributes(alice, nil))
 			}
-			dp := h.values[alice.Equivalent()]
+			var dest metricdata.Aggregation
+			collect(&dest)
+			eh := dest.(metricdata.ExponentialHistogram[int64])
+			require.Len(t, eh.DataPoints, 1)
+			dp := eh.DataPoints[0]
 
-			assert.Equal(t, tt.expected.max, dp.minMax.maximum.Load())
-			assert.Equal(t, tt.expected.min, dp.minMax.minimum.Load())
-			assert.InDelta(t, tt.expected.sum, dp.sum.load(), 0.01)
+			maxVal, maxDefined := dp.Max.Value()
+			minVal, minDefined := dp.Min.Value()
+
+			assert.True(t, maxDefined)
+			assert.Equal(t, tt.expected.max, maxVal)
+			assert.True(t, minDefined)
+			assert.Equal(t, tt.expected.min, minVal)
+			assert.InDelta(t, tt.expected.sum, dp.Sum, 0.01)
 		})
 	}
 }
@@ -194,18 +211,26 @@ func testExpoHistogramMinMaxSumFloat64(t *testing.T) {
 
 	for _, tt := range testCases {
 		t.Run(fmt.Sprint(tt.values), func(t *testing.T) {
-			restore := withHandler(t)
-			defer restore()
+			setErrorHandler(t, &noErrorHandler{t: t})
 
-			h := newExponentialHistogram[float64](4, 20, false, false, 0, dropExemplars[float64])
+			measure, collect := newCumulativeExpoHistogram[float64](4, 20, false, false, 0, dropExemplars[float64])
 			for _, v := range tt.values {
-				h.measure(t.Context(), v, newLazyFilteredAttributes(alice, nil))
+				measure(t.Context(), v, newLazyFilteredAttributes(alice, nil))
 			}
-			dp := h.values[alice.Equivalent()]
+			var dest metricdata.Aggregation
+			collect(&dest)
+			eh := dest.(metricdata.ExponentialHistogram[float64])
+			require.Len(t, eh.DataPoints, 1)
+			dp := eh.DataPoints[0]
 
-			assert.Equal(t, tt.expected.max, dp.minMax.maximum.Load())
-			assert.Equal(t, tt.expected.min, dp.minMax.minimum.Load())
-			assert.InDelta(t, tt.expected.sum, dp.sum.load(), 0.01)
+			maxVal, maxDefined := dp.Max.Value()
+			minVal, minDefined := dp.Min.Value()
+
+			assert.True(t, maxDefined)
+			assert.Equal(t, tt.expected.max, maxVal)
+			assert.True(t, minDefined)
+			assert.Equal(t, tt.expected.min, minVal)
+			assert.InDelta(t, tt.expected.sum, dp.Sum, 0.01)
 		})
 	}
 }
@@ -272,17 +297,16 @@ func testExpoHistogramDataPointRecordFloat64(t *testing.T) {
 	}
 	for _, tt := range testCases {
 		t.Run(fmt.Sprint(tt.values), func(t *testing.T) {
-			restore := withHandler(t)
-			defer restore()
+			setErrorHandler(t, &noErrorHandler{t: t})
 
-			dp := newExpoHistogramDataPoint[float64](alice, tt.maxSize, 20, false, false)
+			dp := newExpoHistogramDataPoint[float64](alice, tt.maxSize, 20, false, false, nil, y2kPlus(0))
 			for _, v := range tt.values {
 				dp.record(v)
 				dp.record(-v)
 			}
 
-			assertBuckets(t, tt.expectedStart, tt.expectedCounts, dp.posBuckets, "positive buckets")
-			assertBuckets(t, tt.expectedStart, tt.expectedCounts, dp.negBuckets, "negative buckets")
+			assertBuckets(t, tt.expectedStart, tt.expectedCounts, &dp.posBuckets, "positive buckets")
+			assertBuckets(t, tt.expectedStart, tt.expectedCounts, &dp.negBuckets, "negative buckets")
 			assert.Equal(t, tt.expectedScale, dp.scale.Load(), "scale")
 			assert.Equal(t, tt.expectedScale, dp.scale.Load())
 		})
@@ -293,44 +317,52 @@ func TestExponentialHistogramDataPointRecordLimits(t *testing.T) {
 	// These bins are calculated from the following formula:
 	// floor( log2( value) * 2^20 ) using an arbitrary precision calculator.
 
-	fdp := newExpoHistogramDataPoint[float64](alice, 4, 20, false, false)
+	fdp := newExpoHistogramDataPoint[float64](alice, 4, 20, false, false, nil, y2kPlus(0))
 	fdp.record(math.MaxFloat64)
 
-	if fdp.posBuckets.startBin != 1073741823 {
-		t.Errorf("Expected startBin to be 1073741823, got %d", fdp.posBuckets.startBin)
+	if startBin, _ := fdp.posBuckets.loadBounds(); startBin != 1073741823 {
+		t.Errorf("Expected startBin to be 1073741823, got %d", startBin)
 	}
 
-	fdp = newExpoHistogramDataPoint[float64](alice, 4, 20, false, false)
+	fdp = newExpoHistogramDataPoint[float64](alice, 4, 20, false, false, nil, y2kPlus(0))
 	fdp.record(math.SmallestNonzeroFloat64)
 
-	if fdp.posBuckets.startBin != -1126170625 {
-		t.Errorf("Expected startBin to be -1126170625, got %d", fdp.posBuckets.startBin)
+	if startBin, _ := fdp.posBuckets.loadBounds(); startBin != -1126170625 {
+		t.Errorf("Expected startBin to be -1126170625, got %d", startBin)
 	}
 
-	idp := newExpoHistogramDataPoint[int64](alice, 4, 20, false, false)
+	idp := newExpoHistogramDataPoint[int64](alice, 4, 20, false, false, nil, y2kPlus(0))
 	idp.record(math.MaxInt64)
 
-	if idp.posBuckets.startBin != 66060287 {
-		t.Errorf("Expected startBin to be 66060287, got %d", idp.posBuckets.startBin)
+	if startBin, _ := idp.posBuckets.loadBounds(); startBin != 66060287 {
+		t.Errorf("Expected startBin to be 66060287, got %d", startBin)
 	}
 }
 
 func newBucket(startBin int32, counts []uint64) *expoBuckets {
-	b := &expoBuckets{startBin: startBin, counts: make([]atomic.Uint64, len(counts))}
+	b := new(expoBuckets)
+	if len(counts) == 0 {
+		b.storeBounds(startBin, 0)
+		return b
+	}
+	capSize := nextPowerOf2(int32(len(counts)))
+	b.storeBounds(startBin, int32(len(counts)))
+	b.counts = make([]atomic.Uint64, capSize)
 	for i, v := range counts {
-		b.counts[i].Store(v)
+		b.bin(startBin + int32(i)).Store(v)
 	}
 	return b
 }
 
-func assertBuckets(t *testing.T, expectedStart int32, expectedCounts []uint64, actual expoBuckets, msg string) {
+func assertBuckets(t *testing.T, expectedStart int32, expectedCounts []uint64, actual *expoBuckets, msg string) {
 	t.Helper()
-	assert.Equal(t, expectedStart, actual.startBin, "%s: startBin", msg)
+	startBin, length := actual.loadBounds()
+	assert.Equal(t, expectedStart, startBin, "%s: startBin", msg)
 	var actualCounts []uint64
-	if len(actual.counts) > 0 {
-		actualCounts = make([]uint64, len(actual.counts))
-		for i := range actual.counts {
-			actualCounts[i] = actual.counts[i].Load()
+	if length > 0 {
+		actualCounts = make([]uint64, length)
+		for i := range length {
+			actualCounts[i] = actual.bin(startBin + i).Load()
 		}
 	}
 	assert.Equal(t, expectedCounts, actualCounts, "%s: counts", msg)
@@ -433,7 +465,7 @@ func TestExpoBucketDownscale(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.bucket.downscale(tt.scale)
 
-			assertBuckets(t, tt.wantStart, tt.wantCounts, *tt.bucket, tt.name)
+			assertBuckets(t, tt.wantStart, tt.wantCounts, tt.bucket, tt.name)
 		})
 	}
 }
@@ -479,7 +511,7 @@ func TestExpoBucketRecord(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.bucket.record(tt.bin)
 
-			assertBuckets(t, tt.wantStart, tt.wantCounts, *tt.bucket, tt.name)
+			assertBuckets(t, tt.wantStart, tt.wantCounts, tt.bucket, tt.name)
 		})
 	}
 }
@@ -564,7 +596,7 @@ func TestScaleChange(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p := newExpoHistogramDataPoint[float64](alice, tt.args.maxSize, 20, false, false)
+			p := newExpoHistogramDataPoint[float64](alice, tt.args.maxSize, 20, false, false, nil, y2kPlus(0))
 			got := p.scaleChange(tt.args.bin, tt.args.startBin, tt.args.length)
 			if got != tt.want {
 				t.Errorf("scaleChange() = %v, want %v", got, tt.want)
@@ -574,39 +606,58 @@ func TestScaleChange(t *testing.T) {
 }
 
 func TestExpoHistogramOverflow(t *testing.T) {
-	newRes := func(attribute.Set) FilteredExemplarReservoir[int64] {
-		return DropReservoir[int64](attribute.NewSet())
-	}
-	e := newExponentialHistogram(160, 20, false, false, 2, newRes)
+	t.Run("Delta", func(t *testing.T) {
+		newRes := func(attribute.Set) FilteredExemplarReservoir[int64] {
+			return DropReservoir[int64](attribute.NewSet())
+		}
+		e := newDeltaExpoHistogram[int64](160, 20, false, false, 2, newRes)
 
-	attrA := attribute.NewSet(attribute.String("key", "a"))
-	lazyA := newLazyFilteredAttributes(attrA, nil)
-	e.measure(t.Context(), 10, lazyA)
+		attrA := attribute.NewSet(attribute.String("key", "a"))
+		lazyA := newLazyFilteredAttributes(attrA, nil)
+		e.measure(t.Context(), 10, lazyA)
 
-	// Second distinct attribute set should trigger overflow since aggLimit == 2
-	attrB := attribute.NewSet(attribute.String("key", "b"))
-	lazyB := newLazyFilteredAttributes(attrB, nil)
-	e.measure(t.Context(), 20, lazyB)
+		// Second distinct attribute set should trigger overflow since aggLimit == 2
+		attrB := attribute.NewSet(attribute.String("key", "b"))
+		lazyB := newLazyFilteredAttributes(attrB, nil)
+		e.measure(t.Context(), 20, lazyB)
 
-	// Check that overflow series exists and attrB series does not
-	e.valuesMu.Lock()
-	_, hasOverflow := e.values[overflowSet.Equivalent()]
-	_, hasB := e.values[attrB.Equivalent()]
-	e.valuesMu.Unlock()
+		var dest metricdata.Aggregation
+		e.collect(&dest)
+		eh := dest.(metricdata.ExponentialHistogram[int64])
+		require.Len(t, eh.DataPoints, 2)
+		attrs := []attribute.Set{eh.DataPoints[0].Attributes, eh.DataPoints[1].Attributes}
+		assert.ElementsMatch(t, []attribute.Set{attrA, overflowSet}, attrs)
+	})
 
-	if !hasOverflow {
-		t.Error("expected overflowSet to be recorded in e.values on limit exceeded")
-	}
-	if hasB {
-		t.Error("did not expect attrB to be recorded separately after overflow")
-	}
+	t.Run("Cumulative", func(t *testing.T) {
+		newRes := func(attribute.Set) FilteredExemplarReservoir[int64] {
+			return DropReservoir[int64](attribute.NewSet())
+		}
+		measure, collect := newCumulativeExpoHistogram[int64](160, 20, false, false, 2, newRes)
+
+		attrA := attribute.NewSet(attribute.String("key", "a"))
+		lazyA := newLazyFilteredAttributes(attrA, nil)
+		measure(t.Context(), 10, lazyA)
+
+		// Second distinct attribute set should trigger overflow since aggLimit == 2
+		attrB := attribute.NewSet(attribute.String("key", "b"))
+		lazyB := newLazyFilteredAttributes(attrB, nil)
+		measure(t.Context(), 20, lazyB)
+
+		var dest metricdata.Aggregation
+		collect(&dest)
+		eh := dest.(metricdata.ExponentialHistogram[int64])
+		require.Len(t, eh.DataPoints, 2)
+		attrs := []attribute.Set{eh.DataPoints[0].Attributes, eh.DataPoints[1].Attributes}
+		assert.ElementsMatch(t, []attribute.Set{attrA, overflowSet}, attrs)
+	})
 }
 
 func BenchmarkPrepend(b *testing.B) {
 	for i := 0; i < b.N; i++ {
-		agg := newExpoHistogramDataPoint[float64](alice, 1024, 20, false, false)
+		agg := newExpoHistogramDataPoint[float64](alice, 160, 20, false, false, nil, y2kPlus(0))
 		n := math.MaxFloat64
-		for range 1024 {
+		for range 160 {
 			agg.record(n)
 			n /= 2
 		}
@@ -615,9 +666,9 @@ func BenchmarkPrepend(b *testing.B) {
 
 func BenchmarkAppend(b *testing.B) {
 	for i := 0; i < b.N; i++ {
-		agg := newExpoHistogramDataPoint[float64](alice, 1024, 20, false, false)
+		agg := newExpoHistogramDataPoint[float64](alice, 160, 20, false, false, nil, y2kPlus(0))
 		n := smallestNonZeroNormalFloat64
-		for range 1024 {
+		for range 160 {
 			agg.record(n)
 			n *= 2
 		}
@@ -652,9 +703,13 @@ func TestSubNormal(t *testing.T) {
 	want.minMax.Update(math.SmallestNonzeroFloat64)
 	want.sum.add(3 * math.SmallestNonzeroFloat64)
 	want.scale.Store(20)
-	want.posBuckets = *newBucket(-1126170625, []uint64{3})
+	want.posBuckets.recordCount(-1126170625, 3)
+	// First record takes recordSlow (allocating counts and resetting wg via swapHotAndWait);
+	// the next two records take the lockless fast path (idx == 0).
+	want.wg.startedCountAndHotIdx.Store(2)
+	want.wg.endedCounts[0].Store(2)
 
-	ehdp := newExpoHistogramDataPoint[float64](alice, 4, 20, false, false)
+	ehdp := newExpoHistogramDataPoint[float64](alice, 4, 20, false, false, nil, y2kPlus(0))
 	ehdp.record(math.SmallestNonzeroFloat64)
 	ehdp.record(math.SmallestNonzeroFloat64)
 	ehdp.record(math.SmallestNonzeroFloat64)
@@ -1107,6 +1162,10 @@ func FuzzGetBin(f *testing.F) {
 		0x1p300,
 		0x1.0000000000001p300,
 		0x1.fffffffffffffp299,
+		0x1p-1069,
+		math.Inf(1),
+		math.Inf(-1),
+		math.NaN(),
 	}
 	scales := []int32{0, 15, -5}
 
@@ -1121,12 +1180,12 @@ func FuzzGetBin(f *testing.F) {
 		if math.Signbit(v) {
 			v *= -1
 		}
-		// GetBin Doesn't work on zero.
-		if v == 0.0 {
-			t.Skip("skipping test for zero")
+		// GetBin only works on finite normal non-zero values.
+		if v < smallestNonZeroNormalFloat64 || math.IsInf(v, 0) || math.IsNaN(v) {
+			t.Skip("skipping test for subnormal, zero, infinity, or NaN")
 		}
 
-		p := newExpoHistogramDataPoint[float64](alice, 4, 20, false, false)
+		p := newExpoHistogramDataPoint[float64](alice, 4, 20, false, false, nil, y2kPlus(0))
 		// scale range is -10 to 20.
 		scaleValue := (scale%31+31)%31 - 10
 		p.scale.Store(scaleValue)
@@ -1275,20 +1334,149 @@ func testExpoHistConcurrentSafeEdgeCases[N int64 | float64](temporality metricda
 
 			assert.Equal(t, refH, h)
 		})
+
+		t.Run("HighContentionSameBucket", func(t *testing.T) {
+			meas, comp := Builder[N]{
+				Temporality:      temporality,
+				Filter:           attrFltr,
+				AggregationLimit: 3,
+			}.ExponentialBucketHistogram(160, 20, false, false)
+
+			ctx := t.Context()
+			var wg sync.WaitGroup
+			const numGoroutines = 10
+			const numRecords = 100
+			wg.Add(numGoroutines)
+			for range numGoroutines {
+				go func() {
+					defer wg.Done()
+					for range numRecords {
+						meas(ctx, 42, alice)
+						meas(ctx, -42, alice)
+					}
+				}()
+			}
+			wg.Wait()
+
+			dest := new(metricdata.Aggregation)
+			comp(dest)
+			h := (*dest).(metricdata.ExponentialHistogram[N])
+			require.Len(t, h.DataPoints, 1)
+			assert.Equal(t, uint64(2*numGoroutines*numRecords), h.DataPoints[0].Count)
+			assert.Equal(t, []uint64{numGoroutines * numRecords}, h.DataPoints[0].PositiveBucket.Counts)
+			assert.Equal(t, []uint64{numGoroutines * numRecords}, h.DataPoints[0].NegativeBucket.Counts)
+		})
+
+		t.Run("ConcurrentInCapacityExpansion", func(t *testing.T) {
+			meas, comp := Builder[N]{
+				Temporality:      temporality,
+				Filter:           attrFltr,
+				AggregationLimit: 3,
+			}.ExponentialBucketHistogram(160, 0, false, false)
+
+			ctx := t.Context()
+			const numGoroutines = 10
+			const numCycles = 3
+			// Step outward from the center bins (shifts 4, 5, 3, 6, 2, 7, 1, 8, 0, 9 -> bins 3, 4, 2, 5, 1, 6, 0, 7, -1, 8)
+			// so bounds expand incrementally across power-of-2 capacity thresholds (1 -> 2 -> 4 -> 8 -> 16).
+			// Running three cycles exercises tryRecord's length == 0 CAS path and in-capacity CAS expansion on
+			// pre-warmed cumulative counts after delta.reset() (clear()): cycle 1 warms points[0], cycle 2 warms
+			// points[1], and cycle 3 reuses the cleared points[0] buffer.
+			order := [10]int{4, 5, 3, 6, 2, 7, 1, 8, 0, 9}
+			dest := new(metricdata.Aggregation)
+
+			for cycle := range numCycles {
+				var wg sync.WaitGroup
+				wg.Add(numGoroutines)
+				for i := range numGoroutines {
+					go func(id int) {
+						defer wg.Done()
+						for step := range len(order) {
+							// Alternate pair order across even/odd goroutines to contend on both lower and upper bound expansion.
+							idx := step
+							if id%2 == 1 {
+								idx ^= 1
+							}
+							v := N(int64(1) << order[idx])
+							meas(ctx, v, alice)
+							meas(ctx, -v, alice)
+						}
+					}(i)
+				}
+				wg.Wait()
+
+				comp(dest)
+				h := (*dest).(metricdata.ExponentialHistogram[N])
+				require.Len(t, h.DataPoints, 1)
+				assert.Equal(t, int32(0), h.DataPoints[0].Scale)
+				expectedPerBin := uint64(numGoroutines)
+				if temporality == metricdata.CumulativeTemporality {
+					expectedPerBin = uint64(numGoroutines * (cycle + 1))
+				}
+				assert.Equal(t, expectedPerBin*20, h.DataPoints[0].Count)
+				assert.Len(t, h.DataPoints[0].PositiveBucket.Counts, 10)
+				assert.Len(t, h.DataPoints[0].NegativeBucket.Counts, 10)
+				for _, c := range h.DataPoints[0].PositiveBucket.Counts {
+					assert.Equal(t, expectedPerBin, c)
+				}
+				for _, c := range h.DataPoints[0].NegativeBucket.Counts {
+					assert.Equal(t, expectedPerBin, c)
+				}
+			}
+		})
+
+		t.Run("MaxSize2ConcurrentCollectAndUnderflow", func(t *testing.T) {
+			for _, maxSize := range []int32{1, 2} {
+				t.Run(fmt.Sprintf("maxSize=%d", maxSize), func(t *testing.T) {
+					setErrorHandler(t, otel.ErrorHandlerFunc(func(error) {}))
+
+					meas, comp := Builder[N]{
+						Temporality:      temporality,
+						Filter:           attrFltr,
+						AggregationLimit: 3,
+					}.ExponentialBucketHistogram(maxSize, 20, false, false)
+
+					ctx := t.Context()
+					var wg sync.WaitGroup
+					const numWriters = 6
+					const numRecords = 50
+					wg.Add(numWriters + 1)
+					for i := range numWriters {
+						go func(id int) {
+							defer wg.Done()
+							for j := range numRecords {
+								switch (id + j) % 3 {
+								case 0:
+									meas(ctx, 0, alice)
+								case 1:
+									meas(ctx, 1, alice)
+								case 2:
+									meas(ctx, 1024, alice)
+								}
+							}
+						}(i)
+					}
+					go func() {
+						defer wg.Done()
+						dest := new(metricdata.Aggregation)
+						for range 10 {
+							comp(dest)
+						}
+					}()
+					wg.Wait()
+				})
+			}
+		})
 	}
 }
 
 func TestExpoHistogramRecordUnderflow(t *testing.T) {
 	var errs []error
-	original := global.GetErrorHandler()
-	global.SetErrorHandler(otel.ErrorHandlerFunc(func(e error) {
+	setErrorHandler(t, otel.ErrorHandlerFunc(func(e error) {
 		errs = append(errs, e)
 	}))
-	t.Cleanup(func() {
-		global.SetErrorHandler(original)
-	})
 
-	dp := newExpoHistogramDataPoint[float64](attribute.NewSet(), 1, 20, false, false)
+	dp := newExpoHistogramDataPoint[float64](attribute.NewSet(), 1, 20, false, false, nil, y2kPlus(0))
 	// Force scale to a low value
 	dp.scale.Store(-10)
 	dp.record(1)
@@ -1297,8 +1485,111 @@ func TestExpoHistogramRecordUnderflow(t *testing.T) {
 	assert.EqualError(t, errs[0], "exponential histogram scale underflow")
 }
 
+func TestExpoHistogramUnderflow(t *testing.T) {
+	tests := []struct {
+		name    string
+		run     func(t *testing.T, ctx context.Context)
+		wantErr string
+	}{
+		{
+			name: "delta measure downscale underflow",
+			run: func(t *testing.T, ctx context.Context) {
+				h := newDeltaExpoHistogram[float64](2, 20, false, false, 0, dropExemplars[float64])
+				h.measure(ctx, math.MaxFloat64, newLazyFilteredAttributes(attribute.NewSet(), nil))
+				h.measure(ctx, math.SmallestNonzeroFloat64, newLazyFilteredAttributes(attribute.NewSet(), nil))
+
+				var dest metricdata.Aggregation
+				h.collect(&dest)
+				eh := dest.(metricdata.ExponentialHistogram[float64])
+				require.Len(t, eh.DataPoints, 1)
+				dp := eh.DataPoints[0]
+
+				assert.Equal(t, uint64(1), dp.Count)
+				assert.Equal(t, math.MaxFloat64, dp.Sum)
+				minVal, minOK := dp.Min.Value()
+				maxVal, maxOK := dp.Max.Value()
+				assert.True(t, minOK)
+				assert.Equal(t, math.MaxFloat64, minVal)
+				assert.True(t, maxOK)
+				assert.Equal(t, math.MaxFloat64, maxVal)
+			},
+			wantErr: "exponential histogram scale underflow",
+		},
+		{
+			name: "cumulative tracker measure underflow",
+			run: func(t *testing.T, ctx context.Context) {
+				measure, collect := newCumulativeExpoHistogram[float64](2, 20, false, false, 0, dropExemplars[float64])
+				measure(ctx, math.MaxFloat64, newLazyFilteredAttributes(attribute.NewSet(), nil))
+				measure(ctx, math.SmallestNonzeroFloat64, newLazyFilteredAttributes(attribute.NewSet(), nil))
+
+				var dest metricdata.Aggregation
+				collect(&dest)
+				eh := dest.(metricdata.ExponentialHistogram[float64])
+				require.Len(t, eh.DataPoints, 1)
+				dp := eh.DataPoints[0]
+
+				assert.Equal(t, uint64(1), dp.Count)
+				assert.Equal(t, math.MaxFloat64, dp.Sum)
+				minVal, minOK := dp.Min.Value()
+				maxVal, maxOK := dp.Max.Value()
+				assert.True(t, minOK)
+				assert.Equal(t, math.MaxFloat64, minVal)
+				assert.True(t, maxOK)
+				assert.Equal(t, math.MaxFloat64, maxVal)
+			},
+			wantErr: "exponential histogram scale underflow",
+		},
+		{
+			name: "cumulative multi-cycle underflow",
+			run: func(t *testing.T, ctx context.Context) {
+				measure, collect := newCumulativeExpoHistogram[float64](2, 20, false, false, 0, dropExemplars[float64])
+				measure(ctx, math.MaxFloat64, newLazyFilteredAttributes(attribute.NewSet(), nil))
+				var dest metricdata.Aggregation
+				collect(&dest) // Collect MaxFloat64
+
+				measure(
+					ctx,
+					math.SmallestNonzeroFloat64,
+					newLazyFilteredAttributes(attribute.NewSet(), nil),
+				) // Underflow happens here during measure
+				collect(
+					&dest,
+				) // Collect again, should not contain SmallestNonzeroFloat64
+
+				eh := dest.(metricdata.ExponentialHistogram[float64])
+				require.Len(t, eh.DataPoints, 1)
+				dp := eh.DataPoints[0]
+
+				assert.Equal(t, uint64(1), dp.Count)
+				assert.Equal(t, math.MaxFloat64, dp.Sum)
+				minVal, minOK := dp.Min.Value()
+				maxVal, maxOK := dp.Max.Value()
+				assert.True(t, minOK)
+				assert.Equal(t, math.MaxFloat64, minVal)
+				assert.True(t, maxOK)
+				assert.Equal(t, math.MaxFloat64, maxVal)
+			},
+			wantErr: "exponential histogram scale underflow",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var errs []error
+			setErrorHandler(t, otel.ErrorHandlerFunc(func(e error) {
+				errs = append(errs, e)
+			}))
+
+			tt.run(t, t.Context())
+
+			require.Len(t, errs, 1)
+			assert.EqualError(t, errs[0], tt.wantErr)
+		})
+	}
+}
+
 func TestDeltaExpoHistogramMeasureNaNAndInf(t *testing.T) {
-	h := newExponentialHistogram[float64](4, 20, false, false, 0, dropExemplars[float64])
+	h := newDeltaExpoHistogram[float64](4, 20, false, false, 0, dropExemplars[float64])
 	ctx := t.Context()
 
 	h.measure(ctx, math.NaN(), newLazyFilteredAttributes(attribute.NewSet(), nil))
@@ -1306,7 +1597,7 @@ func TestDeltaExpoHistogramMeasureNaNAndInf(t *testing.T) {
 	h.measure(ctx, math.Inf(-1), newLazyFilteredAttributes(attribute.NewSet(), nil))
 
 	var dest metricdata.Aggregation
-	h.delta(&dest)
+	h.collect(&dest)
 	eh := dest.(metricdata.ExponentialHistogram[float64])
 	assert.Empty(t, eh.DataPoints)
 }
@@ -1407,41 +1698,489 @@ func TestExponentialHistogramDatapointReuseLeakedStaleValues_Cumulative(t *testi
 	assert.False(t, defined, "stale Max leaked")
 }
 
-func TestExponentialHistogramMinMaxUnset(t *testing.T) {
+func TestExponentialHistogramNoMinMax(t *testing.T) {
 	alice := attribute.NewSet(attribute.String("user", "alice"))
+	ctx := t.Context()
 
-	// Test Delta
-	hDelta := newExponentialHistogram[int64](4, 20, false, false, 0, dropExemplars[int64])
-	dpDelta := newExpoHistogramDataPoint[int64](alice, 4, 20, false, false)
-	dpDelta.res = dropExemplars[int64](alice)
-	// dpDelta.minMax.set is false by default
-	hDelta.valuesMu.Lock()
-	hDelta.values[alice.Equivalent()] = dpDelta
-	hDelta.valuesMu.Unlock()
+	// Test Delta with noMinMax = true
+	hDelta := newDeltaExpoHistogram[int64](4, 20, true, false, 0, dropExemplars[int64])
+	hDelta.measure(ctx, 1, newLazyFilteredAttributes(alice, nil))
 
 	var dest metricdata.Aggregation
-	hDelta.delta(&dest)
+	hDelta.collect(&dest)
 	ehDelta := dest.(metricdata.ExponentialHistogram[int64])
 	require.Len(t, ehDelta.DataPoints, 1)
 	_, defined := ehDelta.DataPoints[0].Min.Value()
-	assert.False(t, defined, "Min should be invalid when not set")
+	assert.False(t, defined, "Min should be invalid when noMinMax is true")
 	_, defined = ehDelta.DataPoints[0].Max.Value()
-	assert.False(t, defined, "Max should be invalid when not set")
+	assert.False(t, defined, "Max should be invalid when noMinMax is true")
 
-	// Test Cumulative
-	hCumul := newExponentialHistogram[int64](4, 20, false, false, 0, dropExemplars[int64])
-	dpCumul := newExpoHistogramDataPoint[int64](alice, 4, 20, false, false)
-	dpCumul.res = dropExemplars[int64](alice)
-	// dpCumul.minMax.set is false by default
-	hCumul.valuesMu.Lock()
-	hCumul.values[alice.Equivalent()] = dpCumul
-	hCumul.valuesMu.Unlock()
+	// Test Cumulative with noMinMax = true
+	measure, collect := newCumulativeExpoHistogram[int64](4, 20, true, false, 0, dropExemplars[int64])
+	measure(ctx, 1, newLazyFilteredAttributes(alice, nil))
 
-	hCumul.cumulative(&dest)
+	collect(&dest)
 	ehCumul := dest.(metricdata.ExponentialHistogram[int64])
 	require.Len(t, ehCumul.DataPoints, 1)
 	_, defined = ehCumul.DataPoints[0].Min.Value()
-	assert.False(t, defined, "Min should be invalid when not set")
+	assert.False(t, defined, "Min should be invalid when noMinMax is true")
 	_, defined = ehCumul.DataPoints[0].Max.Value()
-	assert.False(t, defined, "Max should be invalid when not set")
+	assert.False(t, defined, "Max should be invalid when noMinMax is true")
+}
+
+func TestExponentialHistogramMinMaxUnset(t *testing.T) {
+	alice := attribute.NewSet(attribute.String("user", "alice"))
+	val := newExpoHistogramDataPoint[int64](alice, 4, 20, false, false, nil, now())
+	var dp metricdata.ExponentialHistogramDataPoint[int64]
+	val.uploadTo(&dp, now(), now())
+
+	_, defined := dp.Min.Value()
+	assert.False(t, defined, "Min should be invalid for unrecorded minMax")
+	_, defined = dp.Max.Value()
+	assert.False(t, defined, "Max should be invalid for unrecorded minMax")
+}
+
+func TestExponentialHistogramCumulativeExemplarPreservedAcrossCollections(t *testing.T) {
+	ctx := t.Context()
+	alice := attribute.NewSet(attribute.String("user", "alice"))
+
+	factory := func(attribute.Set) FilteredExemplarReservoir[int64] {
+		return NewFilteredExemplarReservoir[int64](exemplar.AlwaysOnFilter, exemplar.NewFixedSizeReservoir(1))
+	}
+
+	measure, collect := newCumulativeExpoHistogram[int64](4, 20, false, false, 0, factory)
+	measure(ctx, 42, newLazyFilteredAttributes(alice, nil))
+
+	var dest metricdata.Aggregation
+
+	// First collection: exemplar should be reported.
+	collect(&dest)
+	eh := dest.(metricdata.ExponentialHistogram[int64])
+	require.Len(t, eh.DataPoints, 1)
+	require.Len(t, eh.DataPoints[0].Exemplars, 1)
+	assert.Equal(t, int64(42), eh.DataPoints[0].Exemplars[0].Value)
+
+	// Second collection without new measurements: the exemplar should STILL be reported
+	// because cumulative series preserve their reservoir state across collections.
+	collect(&dest)
+	eh = dest.(metricdata.ExponentialHistogram[int64])
+	require.Len(t, eh.DataPoints, 1)
+	require.Len(t, eh.DataPoints[0].Exemplars, 1)
+	assert.Equal(t, int64(42), eh.DataPoints[0].Exemplars[0].Value)
+}
+
+func TestExpoHistogramDataPointMerge(t *testing.T) {
+	alice := attribute.NewSet(attribute.String("user", "alice"))
+
+	testCases := []struct {
+		name     string
+		maxSize  int
+		maxScale int32
+		pVals    []float64
+		oVals    []float64
+		check    func(t *testing.T, p *expoHistogramDataPoint[float64])
+	}{
+		{
+			name:     "positive downscale on merge",
+			maxSize:  4,
+			maxScale: 20,
+			pVals:    []float64{1.0},
+			oVals:    []float64{1000.0},
+			check: func(t *testing.T, p *expoHistogramDataPoint[float64]) {
+				assert.Equal(t, uint64(2), p.count())
+				_, posLen := p.posBuckets.loadBounds()
+				_, negLen := p.negBuckets.loadBounds()
+				assert.LessOrEqual(t, int(posLen), 4)
+				assert.Zero(t, negLen)
+				assert.InDelta(t, 1001.0, p.sum.load(), 1e-9)
+			},
+		},
+		{
+			name:     "negative downscale on merge",
+			maxSize:  4,
+			maxScale: 20,
+			pVals:    []float64{-1.0},
+			oVals:    []float64{-1000.0},
+			check: func(t *testing.T, p *expoHistogramDataPoint[float64]) {
+				assert.Equal(t, uint64(2), p.count())
+				_, posLen := p.posBuckets.loadBounds()
+				_, negLen := p.negBuckets.loadBounds()
+				assert.LessOrEqual(t, int(negLen), 4)
+				assert.Zero(t, posLen)
+				assert.InDelta(t, -1001.0, p.sum.load(), 1e-9)
+			},
+		},
+		{
+			name:     "positive on p and negative on other",
+			maxSize:  4,
+			maxScale: 20,
+			pVals:    []float64{10.0},
+			oVals:    []float64{-10.0},
+			check: func(t *testing.T, p *expoHistogramDataPoint[float64]) {
+				assert.Equal(t, uint64(2), p.count())
+				_, posLen := p.posBuckets.loadBounds()
+				_, negLen := p.negBuckets.loadBounds()
+				assert.Positive(t, posLen)
+				assert.Positive(t, negLen)
+				assert.InDelta(t, 0.0, p.sum.load(), 1e-9)
+			},
+		},
+		{
+			name:     "both positive and negative with downscaling",
+			maxSize:  4,
+			maxScale: 20,
+			pVals:    []float64{1.0, -1.0},
+			oVals:    []float64{10000.0, -10000.0},
+			check: func(t *testing.T, p *expoHistogramDataPoint[float64]) {
+				assert.Equal(t, uint64(4), p.count())
+				_, posLen := p.posBuckets.loadBounds()
+				_, negLen := p.negBuckets.loadBounds()
+				assert.LessOrEqual(t, int(posLen), 4)
+				assert.LessOrEqual(t, int(negLen), 4)
+			},
+		},
+		{
+			name:     "p empty other populated",
+			maxSize:  4,
+			maxScale: 20,
+			pVals:    nil,
+			oVals:    []float64{2.0, -3.0, 0.0},
+			check: func(t *testing.T, p *expoHistogramDataPoint[float64]) {
+				assert.Equal(t, uint64(3), p.count())
+				assert.Equal(t, uint64(1), p.zeroCount.Load())
+			},
+		},
+		{
+			name:     "other empty p populated",
+			maxSize:  4,
+			maxScale: 20,
+			pVals:    []float64{2.0, -3.0, 0.0},
+			oVals:    nil,
+			check: func(t *testing.T, p *expoHistogramDataPoint[float64]) {
+				assert.Equal(t, uint64(3), p.count())
+				assert.Equal(t, uint64(1), p.zeroCount.Load())
+			},
+		},
+		{
+			name:     "maxSize 3 extreme range merge",
+			maxSize:  3,
+			maxScale: 20,
+			pVals:    []float64{math.MaxFloat64},
+			oVals:    []float64{smallestNonZeroNormalFloat64},
+			check: func(t *testing.T, p *expoHistogramDataPoint[float64]) {
+				assert.Equal(t, uint64(2), p.count())
+				assert.GreaterOrEqual(t, p.scale.Load(), int32(expoMinScale))
+				_, posLen := p.posBuckets.loadBounds()
+				assert.LessOrEqual(t, int(posLen), 3)
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newExpoHistogramDataPoint[float64](alice, tc.maxSize, tc.maxScale, false, false, nil, now())
+			for _, v := range tc.pVals {
+				p.record(v)
+			}
+			o := newExpoHistogramDataPoint[float64](alice, tc.maxSize, tc.maxScale, false, false, nil, now())
+			for _, v := range tc.oVals {
+				o.record(v)
+			}
+			p.merge(o)
+			tc.check(t, p)
+		})
+	}
+}
+
+func verifyBucketInvariants(t *testing.T, b *expoBuckets, msg string) {
+	t.Helper()
+	startBin, length := b.loadBounds()
+	if length == 0 {
+		if startBin != 0 {
+			t.Fatalf("%s: empty bucket startBin should be 0, got %d", msg, startBin)
+		}
+		for i := range b.counts {
+			if v := b.counts[i].Load(); v != 0 {
+				t.Fatalf("%s: empty bucket counts slot %d should be 0, got %d", msg, i, v)
+			}
+		}
+		return
+	}
+	// Verify power-of-2 capacity
+	if len(b.counts) == 0 {
+		t.Fatalf("%s: counts slice should not be empty", msg)
+	}
+	if (len(b.counts) & (len(b.counts) - 1)) != 0 {
+		t.Fatalf("%s: capacity %d is not a power of 2", msg, len(b.counts))
+	}
+	if len(b.counts) < int(length) {
+		t.Fatalf("%s: capacity %d < length %d", msg, len(b.counts), length)
+	}
+
+	// Check logical slots vs physical unused slots
+	firstSlot := b.index(startBin)
+	capMask := len(b.counts) - 1
+	for i := range b.counts {
+		offset := (i - firstSlot) & capMask
+		if offset >= int(length) {
+			if v := b.counts[i].Load(); v != 0 {
+				t.Fatalf("%s: unused slot %d should be 0, got %d", msg, i, v)
+			}
+		}
+	}
+}
+
+func TestExpoBucketsCircularWraparound(t *testing.T) {
+	// StartBin = 3 in cap 4 means logical bins 3, 4, 5 map to slots 3, 0, 1
+	b := newBucket(3, []uint64{10, 20, 30})
+	verifyBucketInvariants(t, b, "initial wrapped bucket")
+	assert.Len(t, b.counts, 4)
+	assert.Equal(t, uint64(10), b.counts[3].Load())
+	assert.Equal(t, uint64(20), b.counts[0].Load())
+	assert.Equal(t, uint64(30), b.counts[1].Load())
+	assert.Equal(t, uint64(0), b.counts[2].Load())
+
+	// Record inside existing range
+	b.record(4)
+	assertBuckets(t, 3, []uint64{10, 21, 30}, b, "after record inside")
+	verifyBucketInvariants(t, b, "after record inside")
+
+	// Append within existing capacity
+	b.record(6) // logical bin 6 maps to slot 2
+	assert.Len(t, b.counts, 4)
+	assertBuckets(t, 3, []uint64{10, 21, 30, 1}, b, "after append to fill capacity")
+	verifyBucketInvariants(t, b, "after append to fill capacity")
+}
+
+func TestExpoBucketsCapacityGrowthRebucketing(t *testing.T) {
+	// Start with wrapped bucket at cap 4
+	b := newBucket(3, []uint64{10, 20, 30, 40})
+	assert.Len(t, b.counts, 4)
+
+	// Prepend to trigger capacity growth from 4 to 8
+	b.record(2)
+	assert.Len(t, b.counts, 8)
+	assertBuckets(t, 2, []uint64{1, 10, 20, 30, 40}, b, "after growth prepend")
+	verifyBucketInvariants(t, b, "after growth prepend")
+
+	// Append to trigger capacity growth from 8 to 16
+	b.recordCount(10, 5)
+	assert.Len(t, b.counts, 16)
+	assertBuckets(t, 2, []uint64{1, 10, 20, 30, 40, 0, 0, 0, 5}, b, "after growth append")
+	verifyBucketInvariants(t, b, "after growth append")
+}
+
+func TestExpoBucketsAlternatingPrependAppend(t *testing.T) {
+	b := new(expoBuckets)
+	b.recordCount(0, 1)
+
+	// Alternate prepending and appending
+	for i := int32(1); i <= 10; i++ {
+		b.recordCount(-i, uint64(i))
+		b.recordCount(i, uint64(i*10))
+		verifyBucketInvariants(t, b, fmt.Sprintf("iteration %d", i))
+	}
+
+	startBin, length := b.loadBounds()
+	assert.Equal(t, int32(-10), startBin)
+	assert.Equal(t, int32(21), length)
+	assert.Equal(t, uint64(1+55+550), b.count())
+}
+
+func TestExpoBucketsDownscaleWrapped(t *testing.T) {
+	// Start with wrapped bucket at cap 8
+	// bins: 6, 7, 8, 9 -> slots 6, 7, 0, 1
+	b := newBucket(6, []uint64{1, 2, 3, 4})
+	verifyBucketInvariants(t, b, "initial")
+
+	b.downscale(1)
+	// new bins: 6>>1 = 3, 7>>1 = 3 (1+2=3), 8>>1 = 4 (3), 9>>1 = 4 (4) -> [3, 7] at startBin 3
+	assertBuckets(t, 3, []uint64{3, 7}, b, "after downscale 1")
+	verifyBucketInvariants(t, b, "after downscale 1")
+
+	// Large downscale
+	b2 := newBucket(-100, []uint64{5, 0, 0, 15})
+	b2.downscale(5)
+	// -100 >> 5 = -4, -97 >> 5 = -4 -> sum 20 at startBin -4
+	assertBuckets(t, -4, []uint64{20}, b2, "large downscale")
+	verifyBucketInvariants(t, b2, "large downscale")
+}
+
+func TestExpoBucketsMergeWrapped(t *testing.T) {
+	b1 := newBucket(3, []uint64{10, 20}) // wrapped at cap 4: slots 3, 0
+	b2 := newBucket(2, []uint64{5, 15})  // slots 2, 3
+
+	b1.merge(b2)
+	assertBuckets(t, 2, []uint64{5, 25, 20}, b1, "after merge")
+	verifyBucketInvariants(t, b1, "after merge")
+}
+
+func TestExpoBucketsClearPreservesCapacity(t *testing.T) {
+	b := newBucket(3, []uint64{10, 20, 30, 40})
+	b.record(10) // span [3..10] is length 8 -> cap 8
+	capBefore := len(b.counts)
+	assert.Equal(t, 8, capBefore)
+
+	b.clear()
+	startBin, length := b.loadBounds()
+	assert.Equal(t, int32(0), startBin)
+	assert.Equal(t, int32(0), length)
+	assert.Len(t, b.counts, capBefore)
+	verifyBucketInvariants(t, b, "after clear")
+
+	// Re-record after clear
+	b.recordCount(5, 42)
+	startBin, length = b.loadBounds()
+	assert.Equal(t, int32(5), startBin)
+	assert.Equal(t, int32(1), length)
+	assert.Len(t, b.counts, capBefore)
+	assertBuckets(t, 5, []uint64{42}, b, "after re-record")
+	verifyBucketInvariants(t, b, "after re-record")
+}
+
+func TestExpoBucketsRecordZeroCount(t *testing.T) {
+	b := new(expoBuckets)
+	b.recordCount(10, 0)
+	startBin, length := b.loadBounds()
+	assert.Equal(t, int32(0), startBin)
+	assert.Equal(t, int32(0), length)
+	assert.Empty(t, b.counts)
+
+	b2 := newBucket(5, []uint64{10, 20})
+	b2.recordCount(5, 0)
+	b2.recordCount(100, 0)
+	assertBuckets(t, 5, []uint64{10, 20}, b2, "zero count records are no-ops")
+}
+
+func TestExpoBucketsTryRecord(t *testing.T) {
+	// Unallocated bucket returns false
+	b := new(expoBuckets)
+	assert.False(t, b.tryRecord(5, 1, 160))
+	assert.True(t, b.tryRecord(5, 0, 160))
+
+	// Allocate capacity 8 via recordCount, then clear
+	b.recordCount(0, 1)
+	b.recordCount(7, 1)
+	require.Len(t, b.counts, 8)
+	b.clear()
+
+	// Empty bucket with maxSize < 1 returns false
+	assert.False(t, b.tryRecord(3, 1, 0))
+
+	// First record after clear succeeds via CAS on empty bounds
+	assert.True(t, b.tryRecord(3, 2, 4))
+	assertBuckets(t, 3, []uint64{2}, b, "first tryRecord after clear")
+	verifyBucketInvariants(t, b, "first tryRecord after clear")
+
+	// In-range record increments without changing bounds
+	assert.True(t, b.tryRecord(3, 5, 4))
+	assertBuckets(t, 3, []uint64{7}, b, "in-range tryRecord")
+
+	// Prepend and append within capacity (8) and maxSize (4)
+	assert.True(t, b.tryRecord(2, 1, 4))
+	assert.True(t, b.tryRecord(5, 3, 4))
+	assertBuckets(t, 2, []uint64{1, 7, 0, 3}, b, "expanded tryRecord")
+	verifyBucketInvariants(t, b, "expanded tryRecord")
+
+	// Exceeding maxSize (4) returns false without mutating bounds
+	assert.False(t, b.tryRecord(6, 1, 4))
+	assertBuckets(t, 2, []uint64{1, 7, 0, 3}, b, "exceed maxSize unchanged")
+
+	// Exceeding allocated capacity (8) even when maxSize (160) allows it returns false
+	assert.False(t, b.tryRecord(10, 1, 160))
+	assertBuckets(t, 2, []uint64{1, 7, 0, 3}, b, "exceed capacity unchanged")
+
+	// Extreme scale-20 bins that would overflow int32 if span were computed in int32:
+	// minBin = -1126170625, maxBin = 1073741823 -> int32(maxBin - minBin + 1) < 0.
+	bExtreme := newBucket(-1126170625, []uint64{1, 0, 0, 0})
+	bExtreme.storeBounds(-1126170625, 1)
+	assert.False(t, bExtreme.tryRecord(1073741823, 1, 160))
+	assertBuckets(t, -1126170625, []uint64{1}, bExtreme, "extreme int32 span overflow guard")
+}
+
+func TestExpoBucketsProperty(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	for iter := range 1000 {
+		b := new(expoBuckets)
+		ref := make(map[int32]uint64)
+
+		ops := 50
+		for op := range ops {
+			switch rng.Intn(4) {
+			case 0: // tryRecord with recordCount fallback
+				bin := int32(rng.Intn(61) - 30)
+				count := uint64(rng.Intn(10) + 1)
+				if !b.tryRecord(bin, count, defaultMaxSize) {
+					b.recordCount(bin, count)
+				}
+				ref[bin] += count
+			case 1: // recordCount
+				bin := int32(rng.Intn(61) - 30)
+				count := uint64(rng.Intn(10) + 1)
+				b.recordCount(bin, count)
+				ref[bin] += count
+			case 2: // downscale
+				delta := int32(rng.Intn(3) + 1)
+				b.downscale(delta)
+				newRef := make(map[int32]uint64)
+				for k, v := range ref {
+					newRef[k>>delta] += v
+				}
+				ref = newRef
+			case 3: // clear occasionally
+				if rng.Intn(10) == 0 {
+					b.clear()
+					ref = make(map[int32]uint64)
+				}
+			}
+
+			// Verify invariant
+			verifyBucketInvariants(t, b, "property test")
+
+			// Verify equivalence with reference model
+			startBin, length := b.loadBounds()
+			if len(ref) == 0 {
+				if length != 0 {
+					t.Fatalf("iter %d op %d: expected length 0, got %d", iter, op, length)
+				}
+				if c := b.count(); c != 0 {
+					t.Fatalf("iter %d op %d: expected count 0, got %d", iter, op, c)
+				}
+			} else {
+				var minBin, maxBin int32 = math.MaxInt32, math.MinInt32
+				var totalCount uint64
+				for k, v := range ref {
+					if v > 0 {
+						if k < minBin {
+							minBin = k
+						}
+						if k > maxBin {
+							maxBin = k
+						}
+						totalCount += v
+					}
+				}
+				if totalCount == 0 {
+					if c := b.count(); c != 0 {
+						t.Fatalf("iter %d op %d: expected count 0, got %d", iter, op, c)
+					}
+				} else {
+					if startBin != minBin {
+						t.Fatalf("iter %d op %d: expected startBin %d, got %d", iter, op, minBin, startBin)
+					}
+					if expectedLen := maxBin - minBin + 1; length != expectedLen {
+						t.Fatalf("iter %d op %d: expected length %d, got %d", iter, op, expectedLen, length)
+					}
+					if c := b.count(); c != totalCount {
+						t.Fatalf("iter %d op %d: expected count %d, got %d", iter, op, totalCount, c)
+					}
+					for k := minBin; k <= maxBin; k++ {
+						if expected, actual := ref[k], b.bin(k).Load(); expected != actual {
+							t.Fatalf("iter %d op %d: bin %d expected count %d, got %d", iter, op, k, expected, actual)
+						}
+					}
+				}
+			}
+		}
+	}
 }

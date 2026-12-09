@@ -13,10 +13,12 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc/internal/oconf"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc/internal/otest"
 	"go.opentelemetry.io/otel/sdk/metric"
@@ -223,6 +225,30 @@ func TestConfig(t *testing.T) {
 		assert.Equal(t, []string{headers[key]}, got[key])
 	})
 
+	t.Run("WithHeaders rejects keys invalid for gRPC", func(t *testing.T) {
+		const secret = "sentinel-credential"
+		var handled []error
+		original := otel.GetErrorHandler()
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+		t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+		// A valid HTTP header name that gRPC metadata rejects.
+		exp, coll := factoryFunc(nil, WithHeaders(map[string]string{"valid": "v", secret + "%": "v"}))
+		t.Cleanup(coll.Shutdown)
+
+		ctx := t.Context()
+		require.NoError(t, exp.Export(ctx, &metricdata.ResourceMetrics{}))
+		require.NoError(t, exp.Shutdown(ctx))
+
+		got := coll.Headers()
+		assert.Equal(t, []string{"v"}, got["valid"])
+		require.Len(t, handled, 1)
+		assert.NotContains(t, handled[0].Error(), secret)
+		for k := range got {
+			assert.NotContains(t, k, secret)
+		}
+	})
+
 	t.Run("WithTimeout", func(t *testing.T) {
 		// Do not send on rCh so the Collector never responds to the client.
 		rCh := make(chan otest.ExportResult)
@@ -251,6 +277,46 @@ func TestConfig(t *testing.T) {
 
 		got := coll.Headers()
 		assert.Contains(t, got[key][0], customerUserAgent)
+	})
+
+	t.Run("WithServiceConfig", func(t *testing.T) {
+		exp, coll := factoryFunc(nil, WithServiceConfig("{}"))
+		t.Cleanup(coll.Shutdown)
+		ctx := t.Context()
+		require.NoError(t, exp.Export(ctx, &metricdata.ResourceMetrics{}))
+		require.NoError(t, exp.Shutdown(ctx))
+
+		assert.Len(t, coll.Collect().Dump(), 1)
+	})
+
+	t.Run("WithReconnectionPeriod", func(t *testing.T) {
+		exp, coll := factoryFunc(nil, WithReconnectionPeriod(50*time.Millisecond))
+		t.Cleanup(coll.Shutdown)
+		ctx := t.Context()
+		require.NoError(t, exp.Export(ctx, &metricdata.ResourceMetrics{}))
+		require.NoError(t, exp.Shutdown(ctx))
+
+		assert.Len(t, coll.Collect().Dump(), 1)
+	})
+
+	// A raw grpc.DialOption passed via WithDialOption must not be overridden by the
+	// internally computed default credentials, which kick in absent
+	// WithInsecure and WithTLSCredentials.
+	t.Run("WithDialOptionCredentialsTakePrecedence", func(t *testing.T) {
+		coll, err := otest.NewGRPCCollector("", nil)
+		require.NoError(t, err)
+		t.Cleanup(coll.Shutdown)
+
+		ctx := context.Background() //nolint:usetesting // required to avoid getting a canceled context at cleanup.
+		exp, err := New(ctx,
+			WithEndpoint(coll.Addr().String()),
+			WithDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, exp.Shutdown(ctx)) })
+
+		require.NoError(t, exp.Export(ctx, &metricdata.ResourceMetrics{}))
+		assert.Len(t, coll.Collect().Dump(), 1)
 	})
 
 	t.Run("WithMaxRequestSize", func(t *testing.T) {

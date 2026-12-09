@@ -15,8 +15,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/trace/internal/observ"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 const id = 0
@@ -149,10 +149,9 @@ func TestBSPProcessed(t *testing.T) {
 }
 
 func BenchmarkBSP(b *testing.B) {
-	b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	newBSP := func(b *testing.B) *observ.BSP {
 		b.Helper()
+		b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 		bsp, err := observ.NewBSP(id, func() int64 { return 3 }, 5)
 		require.NoError(b, err)
 		require.NotNil(b, bsp)
@@ -203,6 +202,8 @@ func BenchmarkBSP(b *testing.B) {
 		orig := otel.GetMeterProvider()
 		b.Cleanup(func() { otel.SetMeterProvider(orig) })
 
+		// Create ManualReader before enabling observability so it does not
+		// record its own collection metrics into mp.
 		reader := metric.NewManualReader()
 		mp := metric.NewMeterProvider(metric.WithReader(reader))
 		otel.SetMeterProvider(mp)

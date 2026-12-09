@@ -6,8 +6,10 @@ package log
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -21,19 +23,23 @@ import (
 )
 
 const (
-	defaultAttrCntLim    = 128
-	defaultAttrValLenLim = -1
+	minLoggerCacheSweepInterval = 64
+
+	defaultAttrCntLim      = 128
+	defaultAttrValLenLim   = -1
+	defaultAttrValDepthLim = 64
 
 	envarAttrCntLim    = "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT"
 	envarAttrValLenLim = "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT"
 )
 
 type providerConfig struct {
-	resource      *resource.Resource
-	processors    []Processor
-	attrCntLim    setting[int]
-	attrValLenLim setting[int]
-	allowDupKeys  setting[bool]
+	resource        *resource.Resource
+	processors      []Processor
+	attrCntLim      setting[int]
+	attrValLenLim   setting[int]
+	attrValDepthLim setting[int]
+	allowDupKeys    setting[bool]
 }
 
 type experimentalOption interface {
@@ -63,6 +69,10 @@ func newProviderConfig(opts []LoggerProviderOption) providerConfig {
 		fallback[int](defaultAttrValLenLim),
 	)
 
+	c.attrValDepthLim = c.attrValDepthLim.Resolve(
+		fallback[int](defaultAttrValDepthLim),
+	)
+
 	return c
 }
 
@@ -79,10 +89,13 @@ type LoggerProvider struct {
 	processors                []Processor
 	attributeCountLimit       int
 	attributeValueLengthLimit int
+	attributeValueDepthLimit  int
 	allowDupKeys              bool
 
-	loggersMu sync.Mutex
-	loggers   map[instrumentation.Scope]*logger
+	loggersMu                   sync.Mutex
+	loggers                     map[instrumentation.Scope]weak.Pointer[logger]
+	loggerCacheMissesUntilSweep int
+	loggerCachePeakSize         int
 
 	stopped                   atomic.Bool
 	processorOperationsMu     sync.Mutex
@@ -109,6 +122,7 @@ func NewLoggerProvider(opts ...LoggerProviderOption) *LoggerProvider {
 		processors:                cfg.processors,
 		attributeCountLimit:       cfg.attrCntLim.Value,
 		attributeValueLengthLimit: cfg.attrValLenLim.Value,
+		attributeValueDepthLimit:  cfg.attrValDepthLim.Value,
 		allowDupKeys:              cfg.allowDupKeys.Value,
 	}
 }
@@ -136,7 +150,9 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 		logInvalidAttribute()
 	}
 	if !p.allowDupKeys {
-		attrs, _ = attrnorm.Set(attrs)
+		attrs, _, _ = attrnorm.SetDedupLimitDepth(attrs, p.attrValueDepthLimit())
+	} else {
+		attrs, _ = attrnorm.SetLimitDepth(attrs, p.attrValueDepthLimit())
 	}
 	scope := instrumentation.Scope{
 		Name:       name,
@@ -148,19 +164,52 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 	p.loggersMu.Lock()
 	defer p.loggersMu.Unlock()
 
-	if p.loggers == nil {
-		l := newLogger(p, scope)
-		p.loggers = map[instrumentation.Scope]*logger{scope: l}
+	if l := p.loggers[scope].Value(); l != nil {
 		return l
 	}
 
-	l, ok := p.loggers[scope]
-	if !ok {
-		l = newLogger(p, scope)
-		p.loggers[scope] = l
+	if p.loggers == nil {
+		// Initialize the cache lazily so the zero-value provider can create loggers.
+		p.loggers = make(map[instrumentation.Scope]weak.Pointer[logger])
+		p.loggerCacheMissesUntilSweep = minLoggerCacheSweepInterval
+	}
+	p.loggerCacheMissesUntilSweep--
+	if p.loggerCacheMissesUntilSweep == 0 {
+		p.sweepLoggers()
 	}
 
+	l := newLogger(p, scope)
+	p.loggers[scope] = weak.Make(l)
 	return l
+}
+
+// sweepLoggers removes stale entries and resets the sweep interval.
+// The caller must hold loggersMu.
+func (p *LoggerProvider) sweepLoggers() {
+	// Sweeps delete entries, so the size before deletion captures any new peak.
+	p.loggerCachePeakSize = max(p.loggerCachePeakSize, len(p.loggers))
+	for scope, ptr := range p.loggers {
+		if ptr.Value() == nil {
+			delete(p.loggers, scope)
+		}
+	}
+	size := len(p.loggers)
+	if 4*size < p.loggerCachePeakSize {
+		// Rebuild below 25% occupancy to release the backing storage.
+		loggers := make(map[instrumentation.Scope]weak.Pointer[logger], size)
+		maps.Copy(loggers, p.loggers)
+		p.loggers = loggers
+		p.loggerCachePeakSize = size
+	}
+	// Space sweeps out by cache size to amortize the cost of the scan.
+	p.loggerCacheMissesUntilSweep = max(minLoggerCacheSweepInterval, size)
+}
+
+func (p *LoggerProvider) attrValueDepthLimit() int {
+	if p.attributeValueDepthLimit == 0 {
+		return defaultAttrValDepthLim
+	}
+	return p.attributeValueDepthLimit
 }
 
 // Shutdown shuts down the provider and all processors in the order they were
@@ -279,6 +328,9 @@ func (fn loggerProviderOptionFunc) apply(c providerConfig) providerConfig {
 // represents the entity producing telemetry and is associated with all Loggers
 // the LoggerProvider will create.
 //
+// Resource res is merged onto [resource.Environment] according to
+// [resource.Merge], where res takes precedence.
+//
 // By default, if this Option is not used, the default Resource from the
 // go.opentelemetry.io/otel/sdk/resource package will be used.
 func WithResource(res *resource.Resource) LoggerProviderOption {
@@ -293,6 +345,7 @@ func WithResource(res *resource.Resource) LoggerProviderOption {
 }
 
 // WithProcessor associates a Processor with a LoggerProvider.
+// If processor is nil, this option has no effect.
 //
 // By default, if this option is not used, the LoggerProvider will perform no
 // operations; no data will be exported without a processor.
@@ -305,7 +358,9 @@ func WithResource(res *resource.Resource) LoggerProviderOption {
 // synchronously export log records.
 func WithProcessor(processor Processor) LoggerProviderOption {
 	return loggerProviderOptionFunc(func(cfg providerConfig) providerConfig {
-		cfg.processors = append(cfg.processors, processor)
+		if processor != nil {
+			cfg.processors = append(cfg.processors, processor)
+		}
 		return cfg
 	})
 }
@@ -344,6 +399,29 @@ func WithAttributeCountLimit(limit int) LoggerProviderOption {
 func WithAttributeValueLengthLimit(limit int) LoggerProviderOption {
 	return loggerProviderOptionFunc(func(cfg providerConfig) providerConfig {
 		cfg.attrValLenLim = newSetting(limit)
+		return cfg
+	})
+}
+
+// WithAttributeValueDepthLimit sets the maximum allowed depth for attribute
+// values. Depth starts at one for the top-level value and increments when
+// descending into an array element or map value. An array or map beyond this
+// depth is replaced by an empty value.
+//
+// This limit applies to log record and instrumentation scope attributes
+// processed by this LoggerProvider. It does not apply to Resource attributes
+// or log record bodies.
+//
+// Setting this to zero means the default limit of 64 is used. Setting this to
+// a negative value means no limit is applied.
+//
+// There is no environment variable for this limit.
+func WithAttributeValueDepthLimit(limit int) LoggerProviderOption {
+	if limit == 0 {
+		limit = defaultAttrValDepthLim
+	}
+	return loggerProviderOptionFunc(func(cfg providerConfig) providerConfig {
+		cfg.attrValDepthLim = newSetting(limit)
 		return cfg
 	})
 }

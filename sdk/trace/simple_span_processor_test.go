@@ -21,8 +21,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 type simpleTestExporter struct {
@@ -83,6 +83,11 @@ func TestNewSimpleSpanProcessorWithNilExporter(t *testing.T) {
 	if ssp := NewSimpleSpanProcessor(nil); ssp == nil {
 		t.Error("failed to create new SimpleSpanProcessor with nil exporter")
 	}
+}
+
+func TestSimpleSpanProcessorShutdownWithNilExporter(t *testing.T) {
+	ssp := NewSimpleSpanProcessor(nil)
+	require.NoError(t, ssp.Shutdown(t.Context()))
 }
 
 func TestSimpleSpanProcessorOnEnd(t *testing.T) {
@@ -208,10 +213,12 @@ func TestSimpleSpanProcessorShutdownHonorsContextCancel(t *testing.T) {
 
 func TestSimpleSpanProcessorObservability(t *testing.T) {
 	tests := []struct {
-		name          string
-		enabled       bool
-		exporter      SpanExporter
-		assertMetrics func(t *testing.T, rm metricdata.ResourceMetrics)
+		name              string
+		enabled           bool
+		exporter          SpanExporter
+		sampler           Sampler
+		shutdownBeforeEnd bool
+		assertMetrics     func(t *testing.T, rm metricdata.ResourceMetrics)
 	}{
 		{
 			name:     "Disabled",
@@ -313,15 +320,41 @@ func TestSimpleSpanProcessorObservability(t *testing.T) {
 				)
 			},
 		},
+		{
+			name:     "Enabled, Unsampled span",
+			enabled:  true,
+			exporter: &simpleTestExporter{},
+			sampler:  RecordingOnly(),
+			assertMetrics: func(t *testing.T, rm metricdata.ResourceMetrics) {
+				assert.Empty(t, rm.ScopeMetrics)
+			},
+		},
+		{
+			name:              "Enabled, After shutdown",
+			enabled:           true,
+			exporter:          &simpleTestExporter{},
+			shutdownBeforeEnd: true,
+			assertMetrics: func(t *testing.T, rm metricdata.ResourceMetrics) {
+				assert.Empty(t, rm.ScopeMetrics)
+			},
+		},
+		{
+			name:     "Enabled, Nil exporter",
+			enabled:  true,
+			exporter: nil,
+			assertMetrics: func(t *testing.T, rm metricdata.ResourceMetrics) {
+				assert.Empty(t, rm.ScopeMetrics)
+			},
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv("OTEL_GO_X_OBSERVABILITY", strconv.FormatBool(test.enabled))
-
 			original := otel.GetMeterProvider()
 			t.Cleanup(func() { otel.SetMeterProvider(original) })
 
+			// Create ManualReader before enabling observability so it does not
+			// record its own collection metrics into mp.
 			r := metric.NewManualReader()
 			mp := metric.NewMeterProvider(
 				metric.WithReader(r),
@@ -329,9 +362,22 @@ func TestSimpleSpanProcessorObservability(t *testing.T) {
 			)
 			otel.SetMeterProvider(mp)
 
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", strconv.FormatBool(test.enabled))
+
 			ssp := NewSimpleSpanProcessor(test.exporter)
-			tp := basicTracerProvider(t)
+			sampler := test.sampler
+			if sampler == nil {
+				sampler = AlwaysSample()
+			}
+			tp := NewTracerProvider(WithSampler(sampler))
+			t.Cleanup(func() {
+				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+				assert.NoError(t, tp.Shutdown(context.Background()))
+			})
 			tp.RegisterSpanProcessor(ssp)
+			if test.shutdownBeforeEnd {
+				require.NoError(t, ssp.Shutdown(t.Context()))
+			}
 			startSpan(tp, test.name).End()
 
 			var rm metricdata.ResourceMetrics
@@ -368,15 +414,17 @@ func processedSpanCount(t *testing.T, r metric.Reader) int64 {
 // processed at the point it is submitted to the exporter, not after the export
 // completes (semantic-conventions requirement).
 func TestSimpleSpanProcessorProcessedBeforeExport(t *testing.T) {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	original := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(original) })
 	t.Cleanup(func() { simpleProcessorIDCounter.Store(0) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r), metric.WithView(dropSpanMetricsView))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	var duringExport int64
 	exp := &callbackTestExporter{

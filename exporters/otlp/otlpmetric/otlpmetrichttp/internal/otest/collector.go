@@ -27,12 +27,10 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 
-	collpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
-	mpb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	collpb "go.opentelemetry.io/proto/slim/otlp/collector/metrics/v1"
+	mpb "go.opentelemetry.io/proto/slim/otlp/metrics/v1"
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp/internal/oconf"
 )
@@ -42,6 +40,8 @@ type Collector interface {
 	Collect() *Storage
 }
 
+// ExportResult is the response, or error, a Collector returns to a Client
+// upload request.
 type ExportResult struct {
 	Response *collpb.ExportMetricsServiceResponse
 	Err      error
@@ -75,96 +75,6 @@ func (s *Storage) Dump() []*mpb.ResourceMetrics {
 	return data
 }
 
-// GRPCCollector is an OTLP gRPC server that collects all requests it receives.
-type GRPCCollector struct {
-	collpb.UnimplementedMetricsServiceServer
-
-	headersMu sync.Mutex
-	headers   metadata.MD
-	storage   *Storage
-
-	resultCh <-chan ExportResult
-	listener net.Listener
-	srv      *grpc.Server
-}
-
-// NewGRPCCollector returns a *GRPCCollector that is listening at the provided
-// endpoint.
-//
-// If endpoint is an empty string, the returned collector will be listening on
-// the localhost interface at an OS chosen port.
-//
-// If errCh is not nil, the collector will respond to Export calls with errors
-// sent on that channel. This means that if errCh is not nil Export calls will
-// block until an error is received.
-func NewGRPCCollector(endpoint string, resultCh <-chan ExportResult) (*GRPCCollector, error) {
-	if endpoint == "" {
-		endpoint = "localhost:0"
-	}
-
-	c := &GRPCCollector{
-		storage:  NewStorage(),
-		resultCh: resultCh,
-	}
-
-	var err error
-	c.listener, err = (&net.ListenConfig{}).Listen(context.Background(), "tcp", endpoint)
-	if err != nil {
-		return nil, err
-	}
-
-	c.srv = grpc.NewServer()
-	collpb.RegisterMetricsServiceServer(c.srv, c)
-	go func() { _ = c.srv.Serve(c.listener) }()
-
-	return c, nil
-}
-
-// Shutdown shuts down the gRPC server closing all open connections and
-// listeners immediately.
-func (c *GRPCCollector) Shutdown() { c.srv.Stop() }
-
-// Addr returns the net.Addr c is listening at.
-func (c *GRPCCollector) Addr() net.Addr {
-	return c.listener.Addr()
-}
-
-// Collect returns the Storage holding all collected requests.
-func (c *GRPCCollector) Collect() *Storage {
-	return c.storage
-}
-
-// Headers returns the headers received for all requests.
-func (c *GRPCCollector) Headers() map[string][]string {
-	// Makes a copy.
-	c.headersMu.Lock()
-	defer c.headersMu.Unlock()
-	return metadata.Join(c.headers)
-}
-
-// Export handles the export req.
-func (c *GRPCCollector) Export(
-	ctx context.Context,
-	req *collpb.ExportMetricsServiceRequest,
-) (*collpb.ExportMetricsServiceResponse, error) {
-	c.storage.Add(req)
-
-	if h, ok := metadata.FromIncomingContext(ctx); ok {
-		c.headersMu.Lock()
-		c.headers = metadata.Join(c.headers, h)
-		c.headersMu.Unlock()
-	}
-
-	if c.resultCh != nil {
-		r := <-c.resultCh
-		if r.Response == nil {
-			return &collpb.ExportMetricsServiceResponse{}, r.Err
-		}
-		return r.Response, r.Err
-	}
-	return &collpb.ExportMetricsServiceResponse{}, nil
-}
-
 var emptyExportMetricsServiceResponse = func() []byte {
 	body := collpb.ExportMetricsServiceResponse{}
 	r, err := proto.Marshal(&body)
@@ -174,6 +84,8 @@ var emptyExportMetricsServiceResponse = func() []byte {
 	return r
 }()
 
+// HTTPResponseError is returned by the HTTPCollector when it responds to a
+// request with a non-2xx status code.
 type HTTPResponseError struct {
 	Err    error
 	Status int
@@ -376,8 +288,7 @@ func (c *HTTPCollector) respond(w http.ResponseWriter, resp ExportResult) {
 	if resp.Err != nil {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		var e *HTTPResponseError
-		if errors.As(resp.Err, &e) {
+		if e, ok := errors.AsType[*HTTPResponseError](resp.Err); ok {
 			for k, vals := range e.Header {
 				for _, v := range vals {
 					w.Header().Add(k, v)

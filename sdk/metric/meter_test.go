@@ -20,7 +20,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/x"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
@@ -189,6 +188,96 @@ func TestCallbackUnregisterConcurrency(t *testing.T) {
 		wg.Done()
 	}()
 	wg.Wait()
+}
+
+func TestMeterNilCallbackOptions(t *testing.T) {
+	reader := NewManualReader()
+	provider := NewMeterProvider(WithReader(reader), WithResource(resource.Empty()))
+	t.Cleanup(func() { assert.NoError(t, provider.Shutdown(t.Context())) })
+	m := provider.Meter("nil-callback")
+
+	_, err := m.Int64ObservableCounter("int64.counter",
+		metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
+			observer.Observe(1)
+			return nil
+		}),
+		metric.WithInt64Callback(nil),
+	)
+	require.NoError(t, err)
+	_, err = m.Float64ObservableCounter("float64.counter",
+		metric.WithFloat64Callback(func(_ context.Context, observer metric.Float64Observer) error {
+			observer.Observe(2)
+			return nil
+		}),
+		metric.WithFloat64Callback(nil),
+	)
+	require.NoError(t, err)
+
+	var got metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &got))
+	metricdatatest.AssertEqual(t, metricdata.ResourceMetrics{
+		Resource: resource.Empty(),
+		ScopeMetrics: []metricdata.ScopeMetrics{{
+			Scope: instrumentation.Scope{Name: "nil-callback"},
+			Metrics: []metricdata.Metrics{
+				{
+					Name: "int64.counter",
+					Data: metricdata.Sum[int64]{
+						Temporality: metricdata.CumulativeTemporality,
+						IsMonotonic: true,
+						DataPoints:  []metricdata.DataPoint[int64]{{Value: 1}},
+					},
+				},
+				{
+					Name: "float64.counter",
+					Data: metricdata.Sum[float64]{
+						Temporality: metricdata.CumulativeTemporality,
+						IsMonotonic: true,
+						DataPoints:  []metricdata.DataPoint[float64]{{Value: 2}},
+					},
+				},
+			},
+		}},
+	}, got, metricdatatest.IgnoreTimestamp())
+}
+
+func TestRegisterNilCallback(t *testing.T) {
+	reader := NewManualReader()
+	provider := NewMeterProvider(WithReader(reader), WithResource(resource.Empty()))
+	t.Cleanup(func() { assert.NoError(t, provider.Shutdown(t.Context())) })
+	m := provider.Meter("nil-callback")
+	counter, err := m.Int64ObservableCounter("counter")
+	require.NoError(t, err)
+
+	valid, err := m.RegisterCallback(func(_ context.Context, observer metric.Observer) error {
+		observer.ObserveInt64(counter, 7)
+		return nil
+	}, counter)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, valid.Unregister()) })
+
+	registration, err := m.RegisterCallback(nil, counter)
+	require.NoError(t, err)
+	require.NotNil(t, registration)
+
+	var got metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &got))
+	metricdatatest.AssertEqual(t, metricdata.ResourceMetrics{
+		Resource: resource.Empty(),
+		ScopeMetrics: []metricdata.ScopeMetrics{{
+			Scope: instrumentation.Scope{Name: "nil-callback"},
+			Metrics: []metricdata.Metrics{{
+				Name: "counter",
+				Data: metricdata.Sum[int64]{
+					Temporality: metricdata.CumulativeTemporality,
+					IsMonotonic: true,
+					DataPoints:  []metricdata.DataPoint[int64]{{Value: 7}},
+				},
+			}},
+		}},
+	}, got, metricdatatest.IgnoreTimestamp())
+	require.NoError(t, registration.Unregister())
+	assert.NoError(t, registration.Unregister())
 }
 
 // Instruments should produce correct ResourceMetrics.
@@ -1125,23 +1214,36 @@ func (l *logSink) String() string {
 }
 
 func TestGlobalInstRegisterCallback(t *testing.T) {
+	// Run in a subprocess to get fresh global MeterProvider and delegate state.
+	// Restoring the global MeterProvider is not sufficient because
+	// delegateMeterOnce cannot be reset after it has executed.
+	if runInSubprocess(t, "OTEL_TEST_GLOBAL_INST_REGISTER_CALLBACK") {
+		return
+	}
+
 	l := newLogSink(t)
 	otel.SetLogger(logr.New(l))
 
 	const mtrName = "TestGlobalInstRegisterCallback"
+
 	preMtr := otel.Meter(mtrName)
 	preInt64Ctr, err := preMtr.Int64ObservableCounter("pre.int64.counter")
 	require.NoError(t, err)
+
 	preFloat64Ctr, err := preMtr.Float64ObservableCounter("pre.float64.counter")
 	require.NoError(t, err)
 
 	rdr := NewManualReader()
-	mp := NewMeterProvider(WithReader(rdr), WithResource(resource.Empty()))
+	mp := NewMeterProvider(
+		WithReader(rdr),
+		WithResource(resource.Empty()),
+	)
 	otel.SetMeterProvider(mp)
 
 	postMtr := otel.Meter(mtrName)
 	postInt64Ctr, err := postMtr.Int64ObservableCounter("post.int64.counter")
 	require.NoError(t, err)
+
 	postFloat64Ctr, err := postMtr.Float64ObservableCounter("post.float64.counter")
 	require.NoError(t, err)
 
@@ -1153,17 +1255,24 @@ func TestGlobalInstRegisterCallback(t *testing.T) {
 		return nil
 	}
 
-	_, err = preMtr.RegisterCallback(cb, preInt64Ctr, preFloat64Ctr, postInt64Ctr, postFloat64Ctr)
-	assert.NoError(t, err)
+	_, err = preMtr.RegisterCallback(
+		cb,
+		preInt64Ctr,
+		preFloat64Ctr,
+		postInt64Ctr,
+		postFloat64Ctr,
+	)
+	require.NoError(t, err)
 
 	got := metricdata.ResourceMetrics{}
-	err = rdr.Collect(t.Context(), &got)
-	assert.NoError(t, err)
+	require.NoError(t, rdr.Collect(t.Context(), &got))
+
 	assert.Emptyf(t, l.messages, "Warnings and errors logged:\n%s", l)
+
 	metricdatatest.AssertEqual(t, metricdata.ResourceMetrics{
 		ScopeMetrics: []metricdata.ScopeMetrics{
 			{
-				Scope: instrumentation.Scope{Name: "TestGlobalInstRegisterCallback"},
+				Scope: instrumentation.Scope{Name: mtrName},
 				Metrics: []metricdata.Metrics{
 					{
 						Name: "pre.int64.counter",
@@ -2114,9 +2223,7 @@ func TestMalformedSelectors(t *testing.T) {
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
-			origErrorHandler := global.GetErrorHandler()
-			defer global.SetErrorHandler(origErrorHandler)
-			global.SetErrorHandler(noErrorHandler{t})
+			setErrorHandler(t, noErrorHandler{t})
 
 			defer func() {
 				_ = tt.reader.Shutdown(t.Context())
@@ -2192,64 +2299,189 @@ func TestMalformedSelectors(t *testing.T) {
 
 func TestHistogramBucketPrecedenceOrdering(t *testing.T) {
 	defaultBuckets := []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000}
-	aggregationSelector := func(InstrumentKind) Aggregation {
-		return AggregationExplicitBucketHistogram{Boundaries: []float64{0, 1, 2, 3, 4, 5}}
-	}
+	readerBuckets := []float64{0, 1, 2, 3, 4, 5}
+	adviceBuckets := []float64{0, 2, 4, 6, 8, 10}
+	viewBuckets := []float64{0, 3, 6, 9, 12, 15}
+	customReader := WithAggregationSelector(func(InstrumentKind) Aggregation {
+		return AggregationExplicitBucketHistogram{Boundaries: readerBuckets}
+	})
+	exponential := AggregationBase2ExponentialHistogram{MaxSize: 160, MaxScale: 20}
 	for _, tt := range []struct {
 		desc                     string
-		reader                   Reader
+		readerOpts               []ManualReaderOption
 		views                    []View
-		histogramOpts            []metric.Float64HistogramOption
+		histogramOpt             metric.HistogramOption
 		expectedBucketBoundaries []float64
+		expectedExponential      bool
 	}{
 		{
 			desc:                     "default",
-			reader:                   NewManualReader(),
 			expectedBucketBoundaries: defaultBuckets,
 		},
 		{
+			desc:         "nil advice overrides default",
+			histogramOpt: metric.WithExplicitBucketBoundaries(nil...),
+		},
+		{
 			desc:                     "custom reader aggregation overrides default",
-			reader:                   NewManualReader(WithAggregationSelector(aggregationSelector)),
-			expectedBucketBoundaries: []float64{0, 1, 2, 3, 4, 5},
+			readerOpts:               []ManualReaderOption{customReader},
+			expectedBucketBoundaries: readerBuckets,
 		},
 		{
-			desc:   "overridden by histogram option",
-			reader: NewManualReader(WithAggregationSelector(aggregationSelector)),
-			histogramOpts: []metric.Float64HistogramOption{
-				metric.WithExplicitBucketBoundaries(0, 2, 4, 6, 8, 10),
-			},
-			expectedBucketBoundaries: []float64{0, 2, 4, 6, 8, 10},
+			desc:         "nil advice overrides custom reader aggregation",
+			readerOpts:   []ManualReaderOption{customReader},
+			histogramOpt: metric.WithExplicitBucketBoundaries(nil...),
 		},
 		{
-			desc:   "overridden by view",
-			reader: NewManualReader(WithAggregationSelector(aggregationSelector)),
-			histogramOpts: []metric.Float64HistogramOption{
-				metric.WithExplicitBucketBoundaries(0, 2, 4, 6, 8, 10),
-			},
+			desc:         "no argument advice overrides default",
+			histogramOpt: metric.WithExplicitBucketBoundaries(),
+		},
+		{
+			desc:         "no argument advice overrides custom reader aggregation",
+			readerOpts:   []ManualReaderOption{customReader},
+			histogramOpt: metric.WithExplicitBucketBoundaries(),
+		},
+		{
+			desc:         "empty advice overrides default",
+			histogramOpt: metric.WithExplicitBucketBoundaries([]float64{}...),
+		},
+		{
+			desc:         "empty advice overrides custom reader aggregation",
+			readerOpts:   []ManualReaderOption{customReader},
+			histogramOpt: metric.WithExplicitBucketBoundaries([]float64{}...),
+		},
+		{
+			desc:                     "overridden by histogram option",
+			readerOpts:               []ManualReaderOption{customReader},
+			histogramOpt:             metric.WithExplicitBucketBoundaries(adviceBuckets...),
+			expectedBucketBoundaries: adviceBuckets,
+		},
+		{
+			desc:         "overridden by view",
+			readerOpts:   []ManualReaderOption{customReader},
+			histogramOpt: metric.WithExplicitBucketBoundaries(adviceBuckets...),
 			views: []View{NewView(Instrument{Name: "*"}, Stream{
-				Aggregation: AggregationExplicitBucketHistogram{Boundaries: []float64{0, 3, 6, 9, 12, 15}},
+				Aggregation: AggregationExplicitBucketHistogram{Boundaries: viewBuckets},
 			})},
-			expectedBucketBoundaries: []float64{0, 3, 6, 9, 12, 15},
+			expectedBucketBoundaries: viewBuckets,
+		},
+		{
+			desc:         "view overrides empty advice",
+			histogramOpt: metric.WithExplicitBucketBoundaries(),
+			views: []View{NewView(Instrument{Name: "*"}, Stream{
+				Aggregation: AggregationExplicitBucketHistogram{Boundaries: viewBuckets},
+			})},
+			expectedBucketBoundaries: viewBuckets,
+		},
+		{
+			desc:         "nil view boundaries override advice",
+			histogramOpt: metric.WithExplicitBucketBoundaries(adviceBuckets...),
+			views: []View{NewView(Instrument{Name: "*"}, Stream{
+				Aggregation: AggregationExplicitBucketHistogram{Boundaries: nil},
+			})},
+		},
+		{
+			desc:         "empty view boundaries override advice",
+			histogramOpt: metric.WithExplicitBucketBoundaries(adviceBuckets...),
+			views: []View{NewView(Instrument{Name: "*"}, Stream{
+				Aggregation: AggregationExplicitBucketHistogram{Boundaries: []float64{}},
+			})},
+		},
+		{
+			desc:         "view without aggregation honors empty advice",
+			readerOpts:   []ManualReaderOption{customReader},
+			histogramOpt: metric.WithExplicitBucketBoundaries(),
+			views:        []View{NewView(Instrument{Name: "*"}, Stream{Description: "view without aggregation"})},
+		},
+		{
+			desc:         "exponential view overrides empty advice",
+			histogramOpt: metric.WithExplicitBucketBoundaries(),
+			views: []View{NewView(Instrument{Name: "*"}, Stream{
+				Aggregation: exponential,
+			})},
+			expectedExponential: true,
+		},
+		{
+			desc: "exponential reader ignores advice",
+			readerOpts: []ManualReaderOption{WithAggregationSelector(func(InstrumentKind) Aggregation {
+				return exponential
+			})},
+			histogramOpt:        metric.WithExplicitBucketBoundaries(adviceBuckets...),
+			expectedExponential: true,
+		},
+		{
+			desc: "exponential reader ignores empty advice",
+			readerOpts: []ManualReaderOption{WithAggregationSelector(func(InstrumentKind) Aggregation {
+				return exponential
+			})},
+			histogramOpt:        metric.WithExplicitBucketBoundaries(),
+			expectedExponential: true,
 		},
 	} {
 		t.Run(tt.desc, func(t *testing.T) {
+			reader := NewManualReader(tt.readerOpts...)
 			meter := NewMeterProvider(
 				WithView(tt.views...),
-				WithReader(tt.reader),
+				WithReader(reader),
 			).Meter("TestHistogramBucketPrecedenceOrdering")
-			sfHistogram, err := meter.Float64Histogram("sync.float64.histogram", tt.histogramOpts...)
+			var intOpts []metric.Int64HistogramOption
+			var floatOpts []metric.Float64HistogramOption
+			if tt.histogramOpt != nil {
+				intOpts = append(intOpts, tt.histogramOpt)
+				floatOpts = append(floatOpts, tt.histogramOpt)
+			}
+			intHistogram, err := meter.Int64Histogram("sync.int64.histogram", intOpts...)
 			require.NoError(t, err)
-			sfHistogram.Record(t.Context(), 1)
+			floatHistogram, err := meter.Float64Histogram("sync.float64.histogram", floatOpts...)
+			require.NoError(t, err)
+			intHistogram.Record(t.Context(), 1)
+			intHistogram.Record(t.Context(), 3)
+			floatHistogram.Record(t.Context(), 1)
+			floatHistogram.Record(t.Context(), 3)
+			const (
+				wantCount = 2
+				wantSum   = 1 + 3
+			)
 			var rm metricdata.ResourceMetrics
-			err = tt.reader.Collect(t.Context(), &rm)
-			require.NoError(t, err)
+			require.NoError(t, reader.Collect(t.Context(), &rm))
 			require.Len(t, rm.ScopeMetrics, 1)
-			require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
-			gotHist, ok := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Histogram[float64])
-			require.True(t, ok)
-			require.Len(t, gotHist.DataPoints, 1)
-			assert.Equal(t, tt.expectedBucketBoundaries, gotHist.DataPoints[0].Bounds)
+			require.Len(t, rm.ScopeMetrics[0].Metrics, 2)
+			t.Run("Int64Histogram", func(t *testing.T) {
+				assertHistogramBucketPrecedence[int64](t, rm.ScopeMetrics[0].Metrics[0].Data,
+					tt.expectedBucketBoundaries, tt.expectedExponential, wantCount, wantSum)
+			})
+			t.Run("Float64Histogram", func(t *testing.T) {
+				assertHistogramBucketPrecedence[float64](t, rm.ScopeMetrics[0].Metrics[1].Data,
+					tt.expectedBucketBoundaries, tt.expectedExponential, wantCount, wantSum)
+			})
 		})
+	}
+}
+
+func assertHistogramBucketPrecedence[N int64 | float64](
+	t *testing.T, data metricdata.Aggregation, boundaries []float64, expectedExponential bool,
+	wantCount uint64, wantSum N,
+) {
+	t.Helper()
+	if hist, ok := data.(metricdata.ExponentialHistogram[N]); ok {
+		assert.True(t, expectedExponential)
+		require.Len(t, hist.DataPoints, 1)
+		assert.Equal(t, wantCount, hist.DataPoints[0].Count)
+		assert.Equal(t, wantSum, hist.DataPoints[0].Sum)
+		return
+	}
+	assert.False(t, expectedExponential)
+	hist, ok := data.(metricdata.Histogram[N])
+	require.True(t, ok)
+	require.Len(t, hist.DataPoints, 1)
+	point := hist.DataPoints[0]
+	assert.Equal(t, wantCount, point.Count)
+	assert.Equal(t, wantSum, point.Sum)
+	if len(boundaries) == 0 {
+		assert.Empty(t, point.Bounds)
+		assert.Equal(t, []uint64{wantCount}, point.BucketCounts)
+	} else {
+		assert.Equal(t, boundaries, point.Bounds)
 	}
 }
 
@@ -2375,7 +2607,8 @@ func TestObservableDropAggregation(t *testing.T) {
 	for _, tt := range testcases {
 		t.Run(tt.name, func(t *testing.T) {
 			var unregLogs []log
-			otel.SetLogger(
+			setLogger(
+				t,
 				funcr.NewJSON(
 					func(obj string) {
 						var entry map[string]any
@@ -2394,7 +2627,6 @@ func TestObservableDropAggregation(t *testing.T) {
 					funcr.Options{Verbosity: 0},
 				),
 			)
-			defer otel.SetLogger(logr.Discard())
 
 			reader := NewManualReader()
 			meter := NewMeterProvider(WithView(tt.views...), WithReader(reader)).Meter("TestObservableDropAggregation")
@@ -2577,6 +2809,13 @@ func TestDuplicateInstrumentCreation(t *testing.T) {
 }
 
 func TestMeterProviderDelegation(t *testing.T) {
+	// Run in a subprocess to get fresh global MeterProvider and delegate state.
+	// Restoring the global MeterProvider is not sufficient because
+	// delegateMeterOnce cannot be reset after it has executed.
+	if runInSubprocess(t, "OTEL_TEST_METER_PROVIDER_DELEGATION") {
+		return
+	}
+
 	meter := otel.Meter("go.opentelemetry.io/otel/metric/internal/global/meter_test")
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { require.NoError(t, err) }))
 	for range 5 {
@@ -3000,9 +3239,37 @@ func TestMeterDefaultAttributes(t *testing.T) {
 			metricdatatest.AssertEqual(t, want, got, metricdatatest.IgnoreTimestamp(), metricdatatest.IgnoreExemplars())
 		})
 
-		t.Run(tt.name+"_ViewOverride", func(t *testing.T) {
+		t.Run(tt.name+"_ViewWithoutFilter", func(t *testing.T) {
 			rdr := NewManualReader()
-			view := NewView(Instrument{Name: "*"}, Stream{}) // Match all instruments, override filter
+			view := NewView(
+				Instrument{Name: "*"},
+				Stream{Description: "updated"},
+			) // Match all instruments, no attribute filter
+			m := NewMeterProvider(WithReader(rdr), WithView(view)).Meter("test")
+			tt.record(t, m)
+
+			rm := metricdata.ResourceMetrics{}
+			err := rdr.Collect(t.Context(), &rm)
+			require.NoError(t, err)
+
+			require.Len(t, rm.ScopeMetrics, 1)
+			sm := rm.ScopeMetrics[0]
+			require.Len(t, sm.Metrics, 1)
+			got := sm.Metrics[0]
+
+			want := metricdata.Metrics{
+				Name:        tt.instName,
+				Description: "updated",
+				Data:        tt.wantData(alice),
+			}
+			metricdatatest.AssertEqual(t, want, got, metricdatatest.IgnoreTimestamp(), metricdatatest.IgnoreExemplars())
+		})
+
+		t.Run(tt.name+"_ViewWithFilterOverride", func(t *testing.T) {
+			rdr := NewManualReader()
+			view := NewView(Instrument{Name: "*"}, Stream{
+				AttributeFilter: attribute.NewAllowKeysFilter(k1, k2),
+			}) // Match all instruments, override filter
 			m := NewMeterProvider(WithReader(rdr), WithView(view)).Meter("test")
 			tt.record(t, m)
 
@@ -3028,29 +3295,94 @@ func TestMeterDefaultAttributes_FilterAll(t *testing.T) {
 	k1 := attribute.Key("k1")
 	k2 := attribute.Key("k2")
 
-	rdr := NewManualReader()
-	m := NewMeterProvider(WithReader(rdr)).Meter("test")
+	t.Run("DefaultBehavior", func(t *testing.T) {
+		rdr := NewManualReader()
+		m := NewMeterProvider(WithReader(rdr)).Meter("test")
 
-	ctr, err := m.Int64Counter("sint", x.WithDefaultAttributes())
-	require.NoError(t, err)
-	ctr.Add(t.Context(), 3, metric.WithAttributes(k1.String("alice"), k2.String("bob")))
+		ctr, err := m.Int64Counter("sint", x.WithDefaultAttributes())
+		require.NoError(t, err)
+		ctr.Add(t.Context(), 3, metric.WithAttributes(k1.String("alice"), k2.String("bob")))
 
-	rm := metricdata.ResourceMetrics{}
-	err = rdr.Collect(t.Context(), &rm)
-	require.NoError(t, err)
+		rm := metricdata.ResourceMetrics{}
+		err = rdr.Collect(t.Context(), &rm)
+		require.NoError(t, err)
 
-	require.Len(t, rm.ScopeMetrics, 1)
-	sm := rm.ScopeMetrics[0]
-	require.Len(t, sm.Metrics, 1)
-	got := sm.Metrics[0]
+		require.Len(t, rm.ScopeMetrics, 1)
+		sm := rm.ScopeMetrics[0]
+		require.Len(t, sm.Metrics, 1)
+		got := sm.Metrics[0]
 
-	want := metricdata.Metrics{
-		Name: "sint",
-		Data: metricdata.Sum[int64]{
-			Temporality: metricdata.CumulativeTemporality,
-			IsMonotonic: true,
-			DataPoints:  []metricdata.DataPoint[int64]{{Attributes: attribute.NewSet(), Value: 3}},
-		},
-	}
-	metricdatatest.AssertEqual(t, want, got, metricdatatest.IgnoreTimestamp(), metricdatatest.IgnoreExemplars())
+		want := metricdata.Metrics{
+			Name: "sint",
+			Data: metricdata.Sum[int64]{
+				Temporality: metricdata.CumulativeTemporality,
+				IsMonotonic: true,
+				DataPoints:  []metricdata.DataPoint[int64]{{Attributes: attribute.NewSet(), Value: 3}},
+			},
+		}
+		metricdatatest.AssertEqual(t, want, got, metricdatatest.IgnoreTimestamp(), metricdatatest.IgnoreExemplars())
+	})
+
+	t.Run("ViewWithoutFilter", func(t *testing.T) {
+		rdr := NewManualReader()
+		view := NewView(Instrument{Name: "*"}, Stream{Description: "updated"})
+		m := NewMeterProvider(WithReader(rdr), WithView(view)).Meter("test")
+
+		ctr, err := m.Int64Counter("sint", x.WithDefaultAttributes())
+		require.NoError(t, err)
+		ctr.Add(t.Context(), 3, metric.WithAttributes(k1.String("alice"), k2.String("bob")))
+
+		rm := metricdata.ResourceMetrics{}
+		err = rdr.Collect(t.Context(), &rm)
+		require.NoError(t, err)
+
+		require.Len(t, rm.ScopeMetrics, 1)
+		sm := rm.ScopeMetrics[0]
+		require.Len(t, sm.Metrics, 1)
+		got := sm.Metrics[0]
+
+		want := metricdata.Metrics{
+			Name:        "sint",
+			Description: "updated",
+			Data: metricdata.Sum[int64]{
+				Temporality: metricdata.CumulativeTemporality,
+				IsMonotonic: true,
+				DataPoints:  []metricdata.DataPoint[int64]{{Attributes: attribute.NewSet(), Value: 3}},
+			},
+		}
+		metricdatatest.AssertEqual(t, want, got, metricdatatest.IgnoreTimestamp(), metricdatatest.IgnoreExemplars())
+	})
+
+	t.Run("ViewWithFilterOverride", func(t *testing.T) {
+		rdr := NewManualReader()
+		view := NewView(Instrument{Name: "*"}, Stream{
+			AttributeFilter: attribute.NewAllowKeysFilter(k1),
+		})
+		m := NewMeterProvider(WithReader(rdr), WithView(view)).Meter("test")
+
+		ctr, err := m.Int64Counter("sint", x.WithDefaultAttributes())
+		require.NoError(t, err)
+		ctr.Add(t.Context(), 3, metric.WithAttributes(k1.String("alice"), k2.String("bob")))
+
+		rm := metricdata.ResourceMetrics{}
+		err = rdr.Collect(t.Context(), &rm)
+		require.NoError(t, err)
+
+		require.Len(t, rm.ScopeMetrics, 1)
+		sm := rm.ScopeMetrics[0]
+		require.Len(t, sm.Metrics, 1)
+		got := sm.Metrics[0]
+
+		want := metricdata.Metrics{
+			Name: "sint",
+			Data: metricdata.Sum[int64]{
+				Temporality: metricdata.CumulativeTemporality,
+				IsMonotonic: true,
+				DataPoints: []metricdata.DataPoint[int64]{
+					{Attributes: attribute.NewSet(k1.String("alice")), Value: 3},
+				},
+			},
+		}
+		metricdatatest.AssertEqual(t, want, got, metricdatatest.IgnoreTimestamp(), metricdatatest.IgnoreExemplars())
+	})
 }

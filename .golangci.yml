@@ -32,10 +32,13 @@ linters:
       rules:
         auto/sdk:
           files:
-            - '!internal/global/trace.go'
-            - ~internal/global/trace_test.go
+            - '!**/internal/global/trace.go'
+            - '!**/internal/global/trace_test.go'
+            - '!**/auto/sdk/**'
           deny:
             - pkg: go.opentelemetry.io/auto/sdk
+              desc: Use the SDK maintained in this repository.
+            - pkg: go.opentelemetry.io/otel/auto/sdk$
               desc: Do not use SDK from automatic instrumentation.
         non-tests:
           files:
@@ -75,6 +78,19 @@ linters:
           deny:
             - pkg: go.opentelemetry.io/otel/exporters/otlp/internal
               desc: Do not use cross-module internal packages.
+        otlphttp:
+          files:
+            - '**/exporters/otlp/otlpmetric/otlpmetrichttp/*.go'
+            - '**/exporters/otlp/otlpmetric/otlpmetrichttp/**/*.go'
+            - '**/exporters/otlp/otlplog/otlploghttp/*.go'
+            - '**/exporters/otlp/otlplog/otlploghttp/**/*.go'
+          deny:
+            - pkg: google.golang.org/grpc
+              desc: Do not use gRPC in HTTP exporters.
+            - pkg: github.com/grpc-ecosystem/grpc-gateway
+              desc: Do not use gRPC-Gateway in HTTP exporters.
+            - pkg: go.opentelemetry.io/proto/otlp
+              desc: Use go.opentelemetry.io/proto/slim/otlp in HTTP exporters.
         otlpmetric-internal:
           files:
             - '!**/exporters/otlp/otlpmetric/internal/*.go'
@@ -96,9 +112,9 @@ linters:
             - "!**/exporters/zipkin/**"
           deny:
             - pkg: go.opentelemetry.io/otel/semconv
-              desc: "Use go.opentelemetry.io/otel/semconv/v1.43.0 instead. If a newer semconv version has been released, update the depguard rule."
+              desc: "Use go.opentelemetry.io/otel/semconv/v1.45.0 instead. If a newer semconv version has been released, update the depguard rule."
           allow:
-            - go.opentelemetry.io/otel/semconv/v1.43.0
+            - go.opentelemetry.io/otel/semconv/v1.45.0
     gocritic:
       disabled-checks:
         - appendAssign
@@ -230,13 +246,6 @@ linters:
           - revive
         path: schema/v.*/types/.*
         text: avoid meaningless package names
-      # TODO: Having appropriate comments for exported objects helps development,
-      # even for objects in internal packages. Appropriate comments for all
-      # exported objects should be added and this exclusion removed.
-      - linters:
-          - revive
-        path: .*internal/.*
-        text: exported (method|function|type|const) (.+) should have comment or be unexported
       # Yes, they are, but it's okay in a test.
       - linters:
           - revive
@@ -272,7 +281,10 @@ formatters:
     - golines
   settings:
     gofumpt:
-      extra-rules: true
+      extra:
+        group-params: true
+        clothe-returns: true
+        balance-calls: true
     goimports:
       local-prefixes:
         - go.opentelemetry.io/otel

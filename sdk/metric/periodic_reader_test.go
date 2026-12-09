@@ -5,9 +5,13 @@ package metric
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -17,12 +21,11 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 const testDur = time.Second * 2
@@ -147,6 +150,128 @@ func TestIntervalEnvAndOption(t *testing.T) {
 	assert.Equal(t, want, got, "option should have precedence over env var")
 }
 
+func TestWithMaxExportBatchSize(t *testing.T) {
+	test := func(size int) int {
+		opts := []PeriodicReaderOption{WithMaxExportBatchSize(size)}
+		return newPeriodicReaderConfig(opts).maxExportBatchSize
+	}
+
+	assert.Equal(t, 10, test(10))
+	assert.Equal(t, 0, newPeriodicReaderConfig(nil).maxExportBatchSize)
+	assert.Equal(t, 0, test(0), "invalid max export batch size should use default")
+	assert.Equal(t, 0, test(-1), "invalid max export batch size should use default")
+
+	opts := []PeriodicReaderOption{WithMaxExportBatchSize(10), WithMaxExportBatchSize(-1)}
+	assert.Equal(
+		t,
+		10,
+		newPeriodicReaderConfig(opts).maxExportBatchSize,
+		"non-positive value should preserve previous value",
+	)
+}
+
+func TestMaxExportBatchSizeEnvVar(t *testing.T) {
+	testCases := []struct {
+		v    string
+		want int
+	}{
+		{v: "", want: 0},
+		{v: "1", want: 1},
+		{v: "512", want: 512},
+		{v: "0", want: 0},
+		{v: "-1", want: 0},
+		{v: "1.5", want: 0},
+		{v: "abc", want: 0},
+		{v: "9223372036854775808", want: 0},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.v, func(t *testing.T) {
+			t.Setenv(envMaxExportBatchSize, tc.v)
+			got := newPeriodicReaderConfig(nil).maxExportBatchSize
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestMaxExportBatchSizeEnvAndOption(t *testing.T) {
+	t.Setenv(envMaxExportBatchSize, "999")
+
+	opts := []PeriodicReaderOption{WithMaxExportBatchSize(5)}
+	assert.Equal(
+		t,
+		5,
+		newPeriodicReaderConfig(opts).maxExportBatchSize,
+		"option should have precedence over env var",
+	)
+
+	opts = []PeriodicReaderOption{WithMaxExportBatchSize(-1)}
+	assert.Equal(
+		t,
+		999,
+		newPeriodicReaderConfig(opts).maxExportBatchSize,
+		"invalid option should not override env var",
+	)
+}
+
+func TestPeriodicReaderBatching_Env(t *testing.T) {
+	t.Setenv(envMaxExportBatchSize, "1")
+
+	var exported []*metricdata.ResourceMetrics
+	exp := &fnExporter{
+		exportFunc: func(_ context.Context, rm *metricdata.ResourceMetrics) error {
+			exported = append(exported, rm)
+			return nil
+		},
+	}
+	r := NewPeriodicReader(exp, WithProducer(testExternalProducer{
+		produceFunc: func(context.Context) ([]metricdata.ScopeMetrics, error) {
+			return []metricdata.ScopeMetrics{{
+				Metrics: []metricdata.Metrics{{
+					Name: "metric",
+					Data: metricdata.Gauge[int64]{
+						DataPoints: []metricdata.DataPoint[int64]{
+							{Value: 1},
+							{Value: 2},
+						},
+					},
+				}},
+			}}, nil
+		},
+	}))
+	// testSDKProducer generates 1 data point, the external producer 2.
+	r.register(testSDKProducer{})
+	assert.NoError(t, r.ForceFlush(t.Context()))
+
+	assert.Len(t, exported, 3)
+	for _, rm := range exported {
+		points := 0
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				points += metricDPC(m)
+			}
+		}
+		assert.Equal(t, 1, points)
+	}
+
+	_ = r.Shutdown(t.Context())
+}
+
+func TestEnvDurationRejectsOverflow(t *testing.T) {
+	const value = "9223372036855"
+	for _, tc := range []struct {
+		key  string
+		want time.Duration
+	}{
+		{key: envInterval, want: defaultInterval},
+		{key: envTimeout, want: defaultTimeout},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			t.Setenv(tc.key, value)
+			assert.Equal(t, tc.want, envDuration(tc.key, tc.want))
+		})
+	}
+}
+
 type fnExporter struct {
 	temporalityFunc TemporalitySelector
 	aggregationFunc AggregationSelector
@@ -251,55 +376,32 @@ func (eh chErrorHandler) Handle(err error) {
 	eh.Err <- err
 }
 
-func triggerTicker(t *testing.T) chan time.Time {
-	t.Helper()
-
-	// Override the ticker C chan so tests are not flaky and rely on timing.
-	orig := newTicker
-	t.Cleanup(func() { newTicker = orig })
-
-	// Keep this at size zero so when triggered with a send it will hang until
-	// the select case is selected and the collection loop is started.
-	trigger := make(chan time.Time)
-	newTicker = func(d time.Duration) *time.Ticker {
-		ticker := time.NewTicker(d)
-		ticker.C = trigger
-		return ticker
-	}
-	return trigger
-}
-
 func TestPeriodicReaderRun(t *testing.T) {
-	trigger := triggerTicker(t)
+	synctest.Test(t, func(t *testing.T) {
+		// Register an error handler to validate export errors are passed to
+		// otel.Handle.
+		eh := newChErrorHandler()
+		setErrorHandler(t, eh)
 
-	// Register an error handler to validate export errors are passed to
-	// otel.Handle.
-	defer func(orig otel.ErrorHandler) {
-		otel.SetErrorHandler(orig)
-	}(otel.GetErrorHandler())
-	eh := newChErrorHandler()
-	otel.SetErrorHandler(eh)
+		exp := &fnExporter{
+			exportFunc: func(_ context.Context, m *metricdata.ResourceMetrics) error {
+				// The testSDKProducer produces testResourceMetricsAB.
+				assert.Equal(t, testResourceMetricsAB(), *m)
+				return assert.AnError
+			},
+		}
 
-	exp := &fnExporter{
-		exportFunc: func(_ context.Context, m *metricdata.ResourceMetrics) error {
-			// The testSDKProducer produces testResourceMetricsAB.
-			assert.Equal(t, testResourceMetricsAB, *m)
-			return assert.AnError
-		},
-	}
+		r := NewPeriodicReader(exp, WithProducer(testExternalProducer{}))
+		r.register(testSDKProducer{})
+		// Blocking here lets synctest advance the virtual clock, firing the ticker.
+		assert.Equal(t, assert.AnError, <-eh.Err)
 
-	r := NewPeriodicReader(exp, WithProducer(testExternalProducer{}))
-	r.register(testSDKProducer{})
-	trigger <- time.Now()
-	assert.Equal(t, assert.AnError, <-eh.Err)
-
-	// Ensure Reader is allowed clean up attempt.
-	_ = r.Shutdown(t.Context())
+		// Stop the run goroutine so the synctest bubble can exit cleanly.
+		_ = r.Shutdown(t.Context())
+	})
 }
 
 func TestPeriodicReaderBatching(t *testing.T) {
-	t.Setenv("OTEL_GO_X_METRIC_EXPORT_BATCH_SIZE", "2")
-
 	var exported []metricdata.ResourceMetrics
 	exp := &fnExporter{
 		exportFunc: func(_ context.Context, m *metricdata.ResourceMetrics) error {
@@ -342,6 +444,7 @@ func TestPeriodicReaderBatching(t *testing.T) {
 
 	r := NewPeriodicReader(
 		exp,
+		WithMaxExportBatchSize(2),
 		WithProducer(testExternalProducer{
 			produceFunc: func(context.Context) ([]metricdata.ScopeMetrics, error) {
 				return testMetrics, nil
@@ -376,71 +479,136 @@ func TestPeriodicReaderBatching(t *testing.T) {
 	_ = r.Shutdown(t.Context())
 }
 
-func TestPeriodicReaderBatching_WithoutCancel(t *testing.T) {
-	t.Setenv("OTEL_GO_X_METRIC_EXPORT_BATCH_SIZE", "1") // Force small batches
-
-	trigger := triggerTicker(t)
-
-	timeout := 200 * time.Millisecond
-
-	var exportCount int
-	done := make(chan struct{})
-	exp := &fnExporter{
-		exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
-			exportCount++
-			// Simulate export taking some time
-			select {
-			case <-time.After(100 * time.Millisecond):
-				if exportCount == 2 {
-					close(done)
-				}
+func TestPeriodicReaderBatching_Disabled(t *testing.T) {
+	for _, opt := range [][]PeriodicReaderOption{
+		nil,
+		{WithMaxExportBatchSize(0)},
+		{WithMaxExportBatchSize(-1)},
+	} {
+		var exported []metricdata.ResourceMetrics
+		exp := &fnExporter{
+			exportFunc: func(_ context.Context, m *metricdata.ResourceMetrics) error {
+				cp := *m
+				cp.ScopeMetrics = append([]metricdata.ScopeMetrics(nil), m.ScopeMetrics...)
+				exported = append(exported, cp)
 				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+			},
+		}
+
+		ts1, ts2, ts3 := time.Now(), time.Now(), time.Now()
+		testMetrics := []metricdata.ScopeMetrics{{
+			Scope: instrumentation.Scope{Name: "sdk/metric/test/reader/internal"},
+			Metrics: []metricdata.Metrics{{
+				Name: "metric1",
+				Data: metricdata.Gauge[int64]{
+					DataPoints: []metricdata.DataPoint[int64]{{
+						Attributes: attribute.NewSet(attribute.String("user", "david")),
+						StartTime:  ts1, Time: ts1.Add(time.Second), Value: 1,
+					}},
+				},
+			}, {
+				Name: "metric2",
+				Data: metricdata.Gauge[int64]{
+					DataPoints: []metricdata.DataPoint[int64]{
+						{
+							Attributes: attribute.NewSet(attribute.String("user", "tyler")),
+							StartTime:  ts2,
+							Time:       ts2.Add(time.Second),
+							Value:      10,
+						},
+						{
+							Attributes: attribute.NewSet(attribute.String("user", "robert")),
+							StartTime:  ts3,
+							Time:       ts3.Add(time.Second),
+							Value:      100,
+						},
+					},
+				},
+			}},
+		}}
+
+		opts := append([]PeriodicReaderOption{
+			WithProducer(testExternalProducer{
+				produceFunc: func(context.Context) ([]metricdata.ScopeMetrics, error) {
+					return testMetrics, nil
+				},
+			}),
+		}, opt...)
+
+		r := NewPeriodicReader(exp, opts...)
+		r.register(testSDKProducer{})
+
+		assert.NoError(t, r.ForceFlush(t.Context()))
+		assert.Len(t, exported, 1)
+
+		dpCount := 0
+		for _, sm := range exported[0].ScopeMetrics {
+			for _, m := range sm.Metrics {
+				dpCount += metricDPC(m)
 			}
-		},
+		}
+		assert.Equal(t, 4, dpCount)
+
+		_ = r.Shutdown(t.Context())
 	}
+}
 
-	r := NewPeriodicReader(exp, WithTimeout(timeout))
+func TestPeriodicReaderBatching_WithoutCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		timeout := 200 * time.Millisecond
 
-	r.register(testSDKProducer{
-		produceFunc: func(ctx context.Context, rm *metricdata.ResourceMetrics) error {
-			// Simulate Collect taking time (150ms)
-			// So when we enter the loop, only 50ms are left of the top-level 200ms timeout!
-			select {
-			case <-time.After(150 * time.Millisecond):
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		var exportCount int
+		done := make(chan struct{})
+		exp := &fnExporter{
+			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				exportCount++
+				// Simulate export taking some time
+				select {
+				case <-time.After(100 * time.Millisecond):
+					if exportCount == 2 {
+						close(done)
+					}
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
 
-			*rm = testResourceMetricsAB // Has 2 data points
-			return nil
-		},
+		r := NewPeriodicReader(exp, WithTimeout(timeout), WithMaxExportBatchSize(1))
+
+		r.register(testSDKProducer{
+			produceFunc: func(ctx context.Context, rm *metricdata.ResourceMetrics) error {
+				// Simulate Collect taking time (150ms)
+				// So when we enter the loop, only 50ms are left of the top-level 200ms timeout!
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+
+				*rm = testResourceMetricsAB() // Has 2 data points
+				return nil
+			},
+		})
+
+		// Blocking here lets synctest advance the virtual clock, firing the ticker.
+		<-done
+
+		assert.Equal(t, 2, exportCount)
+
+		// Stop the run goroutine so the synctest bubble can exit cleanly.
+		_ = r.Shutdown(t.Context())
 	})
-
-	trigger <- time.Now()
-
-	select {
-	case <-done:
-		// Success
-	case <-time.After(time.Second):
-		t.Fatal("timeout waiting for exports")
-	}
-
-	assert.Equal(t, 2, exportCount)
 }
 
 func TestPeriodicReaderFlushesPending(t *testing.T) {
-	// Override the ticker so tests are not flaky and rely on timing.
-	trigger := triggerTicker(t)
-	t.Cleanup(func() { close(trigger) })
-
 	expFunc := func(t *testing.T) (exp Exporter, called *bool) {
 		called = new(bool)
 		return &fnExporter{
 			exportFunc: func(_ context.Context, m *metricdata.ResourceMetrics) error {
 				// The testSDKProducer produces testResourceMetricsA.
-				assert.Equal(t, testResourceMetricsAB, *m)
+				assert.Equal(t, testResourceMetricsAB(), *m)
 				*called = true
 				return assert.AnError
 			},
@@ -466,7 +634,7 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 			produceFunc: func(ctx context.Context, rm *metricdata.ResourceMetrics) error {
 				select {
 				case <-time.After(timeout + time.Second):
-					*rm = testResourceMetricsA
+					*rm = testResourceMetricsA()
 				case <-ctx.Done():
 					// we timed out before we could collect metrics
 					return ctx.Err()
@@ -492,7 +660,7 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 					// we timed out before we could collect metrics
 					return nil, ctx.Err()
 				}
-				return []metricdata.ScopeMetrics{testScopeMetricsA}, nil
+				return []metricdata.ScopeMetrics{testScopeMetricsA()}, nil
 			},
 		}))
 		r.register(testSDKProducer{})
@@ -504,8 +672,6 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 	})
 
 	t.Run("ForceFlush timeout on export with batching", func(t *testing.T) {
-		t.Setenv("OTEL_GO_X_METRIC_EXPORT_BATCH_SIZE", "1") // Force small batches
-
 		timeout := 200 * time.Millisecond
 
 		var exportCount int
@@ -522,7 +688,7 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 		}
 
 		ts1 := time.Now()
-		r := NewPeriodicReader(exp, WithTimeout(timeout), WithProducer(testExternalProducer{
+		r := NewPeriodicReader(exp, WithTimeout(timeout), WithMaxExportBatchSize(1), WithProducer(testExternalProducer{
 			produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
 				return []metricdata.ScopeMetrics{{
 					Scope: instrumentation.Scope{Name: "test"},
@@ -569,7 +735,7 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 			produceFunc: func(ctx context.Context, rm *metricdata.ResourceMetrics) error {
 				select {
 				case <-time.After(timeout + time.Second):
-					*rm = testResourceMetricsA
+					*rm = testResourceMetricsA()
 				case <-ctx.Done():
 					// we timed out before we could collect metrics
 					return ctx.Err()
@@ -592,7 +758,7 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 					// we timed out before we could collect metrics
 					return nil, ctx.Err()
 				}
-				return []metricdata.ScopeMetrics{testScopeMetricsA}, nil
+				return []metricdata.ScopeMetrics{testScopeMetricsA()}, nil
 			},
 		}))
 		r.register(testSDKProducer{})
@@ -601,8 +767,6 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 	})
 
 	t.Run("Shutdown timeout on export with batching", func(t *testing.T) {
-		t.Setenv("OTEL_GO_X_METRIC_EXPORT_BATCH_SIZE", "1") // Force small batches
-
 		timeout := 200 * time.Millisecond
 
 		var exportCount int
@@ -619,7 +783,7 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 		}
 
 		ts1 := time.Now()
-		r := NewPeriodicReader(exp, WithTimeout(timeout), WithProducer(testExternalProducer{
+		r := NewPeriodicReader(exp, WithTimeout(timeout), WithMaxExportBatchSize(1), WithProducer(testExternalProducer{
 			produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
 				return []metricdata.ScopeMetrics{{
 					Scope: instrumentation.Scope{Name: "test"},
@@ -738,18 +902,17 @@ func TestPeriodicReaderCollect(t *testing.T) {
 }
 
 func TestPeriodicReaderInstrumentation(t *testing.T) {
-	// Enable SDK observability.
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	// Set up a global MeterProvider to collect the instrumentation metrics.
 	// The PeriodicReader's instrumentation emits metrics to the global MeterProvider.
-	orig := otel.GetMeterProvider()
-	t.Cleanup(func() { otel.SetMeterProvider(orig) })
-
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into instrumentationMP.
 	instrumentationReader := NewManualReader()
 	instrumentationMP := NewMeterProvider(WithReader(instrumentationReader))
-	otel.SetMeterProvider(instrumentationMP)
 	t.Cleanup(func() { _ = instrumentationMP.Shutdown(t.Context()) })
+	setMeterProvider(t, instrumentationMP)
+
+	// Enable SDK observability.
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	// Create a periodic reader with an exporter that returns an error on export but not shutdown
 	exp := &fnExporter{
@@ -824,19 +987,14 @@ func TestPeriodicReaderInstrumentationError(t *testing.T) {
 	// Enable SDK observability.
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
+	// Create an error handler to capture the error from otel.Handle().
+	eh := newChErrorHandler()
+	setErrorHandler(t, eh)
+
 	// Set up a MeterProvider that returns errors when creating instruments.
 	// This simulates the error path in NewPeriodicReader where observ.NewInstrumentation fails.
-	orig := otel.GetMeterProvider()
-	t.Cleanup(func() { otel.SetErrorHandler(otel.GetErrorHandler()) })
-	t.Cleanup(func() { otel.SetMeterProvider(orig) })
-
-	// Create an error handler to capture the error from otel.Handle()
-	eh := newChErrorHandler()
-	otel.SetErrorHandler(eh)
-
-	// Set up a MeterProvider that returns errors
 	mp := &errMeterProvider{err: assert.AnError}
-	otel.SetMeterProvider(mp)
+	setMeterProvider(t, mp)
 
 	// Create a periodic reader - this should trigger the error path
 	exp := &fnExporter{}
@@ -1017,33 +1175,20 @@ func createMetricDataTestProducer() testSDKProducer {
 
 func BenchmarkPeriodicReaderInstrumentation(b *testing.B) {
 	run := func(b *testing.B, withInstrumentationMP bool) {
-		// Save and restore the original global meter provider
-		orig := otel.GetMeterProvider()
-		defer otel.SetMeterProvider(orig)
-
 		// Suppress internal logging messages for cleaner benchmark output
-		global.SetLogger(logr.Discard())
-		b.Cleanup(func() {
-			// Logger will be reset by test cleanup naturally
-		})
+		setLogger(b, logr.Discard())
 
 		// Suppress error handler messages for cleaner benchmark output
-		origErrorHandler := otel.GetErrorHandler()
-		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
-		b.Cleanup(func() {
-			otel.SetErrorHandler(origErrorHandler)
-		})
+		setErrorHandler(b, otel.ErrorHandlerFunc(func(error) {}))
 
 		if withInstrumentationMP {
-			// Set up a meter provider for instrumentation to use
+			// Set up and register a meter provider for instrumentation to use.
 			instrumentationReader := NewManualReader()
 			instrumentationMP := NewMeterProvider(WithReader(instrumentationReader))
-			otel.SetMeterProvider(instrumentationMP)
-
-			// Clean up the instrumentation meter provider
 			b.Cleanup(func() {
 				_ = instrumentationMP.Shutdown(b.Context())
 			})
+			setMeterProvider(b, instrumentationMP)
 		}
 
 		var exportCallCount int64
@@ -1094,4 +1239,418 @@ func BenchmarkPeriodicReaderInstrumentation(b *testing.B) {
 		b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 		run(b, true)
 	})
+}
+
+func BenchmarkPeriodicReader_collectAndExport(b *testing.B) {
+	b.Run("WithoutExternalProducer", func(b *testing.B) {
+		exp := &fnExporter{
+			exportFunc: func(_ context.Context, _ *metricdata.ResourceMetrics) error { return nil },
+		}
+		r := NewPeriodicReader(exp)
+		r.register(testSDKProducer{
+			produceFunc: func(_ context.Context, rm *metricdata.ResourceMetrics) error {
+				if cap(rm.ScopeMetrics) == 0 {
+					rm.ScopeMetrics = make([]metricdata.ScopeMetrics, 1)
+				} else {
+					rm.ScopeMetrics = rm.ScopeMetrics[:1]
+				}
+				rm.ScopeMetrics[0] = metricdata.ScopeMetrics{
+					Scope: instrumentation.Scope{Name: "benchmark"},
+				}
+				return nil
+			},
+		})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = r.collectAndExport(b.Context())
+		}
+	})
+
+	b.Run("WithExternalProducer", func(b *testing.B) {
+		exp := &fnExporter{
+			exportFunc: func(_ context.Context, _ *metricdata.ResourceMetrics) error { return nil },
+		}
+		externalData := []metricdata.ScopeMetrics{
+			{
+				Scope: instrumentation.Scope{Name: "external"},
+			},
+		}
+		ep := testExternalProducer{
+			produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
+				return externalData, nil
+			},
+		}
+		r := NewPeriodicReader(exp, WithProducer(ep))
+		r.register(testSDKProducer{
+			produceFunc: func(_ context.Context, rm *metricdata.ResourceMetrics) error {
+				if cap(rm.ScopeMetrics) == 0 {
+					rm.ScopeMetrics = make([]metricdata.ScopeMetrics, 1, 2)
+				} else {
+					rm.ScopeMetrics = rm.ScopeMetrics[:1]
+				}
+				rm.ScopeMetrics[0] = metricdata.ScopeMetrics{
+					Scope: instrumentation.Scope{Name: "benchmark"},
+				}
+				return nil
+			},
+		})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = r.collectAndExport(b.Context())
+		}
+	})
+}
+
+func TestPeriodicReader_ExternalProducerOwnership(t *testing.T) {
+	exp := &fnExporter{
+		exportFunc: func(_ context.Context, _ *metricdata.ResourceMetrics) error { return nil },
+	}
+
+	externalData := []metricdata.ScopeMetrics{
+		{
+			Scope: instrumentation.Scope{Name: "external-scope"},
+			Metrics: []metricdata.Metrics{{
+				Name: "external-metric",
+				Data: metricdata.Sum[int64]{},
+			}},
+		},
+	}
+
+	ep := testExternalProducer{
+		produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
+			return externalData, nil
+		},
+	}
+
+	r := NewPeriodicReader(exp, WithProducer(ep))
+	var callCount int
+	sp := testSDKProducer{
+		produceFunc: func(_ context.Context, rm *metricdata.ResourceMetrics) error {
+			callCount++
+			needed := 1
+			if callCount >= 2 {
+				needed = 2
+			}
+			if cap(rm.ScopeMetrics) >= needed {
+				rm.ScopeMetrics = rm.ScopeMetrics[:needed]
+			} else {
+				rm.ScopeMetrics = make([]metricdata.ScopeMetrics, needed)
+			}
+			rm.ScopeMetrics[0] = metricdata.ScopeMetrics{
+				Scope: instrumentation.Scope{Name: "internal-scope-1"},
+			}
+			if needed >= 2 {
+				// Simulate pipeline.produce reusing the inner slice capacity
+				if len(rm.ScopeMetrics[1].Metrics) > 0 {
+					rm.ScopeMetrics[1].Metrics[0].Name = "corrupted-by-internal"
+				}
+				rm.ScopeMetrics[1].Scope = instrumentation.Scope{Name: "internal-scope-2"}
+			}
+			return nil
+		},
+	}
+	r.register(sp)
+
+	_ = r.collectAndExport(t.Context())
+	_ = r.collectAndExport(t.Context())
+
+	assert.Equal(t, "external-metric", externalData[0].Metrics[0].Name, "external producer data was corrupted")
+}
+
+func TestPeriodicReader_ExporterTruncatesSlice(t *testing.T) {
+	exp := &fnExporter{
+		exportFunc: func(_ context.Context, m *metricdata.ResourceMetrics) error {
+			if len(m.ScopeMetrics) > 0 {
+				m.ScopeMetrics = m.ScopeMetrics[:0]
+			}
+			return nil
+		},
+		shutdownFunc: func(context.Context) error { return nil },
+	}
+
+	externalData := []metricdata.ScopeMetrics{
+		{
+			Scope: instrumentation.Scope{Name: "external"},
+		},
+	}
+	ep := testExternalProducer{
+		produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
+			return externalData, nil
+		},
+	}
+
+	r := NewPeriodicReader(exp, WithProducer(ep))
+	sp := testSDKProducer{
+		produceFunc: func(_ context.Context, rm *metricdata.ResourceMetrics) error {
+			if cap(rm.ScopeMetrics) == 0 {
+				rm.ScopeMetrics = make([]metricdata.ScopeMetrics, 1)
+			} else {
+				rm.ScopeMetrics = rm.ScopeMetrics[:1]
+			}
+			rm.ScopeMetrics[0] = metricdata.ScopeMetrics{
+				Scope: instrumentation.Scope{Name: "internal"},
+			}
+			return nil
+		},
+	}
+	r.register(sp)
+
+	// Hit collectAndExport branch
+	_ = r.collectAndExport(t.Context())
+	// Hit Shutdown branch
+	_ = r.Shutdown(t.Context())
+}
+
+func TestCleanResourceMetrics(t *testing.T) {
+	testCases := []struct {
+		name   string
+		mutate func(m *metricdata.ResourceMetrics)
+	}{
+		{
+			name:   "unmodified slice",
+			mutate: func(_ *metricdata.ResourceMetrics) {},
+		},
+		{
+			name: "nil slice",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				m.ScopeMetrics = nil
+			},
+		},
+		{
+			name: "reduced capacity",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				m.ScopeMetrics = m.ScopeMetrics[:0:0]
+			},
+		},
+		{
+			name: "replaced slice with smaller capacity",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				m.ScopeMetrics = make([]metricdata.ScopeMetrics, 0)
+			},
+		},
+		{
+			name: "replaced non-empty slice",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				m.ScopeMetrics = []metricdata.ScopeMetrics{
+					{Scope: instrumentation.Scope{Name: "replaced"}},
+				}
+			},
+		},
+		{
+			name: "truncated slice",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				if len(m.ScopeMetrics) > 0 {
+					m.ScopeMetrics = m.ScopeMetrics[:0]
+				}
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			backing := make([]metricdata.ScopeMetrics, 3, 5)
+			backing[0] = metricdata.ScopeMetrics{Scope: instrumentation.Scope{Name: "sdk-0"}}
+			backing[1] = metricdata.ScopeMetrics{Scope: instrumentation.Scope{Name: "sdk-1"}}
+			backing[2] = metricdata.ScopeMetrics{Scope: instrumentation.Scope{Name: "external-0"}}
+
+			rm := &metricdata.ResourceMetrics{
+				Resource:     resource.Default(),
+				ScopeMetrics: backing,
+			}
+			sdkLen := 2
+			collected := rm.ScopeMetrics
+
+			// Simulate exporter mutation
+			tc.mutate(rm)
+
+			cleanResourceMetrics(rm, collected, sdkLen)
+
+			assert.Nil(t, rm.Resource)
+			assert.Empty(t, rm.ScopeMetrics)
+			assert.Equal(t, 5, cap(rm.ScopeMetrics), "full underlying array capacity should be preserved")
+
+			// Check that external producer entries were cleared
+			assert.Equal(t, metricdata.ScopeMetrics{}, collected[2], "producer-owned entry was not cleared")
+
+			// Check that SDK entries were left untouched for reuse by pipeline.produce
+			assert.Equal(t, "sdk-0", collected[0].Scope.Name)
+			assert.Equal(t, "sdk-1", collected[1].Scope.Name)
+		})
+	}
+}
+
+func TestPeriodicReader_ExporterMutatesSlice(t *testing.T) {
+	testCases := []struct {
+		name   string
+		mutate func(m *metricdata.ResourceMetrics)
+	}{
+		{
+			name: "nil slice",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				m.ScopeMetrics = nil
+			},
+		},
+		{
+			name: "reduced capacity",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				m.ScopeMetrics = m.ScopeMetrics[:0:0]
+			},
+		},
+		{
+			name: "replaced slice with smaller capacity",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				m.ScopeMetrics = make([]metricdata.ScopeMetrics, 0)
+			},
+		},
+		{
+			name: "replaced non-empty slice",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				m.ScopeMetrics = []metricdata.ScopeMetrics{
+					{Scope: instrumentation.Scope{Name: "replaced"}},
+				}
+			},
+		},
+		{
+			name: "truncated slice",
+			mutate: func(m *metricdata.ResourceMetrics) {
+				if len(m.ScopeMetrics) > 0 {
+					m.ScopeMetrics = m.ScopeMetrics[:0]
+				}
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name+"/WithoutExternalProducers", func(t *testing.T) {
+			exp := &fnExporter{
+				exportFunc: func(_ context.Context, m *metricdata.ResourceMetrics) error {
+					tc.mutate(m)
+					return nil
+				},
+				shutdownFunc: func(context.Context) error { return nil },
+			}
+
+			r := NewPeriodicReader(exp)
+			sp := testSDKProducer{
+				produceFunc: func(_ context.Context, rm *metricdata.ResourceMetrics) error {
+					if cap(rm.ScopeMetrics) == 0 {
+						rm.ScopeMetrics = make([]metricdata.ScopeMetrics, 2)
+					} else {
+						rm.ScopeMetrics = rm.ScopeMetrics[:2]
+					}
+					rm.ScopeMetrics[0] = metricdata.ScopeMetrics{
+						Scope: instrumentation.Scope{Name: "internal-0"},
+					}
+					rm.ScopeMetrics[1] = metricdata.ScopeMetrics{
+						Scope: instrumentation.Scope{Name: "internal-1"},
+					}
+					return nil
+				},
+			}
+			r.register(sp)
+
+			require.NoError(t, r.collectAndExport(t.Context()))
+			require.NoError(t, r.collectAndExport(t.Context()))
+			require.NoError(t, r.Shutdown(t.Context()))
+		})
+
+		t.Run(tc.name+"/WithExternalProducers", func(t *testing.T) {
+			exp := &fnExporter{
+				exportFunc: func(_ context.Context, m *metricdata.ResourceMetrics) error {
+					tc.mutate(m)
+					return nil
+				},
+				shutdownFunc: func(context.Context) error { return nil },
+			}
+
+			externalData := []metricdata.ScopeMetrics{
+				{
+					Scope: instrumentation.Scope{Name: "external"},
+				},
+			}
+			ep := testExternalProducer{
+				produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
+					return externalData, nil
+				},
+			}
+
+			r := NewPeriodicReader(exp, WithProducer(ep))
+			sp := testSDKProducer{
+				produceFunc: func(_ context.Context, rm *metricdata.ResourceMetrics) error {
+					if cap(rm.ScopeMetrics) == 0 {
+						rm.ScopeMetrics = make([]metricdata.ScopeMetrics, 1)
+					} else {
+						rm.ScopeMetrics = rm.ScopeMetrics[:1]
+					}
+					rm.ScopeMetrics[0] = metricdata.ScopeMetrics{
+						Scope: instrumentation.Scope{Name: "internal"},
+					}
+					return nil
+				},
+			}
+			r.register(sp)
+
+			// Hit collectAndExport branch
+			require.NoError(t, r.collectAndExport(t.Context()))
+			require.NoError(t, r.collectAndExport(t.Context()))
+			// Hit Shutdown branch
+			require.NoError(t, r.Shutdown(t.Context()))
+		})
+	}
+}
+
+func TestNewPeriodicReaderInstRace(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
+	// Sentinel error we use to see if setup failed
+	errInit := errors.New("instrumentation setup failed")
+
+	var collects atomic.Int64
+	var initHandled atomic.Bool
+	firstCollect := make(chan struct{})
+	var once sync.Once
+
+	// Collect has been set up to return a registration error when it runs. We intentionally
+	// trigger an initialization error, however. We expect that all registration errors (i.e.
+	// all runs of collect) to appear after initialization was attempted.
+	setErrorHandler(t, otel.ErrorHandlerFunc(func(err error) {
+		switch {
+		case errors.Is(err, ErrReaderNotRegistered):
+			// Count number of collects and signal to our dummy meter provider to allow
+			// initialization of the reader to continue
+			collects.Add(1)
+			once.Do(func() { close(firstCollect) })
+		case errors.Is(err, errInit):
+			initHandled.Store(true)
+			// We expect initialization to occur before any collects
+			if collects.Load() > 0 {
+				t.Error("reader collected before instrumentation setup finished")
+			}
+		}
+	}))
+
+	setMeterProvider(t, &blockingErrMeterProvider{err: errInit, wait: func() {
+		// Doing this pauses initialization for a while so we can let some collect iterations run
+		select {
+		case <-firstCollect:
+		case <-time.After(20 * time.Millisecond):
+		}
+	}})
+
+	r := NewPeriodicReader(new(fnExporter), WithInterval(time.Millisecond))
+	require.NoError(t, r.Shutdown(t.Context()))
+	assert.True(t, initHandled.Load(), "instrumentation setup error was not handled")
+}
+
+type blockingErrMeterProvider struct {
+	metric.MeterProvider
+	err  error
+	wait func()
+}
+
+func (m *blockingErrMeterProvider) Meter(string, ...metric.MeterOption) metric.Meter {
+	m.wait()
+	return &errMeter{err: m.err}
 }

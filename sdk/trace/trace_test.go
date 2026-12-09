@@ -30,8 +30,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace/internal/observ"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -1285,6 +1285,46 @@ func TestRecordError(t *testing.T) {
 	}
 }
 
+type reentrantRecordError struct {
+	span trace.Span
+}
+
+func (e reentrantRecordError) Error() string {
+	e.span.AddEvent("from Error")
+	return "boom"
+}
+
+func TestRecordErrorAllowsReentrantErrorFormatting(t *testing.T) {
+	tp := NewTracerProvider()
+	_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+
+	done := make(chan struct{})
+	go func() {
+		span.RecordError(reentrantRecordError{span: span})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		span.End()
+	case <-time.After(2 * time.Second):
+		t.Fatal("RecordError deadlocked while formatting a reentrant error")
+	}
+}
+
+func TestRecordErrorAfterEnd(t *testing.T) {
+	te := NewTestExporter()
+	tp := NewTracerProvider(WithSyncer(te), WithResource(resource.Empty()))
+	_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+
+	span.End()
+	span.RecordError(errors.New("ignored"))
+
+	got := te.Spans()
+	require.Len(t, got, 1)
+	assert.Empty(t, got[0].events)
+}
+
 func TestRecordErrorWithStackTrace(t *testing.T) {
 	err := newTestError("test error")
 	typ := "go.opentelemetry.io/otel/sdk/trace.testError"
@@ -1561,6 +1601,125 @@ func TestMapDeduplication(t *testing.T) {
 	assert.Zero(t, got.Links()[0].DroppedAttributeCount)
 	assert.Equal(t, []attribute.KeyValue{dedup}, got.Resource().Attributes())
 	assert.Equal(t, attribute.NewSet(dedup), got.InstrumentationScope().Attributes)
+}
+
+type attributeSampler []attribute.KeyValue
+
+func (s attributeSampler) ShouldSample(SamplingParameters) SamplingResult {
+	return SamplingResult{Decision: RecordAndSample, Attributes: s}
+}
+
+func (attributeSampler) Description() string { return "attributeSampler" }
+
+func depthLimitInputAttr(key string) attribute.KeyValue {
+	return attribute.Map(
+		key,
+		attribute.Map(
+			"level1",
+			attribute.Map("over", attribute.String("leaf", "value")),
+		),
+	)
+}
+
+func depthLimitWantAttr(key string) attribute.KeyValue {
+	return attribute.Map(
+		key,
+		attribute.Map(
+			"level1",
+			attribute.KeyValue{Key: "over"},
+		),
+	)
+}
+
+func TestAttributeValueDepthLimit(t *testing.T) {
+	linkSC := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1},
+		SpanID:  trace.SpanID{1},
+	})
+	initialLink := trace.Link{
+		SpanContext: linkSC,
+		Attributes:  []attribute.KeyValue{depthLimitInputAttr("initial-link")},
+	}
+
+	te := NewTestExporter()
+	limits := NewSpanLimits()
+	limits.AttributeValueDepthLimit = 2
+	tp := NewTracerProvider(
+		WithSyncer(te),
+		WithSampler(attributeSampler{depthLimitInputAttr("sampler")}),
+		WithRawSpanLimits(limits),
+		WithResource(resource.NewSchemaless(depthLimitInputAttr("resource"))),
+	)
+
+	_, span := tp.Tracer(
+		"scope",
+		trace.WithInstrumentationAttributes(depthLimitInputAttr("scope")),
+	).Start(
+		t.Context(),
+		"span0",
+		trace.WithAttributes(depthLimitInputAttr("start")),
+		trace.WithLinks(initialLink),
+	)
+	span.SetAttributes(depthLimitInputAttr("span"))
+	span.AddEvent("event", trace.WithAttributes(depthLimitInputAttr("event")))
+	span.AddLink(trace.Link{
+		SpanContext: linkSC,
+		Attributes:  []attribute.KeyValue{depthLimitInputAttr("link")},
+	})
+
+	got, err := endSpan(te, span)
+	require.NoError(t, err)
+
+	assert.ElementsMatch(t, []attribute.KeyValue{
+		depthLimitWantAttr("sampler"),
+		depthLimitWantAttr("start"),
+		depthLimitWantAttr("span"),
+	}, got.Attributes())
+	assert.Zero(t, got.DroppedAttributes())
+	require.Len(t, got.Events(), 1)
+	assert.Equal(t, []attribute.KeyValue{depthLimitWantAttr("event")}, got.Events()[0].Attributes)
+	assert.Zero(t, got.Events()[0].DroppedAttributeCount)
+	require.Len(t, got.Links(), 2)
+	assert.Equal(t, []attribute.KeyValue{depthLimitWantAttr("initial-link")}, got.Links()[0].Attributes)
+	assert.Equal(t, []attribute.KeyValue{depthLimitWantAttr("link")}, got.Links()[1].Attributes)
+	assert.Zero(t, got.Links()[0].DroppedAttributeCount)
+	assert.Zero(t, got.Links()[1].DroppedAttributeCount)
+	assert.Equal(t, []attribute.KeyValue{depthLimitInputAttr("resource")}, got.Resource().Attributes())
+	assert.Equal(t, attribute.NewSet(depthLimitWantAttr("scope")), got.InstrumentationScope().Attributes)
+}
+
+func TestAttributeValueDepthLimitOverCapacityUpdate(t *testing.T) {
+	te := NewTestExporter()
+	limits := NewSpanLimits()
+	limits.AttributeCountLimit = 1
+	limits.AttributeValueDepthLimit = 1
+	tp := NewTracerProvider(WithSyncer(te), WithRawSpanLimits(limits), WithResource(resource.Empty()))
+
+	_, span := tp.Tracer("scope").Start(t.Context(), "span0")
+	span.SetAttributes(attribute.String("existing", "first"))
+	span.SetAttributes(depthLimitInputAttr("existing"), attribute.String("dropped", "value"))
+	got, err := endSpan(te, span)
+	require.NoError(t, err)
+
+	assert.Equal(t, []attribute.KeyValue{
+		attribute.Map("existing", attribute.KeyValue{Key: "level1"}),
+	}, got.Attributes())
+	assert.Equal(t, 1, got.DroppedAttributes())
+}
+
+func TestAttributeValueDepthLimitNegativeUnlimited(t *testing.T) {
+	te := NewTestExporter()
+	tp := NewTracerProvider(
+		WithSyncer(te),
+		WithAttributeValueDepthLimit(-1),
+		WithResource(resource.Empty()),
+	)
+
+	_, span := tp.Tracer("scope").Start(t.Context(), "span0")
+	span.SetAttributes(depthLimitInputAttr("span"))
+	got, err := endSpan(te, span)
+	require.NoError(t, err)
+	assert.Equal(t, []attribute.KeyValue{depthLimitInputAttr("span")}, got.Attributes())
 }
 
 func TestWithInstrumentationVersionAndSchema(t *testing.T) {
@@ -2823,16 +2982,213 @@ func TestObservability(t *testing.T) {
 				)
 			},
 		},
+		{
+			name: "NewRootWithLocalParent",
+			test: func(t *testing.T, scopeMetrics func() metricdata.ScopeMetrics) {
+				tp := NewTracerProvider()
+				ctx, parentSpan := tp.Tracer("").Start(t.Context(), "ParentSpan")
+				_, newRootSpan := tp.Tracer("").Start(ctx, "NewRootSpan", trace.WithNewRoot())
+
+				want := metricdata.ScopeMetrics{
+					Scope: instrumentation.Scope{
+						Name:      observ.ScopeName,
+						Version:   sdk.Version(),
+						SchemaURL: observ.SchemaURL,
+					},
+					Metrics: []metricdata.Metrics{
+						{
+							Name:        otelconv.SDKSpanLive{}.Name(),
+							Description: otelconv.SDKSpanLive{}.Description(),
+							Unit:        otelconv.SDKSpanLive{}.Unit(),
+							Data: metricdata.Sum[int64]{
+								Temporality: metricdata.CumulativeTemporality,
+								DataPoints: []metricdata.DataPoint[int64]{
+									{
+										Attributes: attribute.NewSet(
+											otelconv.SDKSpanLive{}.AttrSpanSamplingResult(
+												otelconv.SpanSamplingResultRecordAndSample,
+											),
+										),
+										Value: 2,
+									},
+								},
+							},
+						},
+						{
+							Name:        otelconv.SDKSpanStarted{}.Name(),
+							Description: otelconv.SDKSpanStarted{}.Description(),
+							Unit:        otelconv.SDKSpanStarted{}.Unit(),
+							Data: metricdata.Sum[int64]{
+								Temporality: metricdata.CumulativeTemporality,
+								IsMonotonic: true,
+								DataPoints: []metricdata.DataPoint[int64]{
+									{
+										Attributes: attribute.NewSet(
+											otelconv.SDKSpanStarted{}.AttrSpanParentOrigin(
+												otelconv.SpanParentOriginNone,
+											),
+											otelconv.SDKSpanStarted{}.AttrSpanSamplingResult(
+												otelconv.SpanSamplingResultRecordAndSample,
+											),
+										),
+										Value: 2,
+									},
+								},
+							},
+						},
+					},
+				}
+
+				got := scopeMetrics()
+				metricdatatest.AssertEqual(
+					t,
+					want,
+					got,
+					metricdatatest.IgnoreTimestamp(),
+					metricdatatest.IgnoreExemplars(),
+				)
+
+				newRootSpan.End()
+				parentSpan.End()
+
+				want.Metrics[0].Data = metricdata.Sum[int64]{
+					Temporality: metricdata.CumulativeTemporality,
+					DataPoints: []metricdata.DataPoint[int64]{
+						{
+							Attributes: attribute.NewSet(
+								otelconv.SDKSpanLive{}.AttrSpanSamplingResult(
+									otelconv.SpanSamplingResultRecordAndSample,
+								),
+							),
+							Value: 0,
+						},
+					},
+				}
+
+				got = scopeMetrics()
+				metricdatatest.AssertEqual(
+					t,
+					want,
+					got,
+					metricdatatest.IgnoreTimestamp(),
+					metricdatatest.IgnoreExemplars(),
+				)
+			},
+		},
+		{
+			name: "NewRootWithRemoteParent",
+			test: func(t *testing.T, scopeMetrics func() metricdata.ScopeMetrics) {
+				tid, _ := trace.TraceIDFromHex("01020304050607080102040810203040")
+				sid, _ := trace.SpanIDFromHex("0102040810203040")
+				remoteCtx := trace.ContextWithRemoteSpanContext(t.Context(),
+					trace.NewSpanContext(trace.SpanContextConfig{
+						TraceID:    tid,
+						SpanID:     sid,
+						TraceFlags: trace.FlagsSampled,
+						Remote:     true,
+					}))
+
+				tp := NewTracerProvider()
+				_, span := tp.Tracer("").Start(remoteCtx, "NewRootSpan", trace.WithNewRoot())
+
+				want := metricdata.ScopeMetrics{
+					Scope: instrumentation.Scope{
+						Name:      observ.ScopeName,
+						Version:   sdk.Version(),
+						SchemaURL: observ.SchemaURL,
+					},
+					Metrics: []metricdata.Metrics{
+						{
+							Name:        otelconv.SDKSpanLive{}.Name(),
+							Description: otelconv.SDKSpanLive{}.Description(),
+							Unit:        otelconv.SDKSpanLive{}.Unit(),
+							Data: metricdata.Sum[int64]{
+								Temporality: metricdata.CumulativeTemporality,
+								DataPoints: []metricdata.DataPoint[int64]{
+									{
+										Attributes: attribute.NewSet(
+											otelconv.SDKSpanLive{}.AttrSpanSamplingResult(
+												otelconv.SpanSamplingResultRecordAndSample,
+											),
+										),
+										Value: 1,
+									},
+								},
+							},
+						},
+						{
+							Name:        otelconv.SDKSpanStarted{}.Name(),
+							Description: otelconv.SDKSpanStarted{}.Description(),
+							Unit:        otelconv.SDKSpanStarted{}.Unit(),
+							Data: metricdata.Sum[int64]{
+								Temporality: metricdata.CumulativeTemporality,
+								IsMonotonic: true,
+								DataPoints: []metricdata.DataPoint[int64]{
+									{
+										Attributes: attribute.NewSet(
+											otelconv.SDKSpanStarted{}.AttrSpanParentOrigin(
+												otelconv.SpanParentOriginNone,
+											),
+											otelconv.SDKSpanStarted{}.AttrSpanSamplingResult(
+												otelconv.SpanSamplingResultRecordAndSample,
+											),
+										),
+										Value: 1,
+									},
+								},
+							},
+						},
+					},
+				}
+
+				got := scopeMetrics()
+				metricdatatest.AssertEqual(
+					t,
+					want,
+					got,
+					metricdatatest.IgnoreTimestamp(),
+					metricdatatest.IgnoreExemplars(),
+				)
+
+				span.End()
+
+				want.Metrics[0].Data = metricdata.Sum[int64]{
+					Temporality: metricdata.CumulativeTemporality,
+					DataPoints: []metricdata.DataPoint[int64]{
+						{
+							Attributes: attribute.NewSet(
+								otelconv.SDKSpanLive{}.AttrSpanSamplingResult(
+									otelconv.SpanSamplingResultRecordAndSample,
+								),
+							),
+							Value: 0,
+						},
+					},
+				}
+
+				got = scopeMetrics()
+				metricdatatest.AssertEqual(
+					t,
+					want,
+					got,
+					metricdatatest.IgnoreTimestamp(),
+					metricdatatest.IgnoreExemplars(),
+				)
+			},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 			prev := otel.GetMeterProvider()
 			t.Cleanup(func() { otel.SetMeterProvider(prev) })
 
+			// Create ManualReader before enabling observability so it does not
+			// record its own collection metrics into mp.
 			r := metric.NewManualReader()
 			mp := metric.NewMeterProvider(metric.WithReader(r))
 			otel.SetMeterProvider(mp)
+
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 
 			scopeMetrics := func() metricdata.ScopeMetrics {
 				var got metricdata.ResourceMetrics
@@ -2853,7 +3209,6 @@ type ctxKeyT string
 var ctxKey = ctxKeyT("testKey")
 
 func TestObservabilityContextPropagation(t *testing.T) {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 	prev := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(prev) })
 
@@ -2891,6 +3246,8 @@ func TestObservabilityContextPropagation(t *testing.T) {
 
 	// At least one reader is required to not get a no-op MeterProvider and
 	// short-circuit any instrumentation measurements.
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(
 		metric.WithExemplarFilter(fltr),
@@ -2898,6 +3255,7 @@ func TestObservabilityContextPropagation(t *testing.T) {
 	)
 	otel.SetMeterProvider(mp)
 
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 	tp := NewTracerProvider()
 
 	wrap := func(parentCtx context.Context, name string, fn func(context.Context)) {

@@ -23,12 +23,13 @@ import (
 
 // Default values.
 var (
-	defaultEndpoint                              = "localhost:4318"
-	defaultPath                                  = "/v1/logs"
-	defaultTimeout                               = 10 * time.Second
-	defaultMaxRequestSize                        = 64 * 1024 * 1024
-	defaultProxy          HTTPTransportProxyFunc = http.ProxyFromEnvironment
-	defaultRetryCfg                              = retry.DefaultConfig
+	defaultEndpoint                               = "localhost:4318"
+	defaultPath                                   = "/v1/logs"
+	defaultTimeout                                = 10 * time.Second
+	defaultMaxRequestSize                         = 64 * 1024 * 1024
+	defaultMaxResponseSize                        = int64(4 * 1024 * 1024)
+	defaultProxy           HTTPTransportProxyFunc = http.ProxyFromEnvironment
+	defaultRetryCfg                               = retry.DefaultConfig
 )
 
 // Environment variable keys.
@@ -65,18 +66,13 @@ var (
 		"OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
 		"OTEL_EXPORTER_OTLP_CERTIFICATE",
 	}
-	envTLSClient = []struct {
-		Certificate string
-		Key         string
-	}{
-		{
-			"OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",
-			"OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
-		},
-		{
-			"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
-			"OTEL_EXPORTER_OTLP_CLIENT_KEY",
-		},
+	envTLSClientCert = []string{
+		"OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",
+		"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+	}
+	envTLSClientKey = []string{
+		"OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
+		"OTEL_EXPORTER_OTLP_CLIENT_KEY",
 	}
 )
 
@@ -89,18 +85,26 @@ type fnOpt func(config) config
 
 func (f fnOpt) applyHTTPOption(c config) config { return f(c) }
 
+// endpointPath keeps the decoded path and its original encoding under the same
+// configuration precedence.
+type endpointPath struct {
+	Path    string
+	RawPath string
+}
+
 type config struct {
-	endpoint       setting[string]
-	path           setting[string]
-	insecure       setting[bool]
-	tlsCfg         setting[*tls.Config]
-	headers        setting[map[string]string]
-	compression    setting[Compression]
-	maxRequestSize setting[int]
-	timeout        setting[time.Duration]
-	proxy          setting[HTTPTransportProxyFunc]
-	retryCfg       setting[retry.Config]
-	httpClient     *http.Client
+	endpoint        setting[string]
+	path            setting[endpointPath]
+	insecure        setting[bool]
+	tlsCfg          setting[*tls.Config]
+	headers         setting[map[string]string]
+	compression     setting[Compression]
+	maxRequestSize  setting[int]
+	maxResponseSize setting[int64]
+	timeout         setting[time.Duration]
+	proxy           setting[HTTPTransportProxyFunc]
+	retryCfg        setting[retry.Config]
+	httpClient      *http.Client
 }
 
 func newConfig(options []Option) config {
@@ -114,9 +118,9 @@ func newConfig(options []Option) config {
 		fallback[string](defaultEndpoint),
 	)
 	c.path = c.path.Resolve(
-		getenv[string](envPathSignal, convPathExact),
-		getenv[string](envPathOTLP, convPath),
-		fallback[string](defaultPath),
+		getenv[endpointPath](envPathSignal, convPathExact),
+		getenv[endpointPath](envPathOTLP, convPath),
+		fallback[endpointPath](endpointPath{Path: defaultPath}),
 	)
 	c.insecure = c.insecure.Resolve(
 		loadInsecureFromEnvEndpoint(envEndpoint),
@@ -137,6 +141,9 @@ func newConfig(options []Option) config {
 	)
 	c.maxRequestSize = c.maxRequestSize.Resolve(
 		fallback[int](defaultMaxRequestSize),
+	)
+	c.maxResponseSize = c.maxResponseSize.Resolve(
+		fallback[int64](defaultMaxResponseSize),
 	)
 	c.proxy = c.proxy.Resolve(
 		fallback[HTTPTransportProxyFunc](defaultProxy),
@@ -188,12 +195,12 @@ func WithEndpoint(endpoint string) Option {
 func WithEndpointURL(rawURL string) Option {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		global.Error(err, "otlplog: parse endpoint url", "url", rawURL)
+		global.Error(errors.New("invalid URL"), "otlplog: parse endpoint url")
 		return fnOpt(func(c config) config { return c })
 	}
 	return fnOpt(func(c config) config {
 		c.endpoint = newSetting(u.Host)
-		c.path = newSetting(u.Path)
+		c.path = newSetting(endpointPath{Path: u.Path, RawPath: u.RawPath})
 		c.insecure = insecureFromScheme(c.insecure, u.Scheme)
 		return c
 	})
@@ -238,7 +245,7 @@ func WithCompression(compression Compression) Option {
 // passed, "/v1/logs" will be used.
 func WithURLPath(urlPath string) Option {
 	return fnOpt(func(c config) config {
-		c.path = newSetting(urlPath)
+		c.path = newSetting(endpointPath{Path: urlPath})
 		return c
 	})
 }
@@ -292,7 +299,7 @@ func WithInsecure() Option {
 // passed, no user headers will be set.
 func WithHeaders(headers map[string]string) Option {
 	return fnOpt(func(c config) config {
-		c.headers = newSetting(headers)
+		c.headers = newSetting(validHeaders(headers))
 		return c
 	})
 }
@@ -312,8 +319,13 @@ func WithHeaders(headers map[string]string) Option {
 //
 // By default, if an environment variable is not set, and this option is not
 // passed, a timeout of 10 seconds will be used.
+// Negative values are reported to the OpenTelemetry error handler and ignored.
 func WithTimeout(duration time.Duration) Option {
 	return fnOpt(func(c config) config {
+		if duration < 0 {
+			otel.Handle(fmt.Errorf("invalid timeout value %s: must be non-negative", duration))
+			return c
+		}
 		c.timeout = newSetting(duration)
 		return c
 	})
@@ -328,6 +340,20 @@ func WithTimeout(duration time.Duration) Option {
 func WithMaxRequestSize(size int) Option {
 	return fnOpt(func(c config) config {
 		c.maxRequestSize = newSetting(size)
+		return c
+	})
+}
+
+// WithMaxResponseSize sets the maximum size, in bytes, of an OTLP/HTTP
+// response body, after decompression, that the exporter will read.
+//
+// By default, a limit of 4 MiB is used. Values less than or equal to zero are
+// ignored. The response-size limit cannot be disabled.
+func WithMaxResponseSize(size int64) Option {
+	return fnOpt(func(c config) config {
+		if size > 0 {
+			c.maxResponseSize = newSetting(size)
+		}
 		return c
 	})
 }
@@ -420,9 +446,15 @@ func (s setting[T]) Resolve(fn ...resolver[T]) setting[T] {
 // the OTLP TLS environment variables. This will load both the root CAs and
 // certificates used for mTLS.
 //
+// The client certificate and key are resolved independently: for each, the
+// signal-specific environment variable takes precedence over the generic one.
+// Setting only one of the pair is reported as an error through the OTel
+// ErrorHandler.
+//
 // If a configured filepath is invalid or does not point to a valid TLS file, an
 // error is passed to the OTel ErrorHandler and no TLS configuration is
-// provided.
+// provided. A lone client certificate or key is reported separately, so a valid
+// root CA configuration is still used.
 func loadEnvTLS[T *tls.Config]() resolver[T] {
 	return func(s setting[T]) setting[T] {
 		if s.Set {
@@ -432,23 +464,21 @@ func loadEnvTLS[T *tls.Config]() resolver[T] {
 
 		var rootCAs *x509.CertPool
 		var err error
-		for _, key := range envTLSCert {
-			if v := os.Getenv(key); v != "" {
-				rootCAs, err = loadCertPool(v)
-				break
-			}
+		if v := firstEnvValue(envTLSCert); v != "" {
+			rootCAs, err = loadCertPool(v)
 		}
 
 		var certs []tls.Certificate
-		for _, pair := range envTLSClient {
-			cert := os.Getenv(pair.Certificate)
-			key := os.Getenv(pair.Key)
-			if cert != "" && key != "" {
-				var e error
-				certs, e = loadCertificates(cert, key)
-				err = errors.Join(err, e)
-				break
-			}
+		cert := firstEnvValue(envTLSClientCert)
+		key := firstEnvValue(envTLSClientKey)
+		if cert != "" && key != "" {
+			var e error
+			certs, e = loadCertificates(cert, key)
+			err = errors.Join(err, e)
+		} else if cert != "" || key != "" {
+			otel.Handle(errors.New(
+				"failed to load TLS client certificate: both certificate and key are required",
+			))
 		}
 
 		if err != nil {
@@ -467,8 +497,8 @@ var readFile = os.ReadFile
 
 // loadCertPool loads and returns the *x509.CertPool found at path if it exists
 // and is valid. Otherwise, nil and an error are returned.
-func loadCertPool(path string) (*x509.CertPool, error) {
-	b, err := readFile(path)
+func loadCertPool(filePath string) (*x509.CertPool, error) {
+	b, err := readFile(filePath)
 	if err != nil {
 		return nil, err
 	}
@@ -497,6 +527,17 @@ func loadCertificates(certPath, keyPath string) ([]tls.Certificate, error) {
 	return []tls.Certificate{crt}, nil
 }
 
+// firstEnvValue returns the value of the first environment variable in keys
+// that is set to a non-empty value.
+func firstEnvValue(keys []string) string {
+	for _, key := range keys {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // getenv returns a resolver that will apply an environment variable value
 // associated with the first set key to a setting value. The conv function is
 // used to convert between the environment variable value and the setting type.
@@ -521,7 +562,7 @@ func getenv[T any](keys []string, conv func(string) (T, error)) resolver[T] {
 					s.Set = true
 					break
 				}
-				otel.Handle(fmt.Errorf("invalid %s value %s: %w", key, vStr, err))
+				otel.Handle(fmt.Errorf("invalid value for %s: %w", key, err))
 			}
 		}
 		return s
@@ -533,34 +574,43 @@ func getenv[T any](keys []string, conv func(string) (T, error)) resolver[T] {
 func convEndpoint(s string) (string, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return "", err
+		return "", errors.New("invalid URL")
 	}
 	return u.Host, nil
 }
 
-// convPathExact converts s from a URL string to the exact path if s is a valid
-// URL. Otherwise, "" and an error are returned.
+// convPathExact converts s from a URL string to its path and original encoding if
+// s is a valid URL. Otherwise, an empty path and an error are returned.
 //
 // If the path contained in s is empty, "/" is returned.
-func convPathExact(s string) (string, error) {
+func convPathExact(s string) (endpointPath, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return "", err
+		return endpointPath{}, errors.New("invalid URL")
 	}
 	if u.Path == "" {
-		return "/", nil
+		return endpointPath{Path: "/"}, nil
 	}
-	return u.Path, nil
+	return endpointPath{Path: u.Path, RawPath: u.RawPath}, nil
 }
 
-// convPath converts s from a URL string to an OTLP endpoint path if s is a
-// valid URL. Otherwise, "" and an error are returned.
-func convPath(s string) (string, error) {
+// convPath converts s from a URL string to an OTLP endpoint path and its original
+// encoding if s is a valid URL. Otherwise, an empty path and an error are returned.
+func convPath(s string) (endpointPath, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return "", err
+		return endpointPath{}, errors.New("invalid URL")
 	}
-	return u.Path + "/v1/logs", nil
+	suffix := defaultPath
+	// Reuse a trailing slash without cleaning the configured base path.
+	if strings.HasSuffix(u.EscapedPath(), "/") {
+		suffix = strings.TrimPrefix(suffix, "/")
+	}
+	p := endpointPath{Path: u.Path + suffix, RawPath: u.RawPath}
+	if p.RawPath != "" {
+		p.RawPath += suffix
+	}
+	return p, nil
 }
 
 // convInsecure converts s from a string to a bool without case sensitivity.
@@ -568,7 +618,7 @@ func convPath(s string) (string, error) {
 func convInsecure(s string) (bool, error) {
 	s = strings.ToLower(s)
 	if s != "true" && s != "false" {
-		return false, fmt.Errorf("can't convert %q to bool", s)
+		return false, errors.New("invalid boolean")
 	}
 
 	return s == "true", nil
@@ -587,7 +637,7 @@ func loadInsecureFromEnvEndpoint(envEndpoint []string) resolver[bool] {
 			if vStr := os.Getenv(key); vStr != "" {
 				u, err := url.Parse(vStr)
 				if err != nil {
-					otel.Handle(fmt.Errorf("invalid %s value %s: %w", key, vStr, err))
+					otel.Handle(fmt.Errorf("invalid value for %s: invalid URL", key))
 					continue
 				}
 
@@ -619,7 +669,7 @@ func convHeaders(s string) (map[string]string, error) {
 	for header := range strings.SplitSeq(s, ",") {
 		rawKey, rawVal, found := strings.Cut(header, "=")
 		if !found {
-			err = errors.Join(err, fmt.Errorf("invalid header: %s", header))
+			err = errors.Join(err, errors.New("invalid header: missing key=value separator"))
 			continue
 		}
 
@@ -627,17 +677,18 @@ func convHeaders(s string) (map[string]string, error) {
 
 		// Validate the key.
 		if !isValidHeaderKey(key) {
-			err = errors.Join(err, fmt.Errorf("invalid header key: %s", rawKey))
+			err = errors.Join(err, errors.New("invalid header key"))
 			continue
 		}
 
-		// Only decode the value.
-		escVal, e := url.PathUnescape(rawVal)
+		// Trim raw format whitespace before decoding so percent-encoded
+		// whitespace is preserved as data.
+		escVal, e := url.PathUnescape(strings.TrimSpace(rawVal))
 		if e != nil {
-			err = errors.Join(err, fmt.Errorf("invalid header value: %s", rawVal))
+			err = errors.Join(err, errors.New("invalid header value"))
 			continue
 		}
-		val := strings.TrimSpace(escVal)
+		val := escVal
 
 		out[key] = val
 	}
@@ -647,22 +698,29 @@ func convHeaders(s string) (map[string]string, error) {
 // convCompression returns the parsed compression encoded in s. NoCompression
 // and an error are returned if s is unknown.
 func convCompression(s string) (Compression, error) {
-	switch s {
+	// Enum values are case-insensitive per the spec.
+	switch strings.ToLower(s) {
 	case "gzip":
 		return GzipCompression, nil
 	case "none", "":
 		return NoCompression, nil
 	}
-	return NoCompression, fmt.Errorf("unknown compression: %s", s)
+	return NoCompression, errors.New("unknown compression")
 }
 
 // convDuration interprets s as a number of milliseconds and returns the
-// corresponding duration. If s does not contain an integer, 0 and an error are
-// returned.
+// corresponding duration. If s does not contain a nonnegative integer that fits
+// in a time.Duration, 0 and an error are returned.
 func convDuration(s string) (time.Duration, error) {
-	d, err := strconv.Atoi(s)
+	d, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
-		return 0, err
+		return 0, errors.New("invalid duration: expected integer milliseconds")
+	}
+	if d < 0 {
+		return 0, errors.New("timeout must be non-negative")
+	}
+	if d > int64(time.Duration(1<<63-1)/time.Millisecond) {
+		return 0, errors.New("duration overflows time.Duration")
 	}
 	// OTel durations are defined in milliseconds.
 	return time.Duration(d) * time.Millisecond, nil
@@ -681,6 +739,24 @@ func fallback[T any](val T) resolver[T] {
 		}
 		return s
 	}
+}
+
+// validHeaders returns headers without the entries whose keys are not valid
+// HTTP header field names. Each dropped entry is reported without its key,
+// which may have been entered by mistake as a credential.
+func validHeaders(headers map[string]string) map[string]string {
+	if headers == nil {
+		return nil
+	}
+	valid := make(map[string]string, len(headers))
+	for k, v := range headers {
+		if !isValidHeaderKey(k) {
+			otel.Handle(errors.New("invalid header key"))
+			continue
+		}
+		valid[k] = v
+	}
+	return valid
 }
 
 func isValidHeaderKey(key string) bool {

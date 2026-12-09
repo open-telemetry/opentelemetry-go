@@ -24,8 +24,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 	"go.opentelemetry.io/otel/sdk/resource"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -126,6 +126,7 @@ func TestLoggerEmit(t *testing.T) {
 					observedTimestamp:         r.ObservedTimestamp(),
 					resource:                  resource.NewSchemaless(attribute.String("key", "value")),
 					attributeValueLengthLimit: 3,
+					attributeValueDepthLimit:  defaultAttrValDepthLim,
 					attributeCountLimit:       2,
 					scope:                     &instrumentation.Scope{Name: "scope"},
 					front: [attributesInlineCount]attribute.KeyValue{
@@ -159,6 +160,7 @@ func TestLoggerEmit(t *testing.T) {
 					observedTimestamp:         rWithErr.ObservedTimestamp(),
 					resource:                  attrLimitResource,
 					attributeValueLengthLimit: defaultAttrValLenLim,
+					attributeValueDepthLimit:  defaultAttrValDepthLim,
 					attributeCountLimit:       0,
 					scope:                     &attrLimitScope,
 					dropped:                   4,
@@ -188,6 +190,7 @@ func TestLoggerEmit(t *testing.T) {
 					observedTimestamp:         rWithErr.ObservedTimestamp(),
 					resource:                  attrLimitResource,
 					attributeValueLengthLimit: defaultAttrValLenLim,
+					attributeValueDepthLimit:  defaultAttrValDepthLim,
 					attributeCountLimit:       0,
 					scope:                     &attrLimitScope,
 					dropped:                   4,
@@ -217,6 +220,7 @@ func TestLoggerEmit(t *testing.T) {
 					observedTimestamp:         rWithErr.ObservedTimestamp(),
 					resource:                  attrLimitResource,
 					attributeValueLengthLimit: defaultAttrValLenLim,
+					attributeValueDepthLimit:  defaultAttrValDepthLim,
 					attributeCountLimit:       -1,
 					scope:                     &attrLimitScope,
 					front: [attributesInlineCount]attribute.KeyValue{
@@ -264,6 +268,7 @@ func TestLoggerEmit(t *testing.T) {
 					observedTimestamp:         r.ObservedTimestamp(),
 					resource:                  resource.NewSchemaless(attribute.String("key", "value")),
 					attributeValueLengthLimit: 3,
+					attributeValueDepthLimit:  defaultAttrValDepthLim,
 					attributeCountLimit:       2,
 					scope:                     &instrumentation.Scope{Name: "scope"},
 					front: [attributesInlineCount]attribute.KeyValue{
@@ -300,6 +305,7 @@ func TestLoggerEmit(t *testing.T) {
 					observedTimestamp:         r.ObservedTimestamp(),
 					resource:                  resource.NewSchemaless(attribute.String("key", "value")),
 					attributeValueLengthLimit: 3,
+					attributeValueDepthLimit:  defaultAttrValDepthLim,
 					attributeCountLimit:       2,
 					scope:                     &instrumentation.Scope{Name: "scope"},
 					front: [attributesInlineCount]attribute.KeyValue{
@@ -333,6 +339,7 @@ func TestLoggerEmit(t *testing.T) {
 					observedTimestamp:         nowDate,
 					resource:                  resource.NewSchemaless(attribute.String("key", "value")),
 					attributeValueLengthLimit: 3,
+					attributeValueDepthLimit:  defaultAttrValDepthLim,
 					attributeCountLimit:       2,
 					scope:                     &instrumentation.Scope{Name: "scope"},
 					front: [attributesInlineCount]attribute.KeyValue{
@@ -367,6 +374,7 @@ func TestLoggerEmit(t *testing.T) {
 					observedTimestamp:         rWithAllowKeyDuplication.ObservedTimestamp(),
 					resource:                  resource.NewSchemaless(attribute.String("key", "value")),
 					attributeValueLengthLimit: 5,
+					attributeValueDepthLimit:  defaultAttrValDepthLim,
 					attributeCountLimit:       5,
 					scope:                     &instrumentation.Scope{Name: "scope"},
 					front: [attributesInlineCount]attribute.KeyValue{
@@ -405,6 +413,7 @@ func TestLoggerEmit(t *testing.T) {
 					observedTimestamp:         rWithDuplicatesInBody.ObservedTimestamp(),
 					resource:                  resource.NewSchemaless(attribute.String("key", "value")),
 					attributeValueLengthLimit: 5,
+					attributeValueDepthLimit:  defaultAttrValDepthLim,
 					attributeCountLimit:       5,
 					scope:                     &instrumentation.Scope{Name: "scope"},
 					front: [attributesInlineCount]attribute.KeyValue{
@@ -654,6 +663,26 @@ func TestErrorType(t *testing.T) {
 		err := fmt.Errorf("wrapped: %w", nil)
 		assert.Equal(t, fmtWrapErrorType.String(), errorType(err))
 	})
+
+	t.Run("SingleErrorsJoinFallsBackToWrappedType", func(t *testing.T) {
+		err := errors.Join(nil, &errWithType{msg: "boom", typ: ""})
+		assert.Equal(t, "*log.errWithType", errorType(err))
+	})
+
+	t.Run("InterleavedJoinAndFmtWrappedFallsBackToWrappedType", func(t *testing.T) {
+		err := fmt.Errorf("outer: %w", errors.Join(nil, fmt.Errorf("inner: %w", &errWithType{msg: "boom", typ: ""})))
+		assert.Equal(t, "*log.errWithType", errorType(err))
+	})
+
+	t.Run("MultiErrorsJoinStaysWrapperType", func(t *testing.T) {
+		err := errors.Join(&errWithType{msg: "boom", typ: ""}, errors.New("other"))
+		assert.Equal(t, errorsJoinType.String(), errorType(err))
+	})
+
+	t.Run("CustomMultiWrapperStaysTopLevel", func(t *testing.T) {
+		err := multiWrappedErr{errs: []error{&errWithType{msg: "boom", typ: ""}}}
+		assert.Equal(t, "go.opentelemetry.io/otel/sdk/log.multiWrappedErr", errorType(err))
+	})
 }
 
 type errWithType struct {
@@ -680,6 +709,14 @@ type wrappedErr struct {
 func (e wrappedErr) Error() string { return "wrapped: " + e.err.Error() }
 
 func (e wrappedErr) Unwrap() error { return e.err }
+
+type multiWrappedErr struct {
+	errs []error
+}
+
+func (multiWrappedErr) Error() string { return "multi-wrapped" }
+
+func (e multiWrappedErr) Unwrap() []error { return e.errs }
 
 type derivationError struct{}
 
@@ -898,14 +935,17 @@ func TestLoggerObservability(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("OTEL_GO_X_OBSERVABILITY", strconv.FormatBool(tc.enabled))
 			prev := otel.GetMeterProvider()
 			t.Cleanup(func() {
 				otel.SetMeterProvider(prev)
 			})
+			// Create ManualReader before enabling observability so it does not
+			// record its own collection metrics into mp.
 			r := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(r))
 			otel.SetMeterProvider(mp)
+
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", strconv.FormatBool(tc.enabled))
 			provider := NewLoggerProvider()
 			l := newLogger(provider, instrumentation.Scope{})
 			if tc.shutdown {
@@ -944,6 +984,53 @@ func TestLoggerObservability(t *testing.T) {
 			metricdatatest.AssertEqual(t, wantMetric, sm.Metrics[0], metricdatatest.IgnoreTimestamp())
 		})
 	}
+}
+
+func TestLoggerObservabilityCountsBeforeFiltering(t *testing.T) {
+	original := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
+	createdCount := func() int64 {
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(t.Context(), &rm))
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name == (otelconv.SDKLogCreated{}).Name() {
+					assert.Equal(t, "https://opentelemetry.io/schemas/1.45.0", sm.Scope.SchemaURL)
+					sum := m.Data.(metricdata.Sum[int64])
+					require.Len(t, sum.DataPoints, 1)
+					return sum.DataPoints[0].Value
+				}
+			}
+		}
+		return 0
+	}
+
+	var processed int64
+	proc := newProcessor("filter")
+	proc.enabledFunc = func(context.Context, EnabledParameters) bool { return false }
+	proc.onEmitFunc = func(context.Context, *Record) error {
+		processed++
+		assert.Equal(t, processed, createdCount(), "count records before a processor can drop them")
+		return nil
+	}
+	l := NewLoggerProvider(WithProcessor(proc)).Logger("logger")
+
+	assert.False(t, l.Enabled(t.Context(), log.EnabledParameters{}))
+	assert.Zero(t, createdCount(), "an Enabled check does not submit a record")
+
+	// Directly emitted records count even when processors filter them out.
+	l.Emit(t.Context(), log.Record{})
+	l.Emit(t.Context(), log.Record{})
+	assert.Equal(t, int64(2), processed)
+	assert.Equal(t, int64(2), createdCount())
 }
 
 func TestNewLoggerObservabilityErrorHandled(t *testing.T) {

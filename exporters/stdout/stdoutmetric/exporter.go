@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -65,13 +66,14 @@ func (e *exporter) Export(ctx context.Context, data *metricdata.ResourceMetrics)
 	if err != nil {
 		return err
 	}
+	output := data
 	if e.redactTimestamps {
-		redactTimestamps(data)
+		output = redactTimestamps(data)
 	}
 
-	global.Debug("STDOUT exporter export", "Data", data)
+	global.Debug("STDOUT exporter export", "Data", output)
 
-	return e.encVal.Load().(encoderHolder).Encode(data)
+	return e.encVal.Load().(encoderHolder).Encode(output)
 }
 
 func (*exporter) ForceFlush(context.Context) error {
@@ -92,14 +94,16 @@ func (*exporter) MarshalLog() any {
 	return struct{ Type string }{Type: "STDOUT"}
 }
 
-func redactTimestamps(orig *metricdata.ResourceMetrics) {
+func redactTimestamps(orig *metricdata.ResourceMetrics) *metricdata.ResourceMetrics {
+	rm := *orig
+	rm.ScopeMetrics = slices.Clone(orig.ScopeMetrics)
 	for i, sm := range orig.ScopeMetrics {
-		metrics := sm.Metrics
-		for j, m := range metrics {
-			data := m.Data
-			orig.ScopeMetrics[i].Metrics[j].Data = redactAggregationTimestamps(data)
+		rm.ScopeMetrics[i].Metrics = slices.Clone(sm.Metrics)
+		for j, m := range sm.Metrics {
+			rm.ScopeMetrics[i].Metrics[j].Data = redactAggregationTimestamps(m.Data)
 		}
 	}
+	return &rm
 }
 
 var errUnknownAggType = errors.New("unknown aggregation type")
@@ -136,6 +140,20 @@ func redactAggregationTimestamps(orig metricdata.Aggregation) metricdata.Aggrega
 			Temporality: a.Temporality,
 			DataPoints:  redactHistogramTimestamps(a.DataPoints),
 		}
+	case metricdata.ExponentialHistogram[int64]:
+		return metricdata.ExponentialHistogram[int64]{
+			Temporality: a.Temporality,
+			DataPoints:  redactExponentialHistogramTimestamps(a.DataPoints),
+		}
+	case metricdata.ExponentialHistogram[float64]:
+		return metricdata.ExponentialHistogram[float64]{
+			Temporality: a.Temporality,
+			DataPoints:  redactExponentialHistogramTimestamps(a.DataPoints),
+		}
+	case metricdata.Summary:
+		return metricdata.Summary{
+			DataPoints: redactSummaryTimestamps(a.DataPoints),
+		}
 	default:
 		global.Error(errUnknownAggType, fmt.Sprintf("%T", a))
 		return orig
@@ -155,6 +173,40 @@ func redactHistogramTimestamps[T int64 | float64](
 			BucketCounts: dp.BucketCounts,
 			Min:          dp.Min,
 			Max:          dp.Max,
+		}
+	}
+	return out
+}
+
+func redactExponentialHistogramTimestamps[T int64 | float64](
+	hdp []metricdata.ExponentialHistogramDataPoint[T],
+) []metricdata.ExponentialHistogramDataPoint[T] {
+	out := make([]metricdata.ExponentialHistogramDataPoint[T], len(hdp))
+	for i, dp := range hdp {
+		out[i] = metricdata.ExponentialHistogramDataPoint[T]{
+			Attributes:     dp.Attributes,
+			Count:          dp.Count,
+			Min:            dp.Min,
+			Max:            dp.Max,
+			Sum:            dp.Sum,
+			Scale:          dp.Scale,
+			ZeroCount:      dp.ZeroCount,
+			PositiveBucket: dp.PositiveBucket,
+			NegativeBucket: dp.NegativeBucket,
+			ZeroThreshold:  dp.ZeroThreshold,
+		}
+	}
+	return out
+}
+
+func redactSummaryTimestamps(sdp []metricdata.SummaryDataPoint) []metricdata.SummaryDataPoint {
+	out := make([]metricdata.SummaryDataPoint, len(sdp))
+	for i, dp := range sdp {
+		out[i] = metricdata.SummaryDataPoint{
+			Attributes:     dp.Attributes,
+			Count:          dp.Count,
+			Sum:            dp.Sum,
+			QuantileValues: dp.QuantileValues,
 		}
 	}
 	return out

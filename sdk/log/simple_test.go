@@ -25,8 +25,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 type exporter struct {
@@ -336,16 +336,18 @@ func TestSimpleLogProcessorObservability(t *testing.T) {
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("OTEL_GO_X_OBSERVABILITY", strconv.FormatBool(tc.enabled))
-
 			original := otel.GetMeterProvider()
 			t.Cleanup(func() {
 				otel.SetMeterProvider(original)
 			})
 
+			// Create ManualReader before enabling observability so it does not
+			// record its own collection metrics into mp.
 			r := metric.NewManualReader()
 			mp := metric.NewMeterProvider(metric.WithReader(r))
 			otel.SetMeterProvider(mp)
+
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", strconv.FormatBool(tc.enabled))
 
 			slp := log.NewSimpleProcessor(tc.exporter)
 			record := new(log.Record)
@@ -386,15 +388,17 @@ func processedLogCount(t *testing.T, r metric.Reader) int64 {
 // processed at the point it is submitted to the exporter, not after the export
 // completes, as required by the semantic conventions.
 func TestSimpleProcessorProcessedBeforeExport(t *testing.T) {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	original := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(original) })
 	t.Cleanup(func() { observ.SetSimpleProcessorID(0) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	var duringExport int64
 	exp := &callbackExporter{
