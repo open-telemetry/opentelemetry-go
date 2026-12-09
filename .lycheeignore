@@ -56,3 +56,7 @@ http://go\.opentelemetry\.io/test
 https://pkg\.go\.dev/go\.opentelemetry\.io/otel/auto/sdk$
 # Host with userinfo split across a Go string concatenation in OTLP envconfig tests.
 https?://user/?
+
+# Unreleased experimental profiling modules (remove once released).
+https://pkg.go.dev/go.opentelemetry.io/otel/sdk/profile
+https://pkg.go.dev/go.opentelemetry.io/otel/sdk/profile/profiledata
