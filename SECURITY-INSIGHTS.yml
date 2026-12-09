@@ -45,7 +45,6 @@ distribution-points:
   - pkg:golang/go.opentelemetry.io/otel
   - pkg:golang/go.opentelemetry.io/otel/bridge/opencensus
   - pkg:golang/go.opentelemetry.io/otel/bridge/opencensus/test
-  - pkg:golang/go.opentelemetry.io/otel/bridge/opentracing
   - pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc
   - pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp
   - pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace
@@ -169,7 +168,6 @@ dependencies:
     - https://github.com/open-telemetry/opentelemetry-go/blob/v1.37.0/go.mod
     - https://github.com/open-telemetry/opentelemetry-go/blob/v1.37.0/bridge/opencensus/go.mod
     - https://github.com/open-telemetry/opentelemetry-go/blob/v1.37.0/bridge/opencensus/test/go.mod
-    - https://github.com/open-telemetry/opentelemetry-go/blob/v1.37.0/bridge/opentracing/go.mod
     - https://github.com/open-telemetry/opentelemetry-go/blob/v1.37.0/exporters/otlp/otlplog/otlploggrpc/go.mod
     - https://github.com/open-telemetry/opentelemetry-go/blob/v1.37.0/exporters/otlp/otlplog/otlploghttp/go.mod
     - https://github.com/open-telemetry/opentelemetry-go/blob/v1.37.0/exporters/otlp/otlpmetric/otlpmetricgrpc/go.mod
