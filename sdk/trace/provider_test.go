@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -1070,6 +1072,38 @@ func TestTracerProviderObservability(t *testing.T) {
 	// Verify errors are passed to the otel handler
 	handlerErrs := handler.errs
 	assert.Empty(t, handlerErrs, "No errors should occur during instrument creation")
+}
+
+func TestTracerProviderObservabilityReentrantLogging(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	origMP := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(origMP) })
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+
+	p := NewTracerProvider()
+	discarded := weak.Make(p.Tracer("discarded").(*tracer))
+	live := p.Tracer("diagnostics")
+
+	origLogger := global.GetLogger()
+	t.Cleanup(func() { global.SetLogger(origLogger) })
+	var logged bool
+	global.SetLogger(funcr.New(func(_, msg string) {
+		if strings.Contains(msg, "Meter created") {
+			require.Same(t, live, p.Tracer("diagnostics"))
+			logged = true
+		}
+	}, funcr.Options{Verbosity: 4}))
+
+	for range 5 {
+		runtime.GC()
+		if discarded.Value() == nil {
+			break
+		}
+	}
+	require.Nil(t, discarded.Value(), "discarded tracer is still reachable")
+
+	p.Tracer("discarded")
+	require.True(t, logged, "observability initialization should emit a diagnostic")
 }
 
 func TestTracerProviderObservabilityErrorsHandled(t *testing.T) {

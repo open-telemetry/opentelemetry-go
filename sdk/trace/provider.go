@@ -179,16 +179,29 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		Attributes: attrs,
 	}
 
-	t, ok := func() (trace.Tracer, bool) {
+	t, created, err := func() (trace.Tracer, bool, error) {
 		p.mu.Lock()
-		defer p.mu.Unlock()
-		// Must check the flag after acquiring the mutex to avoid returning a valid tracer if Shutdown() ran
-		// after the first check above but before we acquired the mutex.
 		if p.isShutdown.Load() {
-			return noop.NewTracerProvider().Tracer(name, opts...), true
+			p.mu.Unlock()
+			return noop.NewTracerProvider().Tracer(name, opts...), false, nil
 		}
 		if t := p.tracers[is].Value(); t != nil {
-			return t, true
+			p.mu.Unlock()
+			return t, false, nil
+		}
+		p.mu.Unlock()
+
+		// Meter providers can call back into Tracer during observability setup.
+		inst, err := observ.NewTracer()
+
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		// Shutdown or another lookup for this scope may have completed during setup.
+		if p.isShutdown.Load() {
+			return noop.NewTracerProvider().Tracer(name, opts...), false, nil
+		}
+		if t := p.tracers[is].Value(); t != nil {
+			return t, false, nil
 		}
 
 		p.tracerCacheMissesUntilSweep--
@@ -198,18 +211,15 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		t := &tracer{
 			provider:             p,
 			instrumentationScope: is,
+			inst:                 inst,
 		}
-
-		var err error
-		t.inst, err = observ.NewTracer()
-		if err != nil {
-			otel.Handle(err)
-		}
-
 		p.tracers[is] = weak.Make(t)
-		return t, false
+		return t, true, err
 	}()
-	if !ok {
+	if err != nil {
+		otel.Handle(err)
+	}
+	if created {
 		// This code is outside the mutex to not hold the lock while calling third party logging code:
 		// - That code may do slow things like I/O, which would prolong the duration the lock is held,
 		//   slowing down all tracing consumers.
