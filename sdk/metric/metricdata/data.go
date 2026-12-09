@@ -44,7 +44,8 @@ type Metrics struct {
 }
 
 // Aggregation is the store of data reported by an Instrument.
-// It will be one of: Gauge, Sum, Histogram.
+// It will be one of: [Gauge], [Sum], [Histogram], [ExponentialHistogram], or
+// [Summary].
 type Aggregation interface {
 	privateAggregation()
 }
