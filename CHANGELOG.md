@@ -24,7 +24,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
-- Prevent reentrant logger provider and meter handoff deadlocks in `go.opentelemetry.io/otel` and `go.opentelemetry.io/otel/sdk/log`, and bound logger cache maintenance work. (#9789)
+- Prevent deadlocks when global logger delegation reenters the provider or an SDK logger is recreated during meter-provider handoff, and bound logger cache maintenance work in `go.opentelemetry.io/otel` and `go.opentelemetry.io/otel/sdk/log`. (#9789)
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
 - Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
