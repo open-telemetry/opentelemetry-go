@@ -17,6 +17,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Added
 
+- Add experimental `MetricFilter` support in `go.opentelemetry.io/otel/sdk/metric/x` for filtering data collected by readers in `go.opentelemetry.io/otel/sdk/metric`. (#8461)
 - Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.

@@ -59,6 +59,189 @@ func (ts *readerTestSuite) TestExternalProducer() {
 	ts.Equal(testResourceMetricsAB(), m)
 }
 
+func (ts *readerTestSuite) TestMetricFilterExternalProducer() {
+	ts.Reader = ts.Factory(
+		WithProducer(testExternalProducer{}),
+		testAggregationMetricFilter{
+			testMetric: func(_ instrumentation.Scope, name string, _ uint8, _ string) int {
+				if name == "fake scope data" {
+					return metricFilterDrop
+				}
+				return metricFilterAccept
+			},
+		},
+	)
+	ts.Reader.register(testSDKProducer{})
+
+	m := metricdata.ResourceMetrics{}
+	err := ts.Reader.Collect(context.Background(), &m)
+	ts.NoError(err)
+	ts.Equal(testResourceMetricsA(), m)
+}
+
+func (ts *readerTestSuite) TestMetricFilterExternalProducerReusesSlices() {
+	keep := attribute.NewSet(attribute.String("keep", "true"))
+	drop := attribute.NewSet(attribute.String("keep", "false"))
+	makeScopes := func() []metricdata.ScopeMetrics {
+		return []metricdata.ScopeMetrics{
+			{
+				Scope:   instrumentation.Scope{Name: "drop-scope"},
+				Metrics: []metricdata.Metrics{{Name: "drop"}},
+			},
+			{
+				Scope: instrumentation.Scope{Name: "first"},
+				Metrics: []metricdata.Metrics{
+					{Name: "drop"},
+					{Name: "partial", Data: metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{
+						{Attributes: drop, Value: 1},
+						{Attributes: keep, Value: 2},
+						{Attributes: drop, Value: 3},
+					}}},
+					{Name: "accept", Data: metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{
+						{Attributes: keep, Value: 4},
+					}}},
+				},
+			},
+			{
+				Scope: instrumentation.Scope{Name: "second"},
+				Metrics: []metricdata.Metrics{
+					{Name: "drop"},
+					{Name: "accept", Data: metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{
+						{Attributes: keep, Value: 5},
+					}}},
+				},
+			},
+		}
+	}
+	shared := makeScopes()
+	ts.Reader = ts.Factory(
+		WithProducer(testExternalProducer{produceFunc: func(context.Context) ([]metricdata.ScopeMetrics, error) {
+			return shared, nil
+		}}),
+		testAggregationMetricFilter{
+			testMetric: func(_ instrumentation.Scope, name string, _ uint8, _ string) int {
+				switch name {
+				case "drop":
+					return metricFilterDrop
+				case "partial":
+					return metricFilterAcceptPartial
+				default:
+					return metricFilterAccept
+				}
+			},
+			testAttrs: func(_ instrumentation.Scope, _ string, _ uint8, _ string, attrs attribute.Set) int {
+				if attrs.Equals(&keep) {
+					return metricFilterAttrAccept
+				}
+				return metricFilterAttrDrop
+			},
+		},
+	)
+	ts.Reader.register(testSDKProducer{produceFunc: func(_ context.Context, rm *metricdata.ResourceMetrics) error {
+		*rm = metricdata.ResourceMetrics{}
+		return nil
+	}})
+
+	want := metricdata.ResourceMetrics{ScopeMetrics: []metricdata.ScopeMetrics{
+		{
+			Scope: instrumentation.Scope{Name: "first"},
+			Metrics: []metricdata.Metrics{
+				{Name: "partial", Data: metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{
+					{Attributes: keep, Value: 2},
+				}}},
+				{Name: "accept", Data: metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{
+					{Attributes: keep, Value: 4},
+				}}},
+			},
+		},
+		{
+			Scope: instrumentation.Scope{Name: "second"},
+			Metrics: []metricdata.Metrics{
+				{Name: "accept", Data: metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{
+					{Attributes: keep, Value: 5},
+				}}},
+			},
+		},
+	}}
+	ctx := context.Background()
+	for range 2 {
+		var got metricdata.ResourceMetrics
+		ts.Require().NoError(ts.Reader.Collect(ctx, &got))
+		ts.Equal(want, got)
+		ts.Equal(makeScopes(), shared)
+	}
+}
+
+func (ts *readerTestSuite) TestMetricFilterExternalProducerReusedResourceMetrics() {
+	ctx := ts.T().Context()
+	points := []metricdata.DataPoint[int64]{{Value: 42}}
+	cached := []metricdata.ScopeMetrics{{
+		Scope: instrumentation.Scope{Name: "external"},
+		Metrics: []metricdata.Metrics{{
+			Name: "external.sum", Data: metricdata.Sum[int64]{DataPoints: points},
+		}},
+	}}
+	ts.Reader = ts.Factory(
+		WithProducer(testExternalProducer{produceFunc: func(context.Context) ([]metricdata.ScopeMetrics, error) {
+			ts.Equal(int64(42), points[0].Value, "SDK collection overwrote the producer's cached sum")
+			return cached, nil
+		}}),
+		testAggregationMetricFilter{testMetric: func(scope instrumentation.Scope, _ string, _ uint8, _ string) int {
+			if scope.Name == "external" {
+				return metricFilterAccept
+			}
+			return metricFilterDrop
+		}},
+	)
+	mp := NewMeterProvider(WithReader(ts.Reader))
+	counter, err := mp.Meter("sdk").Int64Counter("sdk.counter")
+	ts.Require().NoError(err)
+	counter.Add(ctx, 7)
+
+	var rm metricdata.ResourceMetrics
+	for range 2 {
+		ts.Require().NoError(ts.Reader.Collect(ctx, &rm))
+		ts.Equal(cached, rm.ScopeMetrics)
+	}
+}
+
+func TestNilMetricFilterPassThrough(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("SDK producer", func(t *testing.T) {
+		for _, produceErr := range []error{nil, assert.AnError} {
+			want := testResourceMetricsA()
+			produce := wrapProduce(func(_ context.Context, rm *metricdata.ResourceMetrics) error {
+				*rm = want
+				return produceErr
+			}, nil)
+
+			var got metricdata.ResourceMetrics
+			err := produce(ctx, &got)
+			assert.Equal(t, want, got)
+			assert.Equal(t, produceErr, err)
+		}
+	})
+
+	t.Run("external producer", func(t *testing.T) {
+		for _, produceErr := range []error{nil, assert.AnError} {
+			want := []metricdata.ScopeMetrics{testScopeMetricsB()}
+			producer := filteringProducer{inner: testExternalProducer{
+				produceFunc: func(context.Context) ([]metricdata.ScopeMetrics, error) {
+					return want, produceErr
+				},
+			}}
+
+			got, err := producer.Produce(ctx)
+			assert.Equal(t, want, got)
+			if assert.Len(t, got, len(want)) {
+				assert.Same(t, &want[0], &got[0])
+			}
+			assert.Equal(t, produceErr, err)
+		}
+	})
+}
+
 func (ts *readerTestSuite) TestNilProducer() {
 	ts.Reader = ts.Factory(WithProducer(nil))
 	ts.Reader.register(testSDKProducer{})
@@ -445,4 +628,11 @@ type noCompareReader struct {
 func TestReadersNotRequiredToBeComparable(t *testing.T) {
 	r := noCompareReader{Reader: NewManualReader()}
 	assert.NotPanics(t, func() { _ = NewMeterProvider(WithReader(r)) })
+}
+
+func TestExperimentalReaderOptionDoesNotPanic(t *testing.T) {
+	opt := experimentalReaderOption{}
+
+	assert.NotPanics(t, func() { _ = NewManualReader(opt) })
+	assert.NotPanics(t, func() { _ = NewPeriodicReader(testExporter{}, opt) })
 }
