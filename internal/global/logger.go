@@ -57,11 +57,11 @@ func (p *loggerProvider) Logger(name string, options ...log.LoggerOption) log.Lo
 func (p *loggerProvider) setDelegate(provider log.LoggerProvider) {
 	p.mu.Lock()
 	p.delegate = provider
-	loggers := p.loggers
+	loggersSnapshot := p.loggers
 	p.loggers = nil // Only set logger delegates once.
 	p.mu.Unlock()
 
-	for _, l := range loggers {
+	for _, l := range loggersSnapshot {
 		l.setDelegate(provider)
 	}
 }
