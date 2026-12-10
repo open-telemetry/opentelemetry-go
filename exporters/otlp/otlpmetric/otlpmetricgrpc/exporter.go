@@ -41,10 +41,9 @@ type Exporter struct {
 	shutdownStarted atomic.Bool
 	shutdownDone    chan struct{}
 
-	// stopCtx is canceled to abort an in-flight export when the context passed
-	// to Shutdown is done before that export completes.
-	stopCtx  context.Context
-	stopFunc context.CancelFunc
+	// stop is closed to abort an in-flight export when the context passed to
+	// Shutdown is done before that export completes.
+	stop chan struct{}
 
 	// Self-observability metrics
 	inst *observ.Instrumentation
@@ -76,12 +75,10 @@ func newExporter(c *client, cfg oconf.Config) (*Exporter, error) {
 		}
 	}
 
-	stopCtx, stopFunc := context.WithCancel(context.Background())
 	return &Exporter{
 		clientSem: make(chan struct{}, 1),
 		client:    c,
-		stopCtx:   stopCtx,
-		stopFunc:  stopFunc,
+		stop:      make(chan struct{}),
 
 		shutdownDone: make(chan struct{}),
 
@@ -120,11 +117,12 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 
 	// Best effort upload of transformable metrics.
 	e.clientSem <- struct{}{}
-	if e.stopCtx.Err() != nil {
-		// Shutdown is done or its context expired and it canceled stopCtx. Report
+	select {
+	case <-e.stop:
+		// Shutdown's context expired and it closed stop. Report
 		// that, not the cancellation Shutdown used to stop an earlier export.
 		upErr = errShutdown
-	} else {
+	default:
 		uploadCtx, release := e.cancelOnStop(ctx)
 		code, upErr = e.client.uploadMetrics(uploadCtx, otlpRm)
 		release()
@@ -141,15 +139,18 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 	return err
 }
 
-// cancelOnStop returns a copy of ctx that is also canceled when stopFunc is
-// called. The returned function releases the associated resources.
-func (e *Exporter) cancelOnStop(ctx context.Context) (context.Context, func()) {
+// cancelOnStop returns a copy of ctx that is also canceled when stop is
+// closed. The returned function releases the associated resources.
+func (e *Exporter) cancelOnStop(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(e.stopCtx, cancel)
-	return ctx, func() {
-		stop()
-		cancel()
-	}
+	go func() {
+		select {
+		case <-e.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 // ForceFlush flushes any metric data held by an exporter.
@@ -198,13 +199,12 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 		}
 	}
 	defer close(e.shutdownDone)
-	// Free stopCtx when no context-triggered cancellation happened.
-	defer e.stopFunc()
 
 	select {
 	case e.clientSem <- struct{}{}:
 	case <-ctx.Done():
-		e.stopFunc()
+		// Only the first Shutdown call gets here, so stop is closed once.
+		close(e.stop)
 		// The client cannot be released until the canceled export returns
 		// and gives up the semaphore.
 		e.clientSem <- struct{}{}
