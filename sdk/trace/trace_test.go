@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -1310,6 +1312,108 @@ func TestRecordErrorAllowsReentrantErrorFormatting(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("RecordError deadlocked while formatting a reentrant error")
 	}
+}
+
+type ptrRecvError struct{ msg string }
+
+func (e *ptrRecvError) Error() string { return e.msg }
+
+type valueRecvError struct{}
+
+func (valueRecvError) Error() string { return "boom" }
+
+type nilSafeError struct{}
+
+func (*nilSafeError) Error() string { return "nil-safe" }
+
+type panicError struct{}
+
+func (panicError) Error() string { panic("boom") }
+
+type nilPanicError struct{}
+
+func (nilPanicError) Error() string { panic(nil) }
+
+func TestRecordErrorTypedNil(t *testing.T) {
+	const pkg = "*trace."
+	testcases := []struct {
+		name string
+		err  error
+		want []attribute.KeyValue
+	}{
+		{
+			name: "pointer receiver Error",
+			err:  (*ptrRecvError)(nil),
+			want: []attribute.KeyValue{semconv.ExceptionType(pkg + "ptrRecvError")},
+		},
+		{
+			name: "value receiver Error",
+			err:  (*valueRecvError)(nil),
+			want: []attribute.KeyValue{semconv.ExceptionType(pkg + "valueRecvError")},
+		},
+		{
+			name: "nil-safe Error",
+			err:  (*nilSafeError)(nil),
+			want: []attribute.KeyValue{
+				semconv.ExceptionType(pkg + "nilSafeError"),
+				semconv.ExceptionMessage("nil-safe"),
+			},
+		},
+		{
+			name: "empty message",
+			err:  &ptrRecvError{},
+			want: []attribute.KeyValue{
+				semconv.ExceptionType(pkg + "ptrRecvError"),
+				semconv.ExceptionMessage(""),
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			te := NewTestExporter()
+			tp := NewTracerProvider(WithSyncer(te), WithResource(resource.Empty()))
+			_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+
+			require.NotPanics(t, func() { span.RecordError(tc.err) })
+			span.End()
+
+			got := te.Spans()
+			require.Len(t, got, 1)
+			require.Len(t, got[0].events, 1)
+			assert.Equal(t, tc.want, got[0].events[0].Attributes)
+		})
+	}
+
+	t.Run("other panics propagate", func(t *testing.T) {
+		tp := NewTracerProvider()
+		_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+		assert.PanicsWithValue(t, "boom", func() { span.RecordError(panicError{}) })
+		assert.PanicsWithValue(t, "boom", func() { span.RecordError(&panicError{}) })
+	})
+}
+
+func TestRecordErrorNilPanicPropagates(t *testing.T) {
+	// With GODEBUG=panicnil=1, recover returns nil for panic(nil), so a
+	// recover-based check cannot tell it apart from a normal return.
+	const env = "OTEL_TEST_RECORD_ERROR_PANICNIL"
+	if os.Getenv(env) != "1" {
+		cmd := exec.CommandContext(
+			t.Context(),
+			os.Args[0],
+			"-test.run=^TestRecordErrorNilPanicPropagates$",
+		)
+		cmd.Env = append(os.Environ(), env+"=1", "GODEBUG=panicnil=1")
+
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "subprocess output:\n%s", output)
+		return
+	}
+
+	tp := NewTracerProvider()
+	_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+	assert.Panics(t, func() { span.RecordError(nilPanicError{}) })
+	assert.Panics(t, func() { span.RecordError(&nilPanicError{}) })
 }
 
 func TestRecordErrorAfterEnd(t *testing.T) {
@@ -3179,13 +3283,16 @@ func TestObservability(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 			prev := otel.GetMeterProvider()
 			t.Cleanup(func() { otel.SetMeterProvider(prev) })
 
+			// Create ManualReader before enabling observability so it does not
+			// record its own collection metrics into mp.
 			r := metric.NewManualReader()
 			mp := metric.NewMeterProvider(metric.WithReader(r))
 			otel.SetMeterProvider(mp)
+
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 
 			scopeMetrics := func() metricdata.ScopeMetrics {
 				var got metricdata.ResourceMetrics
@@ -3206,7 +3313,6 @@ type ctxKeyT string
 var ctxKey = ctxKeyT("testKey")
 
 func TestObservabilityContextPropagation(t *testing.T) {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 	prev := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(prev) })
 
@@ -3244,6 +3350,8 @@ func TestObservabilityContextPropagation(t *testing.T) {
 
 	// At least one reader is required to not get a no-op MeterProvider and
 	// short-circuit any instrumentation measurements.
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(
 		metric.WithExemplarFilter(fltr),
@@ -3251,6 +3359,7 @@ func TestObservabilityContextPropagation(t *testing.T) {
 	)
 	otel.SetMeterProvider(mp)
 
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 	tp := NewTracerProvider()
 
 	wrap := func(parentCtx context.Context, name string, fn func(context.Context)) {
