@@ -240,13 +240,15 @@ func Empty() *Resource {
 }
 
 // Default returns an instance of Resource with a default
-// "service.name" and OpenTelemetrySDK attributes.
+// "service.name", attributes read from environment variables (see
+// [Environment]) and OpenTelemetrySDK attributes.
 func Default() *Resource {
 	return DefaultWithContext(context.Background())
 }
 
 // DefaultWithContext returns an instance of Resource with a default
-// "service.name" and OpenTelemetrySDK attributes.
+// "service.name", attributes read from environment variables (see
+// [Environment]) and OpenTelemetrySDK attributes.
 //
 // If the default resource has already been initialized, the provided ctx
 // is ignored and the cached resource is returned.
