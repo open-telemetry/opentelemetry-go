@@ -308,6 +308,22 @@ func TestNewBatchSpanProcessorInvalidOptions(t *testing.T) {
 			wantTimeout: defaultTimeout,
 		},
 		{
+			name:        "overflowing negative environment delay uses the default",
+			envs:        map[string]string{env.BatchSpanProcessorScheduleDelayKey: "-211750175222111943"},
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name:        "overflowing positive environment delay uses the default",
+			envs:        map[string]string{env.BatchSpanProcessorScheduleDelayKey: "9223372036854775807"},
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
 			name:        "negative queue",
 			options:     []BatchSpanProcessorOption{WithMaxQueueSize(-1)},
 			wantQueue:   DefaultMaxQueueSize,

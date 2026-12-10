@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,10 +97,13 @@ func NewBatchSpanProcessor(exporter SpanExporter, options ...BatchSpanProcessorO
 		maxExportBatchSize = min(DefaultMaxExportBatchSize, maxQueueSize)
 	}
 
-	batchTimeout := time.Duration(env.BatchSpanProcessorScheduleDelay(DefaultScheduleDelay)) * time.Millisecond
-	if batchTimeout <= 0 {
-		batchTimeout = DefaultScheduleDelay * time.Millisecond
+	// Check the raw millisecond value so a huge value cannot overflow when
+	// converted to a duration and end up positive.
+	delayMillis := env.BatchSpanProcessorScheduleDelay(DefaultScheduleDelay)
+	if delayMillis <= 0 || int64(delayMillis) > math.MaxInt64/int64(time.Millisecond) {
+		delayMillis = DefaultScheduleDelay
 	}
+	batchTimeout := time.Duration(delayMillis) * time.Millisecond
 
 	o := BatchSpanProcessorOptions{
 		BatchTimeout:       batchTimeout,
