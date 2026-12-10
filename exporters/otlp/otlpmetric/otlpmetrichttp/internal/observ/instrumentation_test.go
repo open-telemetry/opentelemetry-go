@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	metricpb "go.opentelemetry.io/proto/slim/otlp/metrics/v1"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -138,14 +138,16 @@ func TestNewInstrumentationObservabilityDisabled(t *testing.T) {
 func setup(t *testing.T) (*observ.Instrumentation, func() metricdata.ScopeMetrics) {
 	t.Helper()
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	original := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(original) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	inst, err := observ.NewInstrumentation(ID, Endpoint)
 	require.NoError(t, err)
@@ -429,21 +431,24 @@ func TestBaseAttrsError(t *testing.T) {
 
 		assert.Equal(t, 8, l.level, "expected Debug log level")
 		assert.Equal(t, "failed to parse endpoint", l.msg)
+		assert.Empty(t, l.keysAndValues, "diagnostic must not include the raw "+"endpoint")
 	}
 }
 
 func BenchmarkInstrumentationExportMetrics(b *testing.B) {
 	setup := func(b *testing.B) *observ.Instrumentation {
 		b.Helper()
-		b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 		original := otel.GetMeterProvider()
 		b.Cleanup(func() { otel.SetMeterProvider(original) })
 
+		// Create ManualReader before enabling observability so it does not
+		// record its own collection metrics into mp.
 		r := metric.NewManualReader()
 		mp := metric.NewMeterProvider(metric.WithReader(r))
 		otel.SetMeterProvider(mp)
 
+		b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 		inst, err := observ.NewInstrumentation(ID, Endpoint)
 		if err != nil {
 			b.Fatalf("failed to create instrumentation: %v", err)

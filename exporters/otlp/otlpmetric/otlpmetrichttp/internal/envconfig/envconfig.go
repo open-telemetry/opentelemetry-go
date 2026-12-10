@@ -73,15 +73,30 @@ func WithDuration(n string, fn func(time.Duration)) func(e *EnvOptionsReader) {
 		if v, ok := e.GetEnvValue(n); ok {
 			d, err := strconv.ParseInt(v, 10, 64)
 			if err != nil {
-				global.Error(err, "parse duration", "input", v)
+				global.Error(
+					errors.New("invalid duration: expected integer milliseconds"),
+					"parse duration",
+					"environment variable",
+					keyWithNamespace(e.Namespace, n),
+				)
 				return
 			}
 			if d < 0 {
-				global.Error(errors.New("negative duration"), "parse duration", "input", v)
+				global.Error(
+					errors.New("negative duration"),
+					"parse duration",
+					"environment variable",
+					keyWithNamespace(e.Namespace, n),
+				)
 				return
 			}
 			if d > math.MaxInt64/int64(time.Millisecond) {
-				global.Error(errors.New("duration overflows time.Duration"), "parse duration", "input", v)
+				global.Error(
+					errors.New("duration overflows time.Duration"),
+					"parse duration",
+					"environment variable",
+					keyWithNamespace(e.Namespace, n),
+				)
 				return
 			}
 			fn(time.Duration(d) * time.Millisecond)
@@ -93,7 +108,7 @@ func WithDuration(n string, fn func(time.Duration)) func(e *EnvOptionsReader) {
 func WithHeaders(n string, fn func(map[string]string)) func(e *EnvOptionsReader) {
 	return func(e *EnvOptionsReader) {
 		if v, ok := e.GetEnvValue(n); ok {
-			fn(stringToHeader(v))
+			fn(stringToHeader(v, keyWithNamespace(e.Namespace, n)))
 		}
 	}
 }
@@ -104,7 +119,12 @@ func WithURL(n string, fn func(*url.URL)) func(e *EnvOptionsReader) {
 		if v, ok := e.GetEnvValue(n); ok {
 			u, err := url.Parse(v)
 			if err != nil {
-				global.Error(err, "parse url", "input", v)
+				global.Error(
+					errors.New("invalid URL"),
+					"parse url",
+					"environment variable",
+					keyWithNamespace(e.Namespace, n),
+				)
 				return
 			}
 			fn(u)
@@ -131,12 +151,33 @@ func WithCertPool(n string, fn func(*x509.CertPool)) ConfigFn {
 	}
 }
 
-// WithClientCert returns a ConfigFn that reads the environment variable nc and nk as filepaths to a client certificate and key pair. If they exists, they are parsed as a crypto/tls.Certificate and it is passed to fn.
-func WithClientCert(nc, nk string, fn func(tls.Certificate)) ConfigFn {
+func (e *EnvOptionsReader) firstEnvValue(names []string) (string, bool) {
+	for _, n := range names {
+		if v, ok := e.GetEnvValue(n); ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// WithClientCert returns a ConfigFn that resolves the client certificate and the client key independently of each other: each is read from the first non-empty environment variable in its candidate list, ncs and nks. If both are found, they are parsed as a crypto/tls.Certificate and it is passed to fn. If only one of the two is configured, an error is reported and fn is not called.
+func WithClientCert(ncs, nks []string, fn func(tls.Certificate)) ConfigFn {
 	return func(e *EnvOptionsReader) {
-		vc, okc := e.GetEnvValue(nc)
-		vk, okk := e.GetEnvValue(nk)
+		vc, okc := e.firstEnvValue(ncs)
+		vk, okk := e.firstEnvValue(nks)
+		if !okc && !okk {
+			return
+		}
 		if !okc || !okk {
+			missing := "client key"
+			if !okc {
+				missing = "client certificate"
+			}
+			global.Error(
+				errors.New("incomplete mTLS configuration"),
+				"both a client certificate and a client key are required",
+				"missing", missing,
+			)
 			return
 		}
 		cert, err := e.ReadFile(vc)
@@ -165,14 +206,14 @@ func keyWithNamespace(ns, key string) string {
 	return fmt.Sprintf("%s_%s", ns, key)
 }
 
-func stringToHeader(value string) map[string]string {
+func stringToHeader(value, key string) map[string]string {
 	headersPairs := strings.Split(value, ",")
 	headers := make(map[string]string)
 
-	for _, header := range headersPairs {
+	for i, header := range headersPairs {
 		n, v, found := strings.Cut(header, "=")
 		if !found {
-			global.Error(errors.New("missing '="), "parse headers", "input", header)
+			global.Error(errors.New("missing '="), "parse headers", "environment variable", key, "header entry", i+1)
 			continue
 		}
 
@@ -180,19 +221,32 @@ func stringToHeader(value string) map[string]string {
 
 		// Validate the key.
 		if !isValidHeaderKey(trimmedName) {
-			global.Error(errors.New("invalid header key"), "parse headers", "key", trimmedName)
+			global.Error(
+				errors.New("invalid header key"),
+				"parse headers",
+				"environment variable",
+				key,
+				"header entry",
+				i+1,
+			)
 			continue
 		}
 
-		// Only decode the value.
-		value, err := url.PathUnescape(v)
+		// Trim format whitespace before decoding so encoded whitespace is preserved.
+		value, err := url.PathUnescape(strings.TrimSpace(v))
 		if err != nil {
-			global.Error(err, "escape header value", "value", v)
+			global.Error(
+				errors.New("invalid header value"),
+				"escape header value",
+				"environment variable",
+				key,
+				"header entry",
+				i+1,
+			)
 			continue
 		}
-		trimmedValue := strings.TrimSpace(value)
 
-		headers[trimmedName] = trimmedValue
+		headers[trimmedName] = value
 	}
 
 	return headers

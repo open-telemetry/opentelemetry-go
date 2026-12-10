@@ -16,8 +16,9 @@ import (
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
-	"google.golang.org/grpc"
+	"github.com/stretchr/testify/require"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp/internal/envconfig"
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/sdk/metric"
@@ -424,11 +425,7 @@ func TestConfigs(t *testing.T) {
 		{
 			name: "Test Default Certificate",
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
-				if grpcOption {
-					assert.NotNil(t, c.Metrics.GRPCCredentials)
-				} else {
-					assert.Nil(t, c.Metrics.TLSCfg)
-				}
+				assert.Nil(t, c.Metrics.TLSCfg)
 			},
 		},
 		{
@@ -437,13 +434,8 @@ func TestConfigs(t *testing.T) {
 				WithTLSClientConfig(tlsCert),
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
-				if grpcOption {
-					// TODO: make sure gRPC's credentials actually works
-					assert.NotNil(t, c.Metrics.GRPCCredentials)
-				} else {
-					// nolint:staticcheck // Subjects is deprecated but needed for verification
-					assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
-				}
+				// nolint:staticcheck // Subjects is deprecated but needed for verification
+				assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
 			},
 		},
 		{
@@ -455,12 +447,8 @@ func TestConfigs(t *testing.T) {
 				"cert_path": []byte(WeakCertificate),
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
-				if grpcOption {
-					assert.NotNil(t, c.Metrics.GRPCCredentials)
-				} else {
-					// nolint:staticcheck // Subjects is deprecated but needed for verification
-					assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
-				}
+				// nolint:staticcheck // Subjects is deprecated but needed for verification
+				assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
 			},
 		},
 		{
@@ -474,12 +462,8 @@ func TestConfigs(t *testing.T) {
 				"invalid_cert": []byte("invalid certificate file."),
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
-				if grpcOption {
-					assert.NotNil(t, c.Metrics.GRPCCredentials)
-				} else {
-					// nolint:staticcheck // Subjects is deprecated but needed for verification
-					assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
-				}
+				// nolint:staticcheck // Subjects is deprecated but needed for verification
+				assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
 			},
 		},
 		{
@@ -492,12 +476,8 @@ func TestConfigs(t *testing.T) {
 				"cert_path": []byte(WeakCertificate),
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
-				if grpcOption {
-					assert.NotNil(t, c.Metrics.GRPCCredentials)
-				} else {
-					// nolint:staticcheck // Subjects is deprecated but needed for verification
-					assert.Len(t, c.Metrics.TLSCfg.RootCAs.Subjects(), 1)
-				}
+				// nolint:staticcheck // Subjects is deprecated but needed for verification
+				assert.Len(t, c.Metrics.TLSCfg.RootCAs.Subjects(), 1)
 			},
 		},
 
@@ -782,30 +762,6 @@ func TestConfigs(t *testing.T) {
 				assert.Nil(t, c.Metrics.HTTPClient)
 			},
 		},
-
-		{
-			name: "Test With ServiceConfig, ReconnectionPeriod, And Caller-Supplied DialOption",
-			opts: []GenericOption{
-				newSplitOption(
-					func(cfg Config) Config { return cfg },
-					func(cfg Config) Config {
-						cfg.ServiceConfig = "{}"
-						cfg.ReconnectionPeriod = time.Second
-						cfg.DialOptions = append(cfg.DialOptions, grpc.WithUserAgent("caller-supplied"))
-						return cfg
-					},
-				),
-			},
-			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
-				if !grpcOption {
-					return
-				}
-				baseline := NewGRPCConfig()
-				// ServiceConfig, ReconnectionPeriod, and the caller-supplied DialOption
-				// must each contribute their own entry alongside the internally computed defaults.
-				assert.Len(t, c.DialOptions, len(baseline.DialOptions)+3)
-			},
-		},
 	}
 
 	for _, tt := range tests {
@@ -821,10 +777,6 @@ func TestConfigs(t *testing.T) {
 			// Tests Generic options as HTTP Options
 			cfg := NewHTTPConfig(asHTTPOptions(tt.opts)...)
 			tt.asserts(t, &cfg, false)
-
-			// Tests Generic options as gRPC Options
-			cfg = NewGRPCConfig(asGRPCOptions(tt.opts)...)
-			tt.asserts(t, &cfg, true)
 		})
 	}
 }
@@ -882,14 +834,6 @@ func asHTTPOptions(opts []GenericOption) []HTTPOption {
 	converted := make([]HTTPOption, len(opts))
 	for i, o := range opts {
 		converted[i] = NewHTTPOption(o.ApplyHTTPOption)
-	}
-	return converted
-}
-
-func asGRPCOptions(opts []GenericOption) []GRPCOption {
-	converted := make([]GRPCOption, len(opts))
-	for i, o := range opts {
-		converted[i] = NewGRPCOption(o.ApplyGRPCOption)
 	}
 	return converted
 }
@@ -973,6 +917,33 @@ func TestCleanPath(t *testing.T) {
 	}
 }
 
+func TestWithEndpointURLRedaction(t *testing.T) {
+	const secret = "sentinel-credential"
+	var output string
+	original := global.GetLogger()
+	global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+	t.Cleanup(func() { global.SetLogger(original) })
+	_ = NewHTTPConfig(WithEndpointURL("https://user:" + secret + "@localhost/%XX"))
+	assert.Contains(t, output, "invalid URL")
+	assert.NotContains(t, output, secret)
+}
+
+func TestWithHeadersDropsInvalidKeys(t *testing.T) {
+	const secret = "sentinel-credential"
+	var handled []error
+	original := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+	t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+	opts := []GenericOption{WithHeaders(map[string]string{"valid": "v", secret + " key": "v"})}
+	cfg := NewHTTPConfig(asHTTPOptions(opts)...)
+	assert.Equal(t, map[string]string{"valid": "v"}, cfg.Metrics.Headers)
+
+	require.Len(t, handled, 1)
+	assert.Contains(t, handled[0].Error(), "invalid header key")
+	assert.NotContains(t, handled[0].Error(), secret)
+}
+
 func TestWithEnvCompressionInvalidValue(t *testing.T) {
 	var output strings.Builder
 	origLogger := global.GetLogger()
@@ -989,7 +960,7 @@ func TestWithEnvCompressionInvalidValue(t *testing.T) {
 	reader.Apply(WithEnvCompression("COMPRESSION", func(Compression) { called = true }))
 	assert.False(t, called, "invalid values must not override existing configuration")
 	assert.Contains(t, output.String(), "OTEL_EXPORTER_OTLP_COMPRESSION")
-	assert.Contains(t, output.String(), "BoGuS")
+	assert.NotContains(t, output.String(), "BoGuS")
 	assert.Contains(t, output.String(), "Supported values:")
 	assert.Contains(t, output.String(), "gzip")
 	assert.Contains(t, output.String(), "none")

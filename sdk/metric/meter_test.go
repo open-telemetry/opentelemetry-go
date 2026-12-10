@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +20,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/x"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
@@ -1220,18 +1217,7 @@ func TestGlobalInstRegisterCallback(t *testing.T) {
 	// Run in a subprocess to get fresh global MeterProvider and delegate state.
 	// Restoring the global MeterProvider is not sufficient because
 	// delegateMeterOnce cannot be reset after it has executed.
-	const env = "OTEL_TEST_GLOBAL_INST_REGISTER_CALLBACK"
-
-	if os.Getenv(env) != "1" {
-		cmd := exec.CommandContext(
-			t.Context(),
-			os.Args[0],
-			"-test.run=^TestGlobalInstRegisterCallback$",
-		)
-		cmd.Env = append(os.Environ(), env+"=1")
-
-		output, err := cmd.CombinedOutput()
-		require.NoError(t, err, "subprocess output:\n%s", output)
+	if runInSubprocess(t, "OTEL_TEST_GLOBAL_INST_REGISTER_CALLBACK") {
 		return
 	}
 
@@ -2237,9 +2223,7 @@ func TestMalformedSelectors(t *testing.T) {
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
-			origErrorHandler := global.GetErrorHandler()
-			defer global.SetErrorHandler(origErrorHandler)
-			global.SetErrorHandler(noErrorHandler{t})
+			setErrorHandler(t, noErrorHandler{t})
 
 			defer func() {
 				_ = tt.reader.Shutdown(t.Context())
@@ -2623,7 +2607,8 @@ func TestObservableDropAggregation(t *testing.T) {
 	for _, tt := range testcases {
 		t.Run(tt.name, func(t *testing.T) {
 			var unregLogs []log
-			otel.SetLogger(
+			setLogger(
+				t,
 				funcr.NewJSON(
 					func(obj string) {
 						var entry map[string]any
@@ -2642,7 +2627,6 @@ func TestObservableDropAggregation(t *testing.T) {
 					funcr.Options{Verbosity: 0},
 				),
 			)
-			defer otel.SetLogger(logr.Discard())
 
 			reader := NewManualReader()
 			meter := NewMeterProvider(WithView(tt.views...), WithReader(reader)).Meter("TestObservableDropAggregation")
@@ -2825,6 +2809,13 @@ func TestDuplicateInstrumentCreation(t *testing.T) {
 }
 
 func TestMeterProviderDelegation(t *testing.T) {
+	// Run in a subprocess to get fresh global MeterProvider and delegate state.
+	// Restoring the global MeterProvider is not sufficient because
+	// delegateMeterOnce cannot be reset after it has executed.
+	if runInSubprocess(t, "OTEL_TEST_METER_PROVIDER_DELEGATION") {
+		return
+	}
+
 	meter := otel.Meter("go.opentelemetry.io/otel/metric/internal/global/meter_test")
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { require.NoError(t, err) }))
 	for range 5 {

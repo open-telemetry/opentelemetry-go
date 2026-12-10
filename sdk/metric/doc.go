@@ -20,9 +20,10 @@
 // [go.opentelemetry.io/otel/exporters] for exporters that can be used as
 // or with these Readers.
 //
-// Each Reader, when registered with the MeterProvider, can be augmented with a
-// View. Views allow users that run OpenTelemetry instrumented code to modify
-// the generated data of that instrumentation.
+// Views are configured on the MeterProvider, using the [WithView] option, and
+// apply to the pipelines of all of its Readers. Views allow users that run
+// OpenTelemetry instrumented code to modify the generated data of that
+// instrumentation.
 //
 // Note that attributes filtered out by a View may still appear on Exemplars,
 // because Exemplars are recorded with the dropped measurement attributes
