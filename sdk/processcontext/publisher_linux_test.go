@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -52,12 +53,35 @@ func readPayload(p *publisher) []byte {
 	return out
 }
 
-func TestNewPublisher(t *testing.T) {
+func TestNewPublisherSuccess(t *testing.T) {
 	r := makeResource(t, attribute.String("service.name", "test"))
-	pub, err := NewPublisher(r)
-	require.NoError(t, err)
-	require.NotNil(t, pub)
-	assert.NoError(t, pub.Shutdown(t.Context()))
+	opt := &noopOption{}
+
+	tests := []struct {
+		name  string
+		opts  []Option
+		check func(t *testing.T)
+	}{
+		{name: "no options"},
+		{
+			name: "with option",
+			opts: []Option{opt},
+			check: func(t *testing.T) {
+				assert.True(t, opt.applied, "option must be applied via newConfig")
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pub, err := NewPublisher(r, tt.opts...)
+			require.NoError(t, err)
+			require.NotNil(t, pub)
+			if tt.check != nil {
+				tt.check(t)
+			}
+			assert.NoError(t, pub.Shutdown(t.Context()))
+		})
+	}
 }
 
 func TestPublisherMappingDiscoverable(t *testing.T) {
@@ -291,15 +315,6 @@ type noopOption struct{ applied bool }
 
 func (o *noopOption) apply(_ *config) { o.applied = true }
 
-func TestNewPublisherWithOption(t *testing.T) {
-	r := makeResource(t, attribute.String("k", "v"))
-	opt := &noopOption{}
-	pub, err := NewPublisher(r, opt)
-	require.NoError(t, err)
-	defer pub.Shutdown(t.Context()) //nolint:errcheck
-	assert.True(t, opt.applied, "option must be applied via newConfig")
-}
-
 func TestAllocMappingAnonymousFallback(t *testing.T) {
 	// Simulate a kernel that lacks memfd_create by injecting a failing stub.
 	orig := memfdCreateFunc
@@ -358,27 +373,6 @@ func TestAllocMappingMmapMemfdError(t *testing.T) {
 	_, _, err := allocMapping(pageAlign(1))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "mmap (memfd)")
-}
-
-// TestNewPublisherAllocMappingFails exercises the anonymous-mmap-failure branch
-// in allocMapping and the resulting error return in newPublisher by making both
-// memfd_create and mmap fail.
-func TestNewPublisherAllocMappingFails(t *testing.T) {
-	origMemfd := memfdCreateFunc
-	memfdCreateFunc = func(_ string, _ int) (int, error) { return -1, unix.ENOSYS }
-	origMmap := mmapFunc
-	mmapFunc = func(_ int, _ int64, _, _, _ int) ([]byte, error) {
-		return nil, unix.ENOMEM
-	}
-	defer func() {
-		memfdCreateFunc = origMemfd
-		mmapFunc = origMmap
-	}()
-
-	r := makeResource(t, attribute.String("k", "v"))
-	_, err := NewPublisher(r)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "mmap (anonymous)")
 }
 
 // TestUpdateSpillAllocFails exercises the allocMapping-failure branch in update
@@ -610,6 +604,21 @@ func TestNewPublisherErrors(t *testing.T) {
 			wantErr: "not discoverable",
 		},
 		{
+			name: "memfd_create and mmap fail",
+			res: func(t *testing.T) *resource.Resource {
+				return makeResource(t, attribute.String("k", "v"))
+			},
+			setup: func(t *testing.T) {
+				noMemfd(t)
+				orig := mmapFunc
+				mmapFunc = func(_ int, _ int64, _, _, _ int) ([]byte, error) {
+					return nil, unix.ENOMEM
+				}
+				t.Cleanup(func() { mmapFunc = orig })
+			},
+			wantErr: "mmap (anonymous)",
+		},
+		{
 			name:    "not discoverable with spill",
 			res:     spillResource,
 			setup:   func(t *testing.T) { noMemfd(t); prctlFails(t) },
@@ -684,4 +693,83 @@ func TestPublisherSpillGrowth(t *testing.T) {
 	require.NoError(t, pub.Update(r2))
 	assert.GreaterOrEqual(t, len(pub.impl.payloadMem), len(payload2))
 	assert.Equal(t, payload2, readPayload(pub.impl))
+}
+
+func TestNewPublisherConcurrentSafe(t *testing.T) {
+	r := makeResource(t, attribute.String("k", "v"))
+
+	const goroutines = 16
+	var (
+		wg      sync.WaitGroup
+		start   = make(chan struct{})
+		mu      sync.Mutex
+		winners []*Publisher
+		errs    []error
+	)
+	for range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			pub, err := NewPublisher(r)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, err)
+				return
+			}
+			winners = append(winners, pub)
+		}()
+	}
+	close(start)
+	// The winner stays alive until every attempt has finished, so no
+	// competitor can succeed after a Shutdown frees the slot.
+	wg.Wait()
+
+	require.Len(t, winners, 1)
+	require.Len(t, errs, goroutines-1)
+	for _, err := range errs {
+		assert.ErrorIs(t, err, errAlreadyActive)
+	}
+	assert.NoError(t, winners[0].Shutdown(t.Context()))
+}
+
+func TestPublisherUpdateShutdownConcurrentSafe(t *testing.T) {
+	r := makeResource(t, attribute.String("k", "v"))
+
+	pub, err := NewPublisher(r)
+	require.NoError(t, err)
+
+	const goroutines = 8
+	var (
+		wg    sync.WaitGroup
+		start = make(chan struct{})
+	)
+	for range goroutines {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			// May succeed or fail depending on ordering with Shutdown.
+			_ = pub.Update(r)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			assert.NoError(t, pub.Shutdown(t.Context()))
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	// The slot is free and can be reused.
+	pub2, err := NewPublisher(r)
+	require.NoError(t, err)
+
+	// Repeated shutdown of the old publisher must not release pub2's slot.
+	assert.NoError(t, pub.Shutdown(t.Context()))
+	_, err = NewPublisher(r)
+	require.ErrorIs(t, err, errAlreadyActive)
+
+	assert.NoError(t, pub2.Shutdown(t.Context()))
 }
