@@ -721,14 +721,25 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 	if s == nil {
 		return
 	}
-	if !link.SpanContext.IsValid() && len(link.Attributes) == 0 &&
-		link.SpanContext.TraceState().Len() == 0 {
+	s.addLink(link, nil)
+}
+
+// addLink records link. If arena is non-nil, the retained attributes are
+// copied into its spare capacity instead of a new allocation.
+func (s *recordingSpan) addLink(link trace.Link, arena *[]attribute.KeyValue) {
+	if !isRecordedLink(link) {
 		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.isRecording() {
+		return
+	}
+
+	if s.links.capacity == 0 {
+		// The queue discards every link; only count it.
+		s.links.add(Link{})
 		return
 	}
 
@@ -747,6 +758,19 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 	} else if limit > 0 && len(l.Attributes) > limit {
 		l.DroppedAttributeCount = len(l.Attributes) - limit
 		l.Attributes = l.Attributes[:limit]
+	}
+
+	// Normalization returns the caller's slice unchanged when nothing needs
+	// normalizing. Copy it so later modifications by the caller are not
+	// visible in the span.
+	if len(l.Attributes) > 0 && &l.Attributes[0] == &link.Attributes[0] {
+		if arena != nil && cap(*arena)-len(*arena) >= len(l.Attributes) {
+			start := len(*arena)
+			*arena = append(*arena, l.Attributes...)
+			l.Attributes = (*arena)[start:len(*arena):len(*arena)]
+		} else {
+			l.Attributes = slices.Clone(l.Attributes)
+		}
 	}
 
 	s.links.add(l)
@@ -917,4 +941,64 @@ type Status struct {
 	// Description is a user hint about why that status was set. It is only
 	// applicable when Code is Error.
 	Description string
+}
+
+// isRecordedLink reports whether link is kept rather than discarded as empty.
+func isRecordedLink(link trace.Link) bool {
+	return link.SpanContext.IsValid() || len(link.Attributes) > 0 ||
+		link.SpanContext.TraceState().Len() > 0
+}
+
+// addStartLinks records the links passed to Start. The span is not yet
+// visible to other goroutines, so links the queue would evict are only
+// counted, and the attributes of the others share a single allocation.
+func (s *recordingSpan) addStartLinks(links []trace.Link) {
+	if len(links) == 0 {
+		return
+	}
+
+	recorded := 0
+	for _, l := range links {
+		if isRecordedLink(l) {
+			recorded++
+		}
+	}
+	evicted := 0
+	if c := s.links.capacity; c >= 0 && recorded > c {
+		evicted = recorded - c
+	}
+
+	limit := s.tracer.provider.spanLimits.AttributePerLinkCountLimit
+	var n int
+	skip := evicted
+	for _, l := range links {
+		if !isRecordedLink(l) {
+			continue
+		}
+		if skip > 0 {
+			skip--
+			continue
+		}
+		c := len(l.Attributes)
+		if limit >= 0 && c > limit {
+			c = limit
+		}
+		n += c
+	}
+	var arena []attribute.KeyValue
+	if n > 0 {
+		arena = make([]attribute.KeyValue, 0, n)
+	}
+
+	skip = evicted
+	for _, l := range links {
+		if skip > 0 && isRecordedLink(l) {
+			skip--
+			s.mu.Lock()
+			s.links.add(Link{})
+			s.mu.Unlock()
+			continue
+		}
+		s.addLink(l, &arena)
+	}
 }

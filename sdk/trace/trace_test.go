@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2464,6 +2465,280 @@ func TestSpanAddLink(t *testing.T) {
 			if diff := cmpDiff(got, tc.want); diff != "" {
 				t.Errorf("-got +want %s", diff)
 			}
+		})
+	}
+}
+
+func TestLinkAttributesDoNotAliasCallerSlice(t *testing.T) {
+	dupMap := attribute.Map("m", attribute.String("a", "1"), attribute.String("a", "2"))
+
+	tests := []struct {
+		name  string
+		limit int
+		// attrs are the caller-owned attribute slices, one per start link.
+		attrs [][]attribute.KeyValue
+		// want is the expected number of retained attributes per start link.
+		want []int
+	}{
+		{
+			name:  "unlimited",
+			limit: -1,
+			attrs: [][]attribute.KeyValue{
+				{attribute.String("a", "1"), attribute.String("b", "2")},
+				{attribute.String("c", "3")},
+				{attribute.String("d", "4"), attribute.String("e", "5"), attribute.String("f", "6")},
+			},
+			want: []int{2, 1, 3},
+		},
+		{
+			name:  "limited",
+			limit: 1,
+			attrs: [][]attribute.KeyValue{
+				{attribute.String("a", "1"), attribute.String("b", "2")},
+				{attribute.String("c", "3")},
+				{attribute.String("d", "4"), attribute.String("e", "5")},
+			},
+			want: []int{1, 1, 1},
+		},
+		{
+			name:  "normalized",
+			limit: -1,
+			attrs: [][]attribute.KeyValue{
+				{dupMap, attribute.String("a", "1")},
+				{attribute.String("b", "2")},
+			},
+			want: []int{2, 1},
+		},
+		{
+			name:  "empty links mixed in",
+			limit: -1,
+			attrs: [][]attribute.KeyValue{
+				nil,
+				{attribute.String("a", "1")},
+				{},
+				{attribute.String("b", "2")},
+			},
+			want: []int{0, 1, 0, 1},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sl := NewSpanLimits()
+			sl.AttributePerLinkCountLimit = tc.limit
+			te := NewTestExporter()
+			// WithSpanLimits would replace the negative (unlimited) limit with
+			// the default.
+			tp := NewTracerProvider(WithRawSpanLimits(sl), WithSyncer(te))
+
+			// nil and empty attribute slices are equivalent.
+			equalAttrs := func(want, got []attribute.KeyValue, msgAndArgs ...any) {
+				t.Helper()
+				if len(want) == 0 {
+					assert.Empty(t, got, msgAndArgs...)
+					return
+				}
+				assert.Equal(t, want, got, msgAndArgs...)
+			}
+
+			// retained is what a link must look like given the span limits.
+			retained := func(in []attribute.KeyValue) []attribute.KeyValue {
+				out := slices.Clone(in)
+				if tc.limit >= 0 && len(out) > tc.limit {
+					out = out[:tc.limit]
+				}
+				if len(out) == 0 {
+					return nil
+				}
+				return out
+			}
+
+			links := make([]trace.Link, len(tc.attrs))
+			wantStart := make([][]attribute.KeyValue, len(tc.attrs))
+			for i, a := range tc.attrs {
+				links[i] = trace.Link{SpanContext: sc, Attributes: a}
+				wantStart[i] = retained(a)
+			}
+			addBuf := []attribute.KeyValue{attribute.String("add", "v")}
+			wantAdd := retained(addBuf)
+
+			_, span := tp.Tracer("test").Start(t.Context(), "span", trace.WithLinks(links...))
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: addBuf})
+
+			// The caller reuses its buffers after handing them to the SDK.
+			mutated := attribute.String("k", "MUTATED")
+			for _, a := range tc.attrs {
+				for i := range a {
+					a[i] = mutated
+				}
+			}
+			addBuf[0] = mutated
+			span.End()
+
+			require.Equal(t, 1, te.Len())
+			got := te.Spans()[0].Links()
+			require.Len(t, got, len(tc.attrs)+1)
+
+			for i := range tc.attrs {
+				assert.Len(t, got[i].Attributes, tc.want[i], "link %d", i)
+				assert.NotContains(t, got[i].Attributes, mutated, "link %d", i)
+				if tc.name != "normalized" || i != 0 {
+					// Dedup rewrites map values, so only isolation is checked
+					// for the normalized link.
+					equalAttrs(wantStart[i], got[i].Attributes, "link %d", i)
+				}
+			}
+			equalAttrs(wantAdd, got[len(tc.attrs)].Attributes, "AddLink link")
+
+			// Growing a link's attributes must not overwrite its neighbor.
+			want := make([][]attribute.KeyValue, len(got))
+			grown := slices.Clone(got)
+			for i := range got {
+				want[i] = slices.Clone(got[i].Attributes)
+			}
+			for i := range grown {
+				grown[i].Attributes = append(grown[i].Attributes, attribute.String("x", "y"))
+			}
+			for i := range got {
+				equalAttrs(want[i], got[i].Attributes, "link %d", i)
+			}
+		})
+	}
+}
+
+func TestAddLinkAttributesSnapshotAcrossCalls(t *testing.T) {
+	for _, limit := range []int{1, 3, 128} {
+		t.Run(fmt.Sprintf("LinkCountLimit=%d", limit), func(t *testing.T) {
+			sl := NewSpanLimits()
+			sl.LinkCountLimit = limit
+			sl.AttributePerLinkCountLimit = -1
+			te := NewTestExporter()
+			tp := NewTracerProvider(WithRawSpanLimits(sl), WithSyncer(te))
+			_, span := tp.Tracer("test").Start(t.Context(), "span")
+
+			// Mixed sizes, including one larger than the shared chunk size.
+			sizes := []int{1, 2, 5, 1, 3, 200, 1, 4, 2, 7, 1, 1, 6, 3, 2, 9}
+			want := make([][]attribute.KeyValue, len(sizes))
+			for i, n := range sizes {
+				buf := make([]attribute.KeyValue, n)
+				for j := range buf {
+					buf[j] = attribute.Int(fmt.Sprintf("k%d-%d", i, j), i*1000+j)
+				}
+				want[i] = slices.Clone(buf)
+				span.AddLink(trace.Link{SpanContext: sc, Attributes: buf})
+				// The caller reuses its buffer right away.
+				for j := range buf {
+					buf[j] = attribute.String("k", "MUTATED")
+				}
+			}
+			span.End()
+
+			require.Equal(t, 1, te.Len())
+			got := te.Spans()[0].Links()
+			kept := min(limit, len(sizes))
+			require.Len(t, got, kept)
+			assert.Equal(t, len(sizes)-kept, te.Spans()[0].DroppedLinks())
+
+			// The newest links survive, unmodified.
+			for i, l := range got {
+				assert.Equal(t, want[len(sizes)-kept+i], l.Attributes, "link %d", i)
+			}
+
+			// Growing one link's attributes must not overwrite another's.
+			snapshot := make([][]attribute.KeyValue, len(got))
+			for i, l := range got {
+				snapshot[i] = slices.Clone(l.Attributes)
+			}
+			for _, l := range got {
+				_ = append(l.Attributes, attribute.String("x", "y"))
+			}
+			for i, l := range got {
+				assert.Equal(t, snapshot[i], l.Attributes, "link %d", i)
+			}
+		})
+	}
+}
+
+func TestStartLinksOverLinkCountLimit(t *testing.T) {
+	link := func(key string) trace.Link {
+		return trace.Link{
+			SpanContext: sc,
+			Attributes:  []attribute.KeyValue{attribute.String(key, "v")},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		limit       int
+		links       []trace.Link
+		wantKeys    []string
+		wantDropped int
+	}{
+		{
+			name:        "keeps newest",
+			limit:       2,
+			links:       []trace.Link{link("a"), link("b"), link("c"), link("d")},
+			wantKeys:    []string{"c", "d"},
+			wantDropped: 2,
+		},
+		{
+			name:        "empty links are not counted",
+			limit:       2,
+			links:       []trace.Link{link("a"), {}, link("b"), {}, link("c")},
+			wantKeys:    []string{"b", "c"},
+			wantDropped: 1,
+		},
+		{
+			name:        "under limit",
+			limit:       3,
+			links:       []trace.Link{link("a"), link("b")},
+			wantKeys:    []string{"a", "b"},
+			wantDropped: 0,
+		},
+		{
+			name:        "zero capacity",
+			limit:       0,
+			links:       []trace.Link{link("a"), link("b")},
+			wantKeys:    nil,
+			wantDropped: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sl := NewSpanLimits()
+			sl.LinkCountLimit = tc.limit
+			te := NewTestExporter()
+			tp := NewTracerProvider(WithRawSpanLimits(sl), WithSyncer(te))
+
+			_, span := tp.Tracer("test").Start(t.Context(), "span", trace.WithLinks(tc.links...))
+			// AddLink must honor the same limit.
+			span.AddLink(link("z"))
+			span.End()
+
+			require.Equal(t, 1, te.Len())
+			got := te.Spans()[0]
+
+			wantKeys := tc.wantKeys
+			wantDropped := tc.wantDropped
+			if tc.limit == 0 {
+				wantDropped++
+			} else {
+				// The AddLink link evicts the oldest remaining link when full.
+				if len(wantKeys) == tc.limit {
+					wantKeys = wantKeys[1:]
+					wantDropped++
+				}
+				wantKeys = append(slices.Clone(wantKeys), "z")
+			}
+
+			var gotKeys []string
+			for _, l := range got.Links() {
+				require.Len(t, l.Attributes, 1)
+				gotKeys = append(gotKeys, string(l.Attributes[0].Key))
+			}
+			assert.Equal(t, wantKeys, gotKeys)
+			assert.Equal(t, wantDropped, got.DroppedLinks())
 		})
 	}
 }

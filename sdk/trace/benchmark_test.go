@@ -156,6 +156,56 @@ func BenchmarkSpanSetAttributesOverCapacity(b *testing.B) {
 	}
 }
 
+func BenchmarkSpanAddLink(b *testing.B) {
+	cases := []struct {
+		name      string
+		links     int
+		attrs     int
+		linkLimit int
+	}{
+		{name: "links=1/attrs=1", links: 1, attrs: 1},
+		{name: "links=1/attrs=16", links: 1, attrs: 16},
+		{name: "links=8/attrs=8", links: 8, attrs: 8},
+		{name: "links=128/attrs=8", links: 128, attrs: 8},
+		{name: "links=128/attrs=8/linkLimit=8", links: 128, attrs: 8, linkLimit: 8},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			limits := sdktrace.NewSpanLimits()
+			if tc.linkLimit > 0 {
+				limits.LinkCountLimit = tc.linkLimit
+			}
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSpanLimits(limits))
+			tracer := tp.Tracer("BenchmarkSpanAddLink")
+			ctx := b.Context()
+
+			attrs := make([]attribute.KeyValue, tc.attrs)
+			for i := range attrs {
+				attrs[i] = attribute.Int(fmt.Sprintf("key-%d", i), i)
+			}
+			link := trace.Link{
+				SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+					TraceID: [16]byte{0x01},
+					SpanID:  [8]byte{0x01},
+				}),
+				Attributes: attrs,
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for i := 0; i < b.N; i++ {
+				_, span := tracer.Start(ctx, "/foo")
+				for range tc.links {
+					span.AddLink(link)
+				}
+				span.End()
+			}
+		})
+	}
+}
+
 func BenchmarkStartEndSpan(b *testing.B) {
 	traceBenchmark(b, "Benchmark StartEndSpan", func(b *testing.B, t trace.Tracer) {
 		ctx := b.Context()
