@@ -729,8 +729,36 @@ func TestLoggerProviderReleasesLoggers(t *testing.T) {
 	require.Equal(t, "scope", proc.records[0].InstrumentationScope().Name)
 }
 
+func TestLoggerProviderSweepDoesNotRebuildSmallCacheUnderChurn(t *testing.T) {
+	const liveCount = 21
+	p := NewLoggerProvider()
+	p.loggersMu.Lock()
+	defer p.loggersMu.Unlock()
+
+	live := &logger{provider: p}
+	ptr := weak.Make(live)
+	p.loggers = make(map[instrumentation.Scope]weak.Pointer[logger])
+	for i := range liveCount {
+		p.loggers[instrumentation.Scope{Name: fmt.Sprintf("live-%d", i)}] = ptr
+	}
+	original := p.loggers
+	for cycle := range 3 {
+		for i := range minLoggerCacheSweepInterval {
+			p.loggers[instrumentation.Scope{Name: fmt.Sprintf("transient-%d-%d", cycle, i)}] = weak.Pointer[logger]{}
+		}
+		p.sweepLoggers()
+		require.Len(t, p.loggers, liveCount)
+
+		probe := instrumentation.Scope{Name: fmt.Sprintf("probe-%d", cycle)}
+		original[probe] = weak.Pointer[logger]{}
+		require.Contains(t, p.loggers, probe, "small cache was rebuilt during steady churn")
+		delete(original, probe)
+	}
+	runtime.KeepAlive(live)
+}
+
 func TestLoggerProviderSweepRebuildsBelowQuarterOccupancy(t *testing.T) {
-	const peak = 64
+	const peak = 4*minLoggerCacheSweepInterval + 4
 	p := NewLoggerProvider()
 	p.loggersMu.Lock()
 	defer p.loggersMu.Unlock()
@@ -974,6 +1002,32 @@ func BenchmarkLoggerProviderCachedLogger(b *testing.B) {
 		p.Logger("scope")
 	}
 	runtime.KeepAlive(l)
+}
+
+func BenchmarkLoggerCacheSmallChurn(b *testing.B) {
+	p := NewLoggerProvider()
+	p.loggersMu.Lock()
+	defer p.loggersMu.Unlock()
+
+	live := &logger{provider: p}
+	ptr := weak.Make(live)
+	p.loggers = make(map[instrumentation.Scope]weak.Pointer[logger])
+	for i := range 21 {
+		p.loggers[instrumentation.Scope{Name: fmt.Sprintf("live-%d", i)}] = ptr
+	}
+	var transient [minLoggerCacheSweepInterval]instrumentation.Scope
+	for i := range transient {
+		transient[i].Name = fmt.Sprintf("transient-%d", i)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, scope := range &transient {
+			p.loggers[scope] = weak.Pointer[logger]{}
+		}
+		p.sweepLoggers()
+	}
+	runtime.KeepAlive(live)
 }
 
 type testExperimentalOption struct {

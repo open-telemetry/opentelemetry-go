@@ -194,7 +194,8 @@ func (p *LoggerProvider) sweepLoggers() {
 		}
 	}
 	size := len(p.loggers)
-	if 4*size < p.loggerCachePeakSize {
+	// Avoid repeatedly shrinking and regrowing small caches under steady churn.
+	if 4*max(minLoggerCacheSweepInterval, size) < p.loggerCachePeakSize {
 		// Rebuild below 25% occupancy to release the backing storage.
 		loggers := make(map[instrumentation.Scope]weak.Pointer[logger], size)
 		maps.Copy(loggers, p.loggers)
