@@ -1,0 +1,1258 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package aggregate
+
+import (
+	"context"
+	"math"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/internal/x"
+	"go.opentelemetry.io/otel/sdk/metric/exemplar"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
+	"go.opentelemetry.io/otel/trace"
+)
+
+func TestBoundHistogramEntryDeltaSmallerThanCumulative(t *testing.T) {
+	assertSmaller := func(t *testing.T, deltaSize, cumSize, deltaValSize uintptr) {
+		t.Helper()
+		assert.Less(t, deltaSize, cumSize)
+		assert.Less(t, deltaSize-deltaValSize, unsafe.Sizeof(sync.Once{}))
+	}
+
+	t.Run("Int64", func(t *testing.T) {
+		var d boundEntry[histogramPoint[int64]]
+		var c boundEntry[boundCumulativeHistogramPoint[int64]]
+		assertSmaller(t, unsafe.Sizeof(d), unsafe.Sizeof(c), unsafe.Sizeof(d.val))
+	})
+	t.Run("Float64", func(t *testing.T) {
+		var d boundEntry[histogramPoint[float64]]
+		var c boundEntry[boundCumulativeHistogramPoint[float64]]
+		assertSmaller(t, unsafe.Sizeof(d), unsafe.Sizeof(c), unsafe.Sizeof(d.val))
+	})
+}
+
+type boundHistMode struct {
+	name     string
+	noMinMax bool
+	noSum    bool
+}
+
+func TestBoundExplicitBucketHistogram(t *testing.T) {
+	c := new(clock)
+	t.Cleanup(c.Register())
+
+	modes := []boundHistMode{
+		{name: "MinMax/Sum", noMinMax: false, noSum: false},
+		{name: "MinMax/NoSum", noMinMax: false, noSum: true},
+		{name: "NoMinMax/Sum", noMinMax: true, noSum: false},
+		{name: "NoMinMax/NoSum", noMinMax: true, noSum: true},
+	}
+
+	for _, m := range modes {
+		t.Run("Int64/Delta/"+m.name, func(t *testing.T) {
+			c.Reset()
+			testBoundDeltaHist[int64](m)(t)
+		})
+		t.Run("Float64/Delta/"+m.name, func(t *testing.T) {
+			c.Reset()
+			testBoundDeltaHist[float64](m)(t)
+		})
+		for _, perSeries := range []bool{false, true} {
+			suffix := ""
+			if perSeries {
+				suffix = "/PerSeriesStartTimeEnabled"
+			}
+			t.Run("Int64/Cumulative/"+m.name+suffix, func(t *testing.T) {
+				t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", strconv.FormatBool(perSeries))
+				assert.Equal(t, perSeries, x.PerSeriesStartTimestamps.Enabled())
+				c.Reset()
+				testBoundCumulativeHist[int64](m)(t)
+			})
+			t.Run("Float64/Cumulative/"+m.name+suffix, func(t *testing.T) {
+				t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", strconv.FormatBool(perSeries))
+				assert.Equal(t, perSeries, x.PerSeriesStartTimestamps.Enabled())
+				c.Reset()
+				testBoundCumulativeHist[float64](m)(t)
+			})
+		}
+	}
+}
+
+func makeBoundHistPoint[N int64 | float64](
+	a attribute.Set,
+	bucketCounts []uint64,
+	minVal, maxVal, sumVal N,
+	m boundHistMode,
+	start, ts time.Time,
+) metricdata.HistogramDataPoint[N] {
+	var count uint64
+	for _, c := range bucketCounts {
+		count += c
+	}
+	dp := metricdata.HistogramDataPoint[N]{
+		Attributes:   a,
+		StartTime:    start,
+		Time:         ts,
+		Count:        count,
+		Bounds:       bounds,
+		BucketCounts: bucketCounts,
+	}
+	if !m.noSum {
+		dp.Sum = sumVal
+	}
+	if !m.noMinMax {
+		dp.Min = metricdata.NewExtrema(minVal)
+		dp.Max = metricdata.NewExtrema(maxVal)
+	}
+	return dp
+}
+
+func testBoundDeltaHist[N int64 | float64](m boundHistMode) func(t *testing.T) {
+	return func(t *testing.T) {
+		ctx := t.Context()
+		agg := Builder[N]{
+			Temporality:      metricdata.DeltaTemporality,
+			Filter:           attrFltr,
+			AggregationLimit: 3,
+		}.BoundExplicitBucketHistogram(bounds, m.noMinMax, m.noSum)
+		in, out, bind := agg.Measure, agg.ComputeAggregation, agg.Bind
+
+		boundAlice := bind(alice)
+		boundBob := bind(bob)
+
+		got := new(metricdata.Aggregation)
+
+		// Step 0: Idle bound handles before any measurements do not report.
+		assert.Equal(t, 0, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.DeltaTemporality,
+			DataPoints:  []metricdata.HistogramDataPoint[N]{},
+		}, *got)
+
+		// Step 1: Bound measurements + mixed unbound measurement on alice across buckets.
+		// bounds = {1, 5} -> buckets: (-inf, 1], (1, 5], (5, +inf)
+		boundAlice(ctx, 2)
+		boundBob(ctx, 10)
+		in(ctx, 6, alice)
+		boundAlice(ctx, 1)
+		boundBob(ctx, 10)
+
+		assert.Equal(t, 2, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.DeltaTemporality,
+			DataPoints: []metricdata.HistogramDataPoint[N]{
+				makeBoundHistPoint[N](fltrAlice, []uint64{1, 1, 1}, 1, 6, 9, m, y2kPlus(1), y2kPlus(2)),
+				makeBoundHistPoint[N](fltrBob, []uint64{0, 0, 2}, 10, 10, 20, m, y2kPlus(1), y2kPlus(2)),
+			},
+		}, *got)
+
+		// Step 2: Explicit zero measurement reports and min/max/counts reset from Step 1.
+		boundAlice(ctx, 0)
+		boundBob(ctx, 3)
+
+		assert.Equal(t, 2, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.DeltaTemporality,
+			DataPoints: []metricdata.HistogramDataPoint[N]{
+				makeBoundHistPoint[N](fltrAlice, []uint64{1, 0, 0}, 0, 0, 0, m, y2kPlus(2), y2kPlus(3)),
+				makeBoundHistPoint[N](fltrBob, []uint64{0, 1, 0}, 3, 3, 3, m, y2kPlus(2), y2kPlus(3)),
+			},
+		}, *got)
+
+		// Step 3: Idle cycle resets and reports 0 data points.
+		assert.Equal(t, 0, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.DeltaTemporality,
+			DataPoints:  []metricdata.HistogramDataPoint[N]{},
+		}, *got)
+
+		// Step 4: Cardinality limit enforcement across bound and unbound measurements.
+		// alice and bob already hold the 2 concrete slots; carol (bound) and dave (unbound) overflow.
+		boundCarol := bind(carol)
+		boundAlice(ctx, 1)
+		boundBob(ctx, 2)
+		boundCarol(ctx, 1)
+		in(ctx, 10, dave)
+
+		assert.Equal(t, 3, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.DeltaTemporality,
+			DataPoints: []metricdata.HistogramDataPoint[N]{
+				makeBoundHistPoint[N](fltrAlice, []uint64{1, 0, 0}, 1, 1, 1, m, y2kPlus(4), y2kPlus(5)),
+				makeBoundHistPoint[N](fltrBob, []uint64{0, 1, 0}, 2, 2, 2, m, y2kPlus(4), y2kPlus(5)),
+				makeBoundHistPoint[N](overflowSet, []uint64{1, 0, 1}, 1, 10, 11, m, y2kPlus(4), y2kPlus(5)),
+			},
+		}, *got)
+	}
+}
+
+func testBoundCumulativeHist[N int64 | float64](m boundHistMode) func(t *testing.T) {
+	return func(t *testing.T) {
+		ctx := t.Context()
+		agg := Builder[N]{
+			Temporality:      metricdata.CumulativeTemporality,
+			Filter:           attrFltr,
+			AggregationLimit: 3,
+		}.BoundExplicitBucketHistogram(bounds, m.noMinMax, m.noSum)
+		in, out, bind := agg.Measure, agg.ComputeAggregation, agg.Bind
+
+		boundAlice := bind(alice)
+		boundBob := bind(bob)
+
+		aliceStartTime := y2kPlus(0)
+		bobStartTime := y2kPlus(0)
+		overflowStartTime := y2kPlus(0)
+		if x.PerSeriesStartTimestamps.Enabled() {
+			aliceStartTime = y2kPlus(2)
+			bobStartTime = y2kPlus(3)
+			overflowStartTime = y2kPlus(7)
+		}
+
+		got := new(metricdata.Aggregation)
+
+		// Step 0: Idle bound handles before any measurements do not report.
+		assert.Equal(t, 0, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.CumulativeTemporality,
+			DataPoints:  []metricdata.HistogramDataPoint[N]{},
+		}, *got)
+
+		// Step 1: Bound + unbound measurements accumulate into the same series.
+		boundAlice(ctx, 2)
+		boundBob(ctx, 10)
+		in(ctx, 6, alice)
+		boundBob(ctx, 10)
+
+		assert.Equal(t, 2, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.CumulativeTemporality,
+			DataPoints: []metricdata.HistogramDataPoint[N]{
+				makeBoundHistPoint[N](fltrAlice, []uint64{0, 1, 1}, 2, 6, 8, m, aliceStartTime, y2kPlus(4)),
+				makeBoundHistPoint[N](fltrBob, []uint64{0, 0, 2}, 10, 10, 20, m, bobStartTime, y2kPlus(4)),
+			},
+		}, *got)
+
+		// Step 2: Subsequent measurements accumulate and monotonically widen min/max.
+		boundAlice(ctx, 1)
+		boundBob(ctx, 3)
+
+		assert.Equal(t, 2, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.CumulativeTemporality,
+			DataPoints: []metricdata.HistogramDataPoint[N]{
+				makeBoundHistPoint[N](fltrAlice, []uint64{1, 1, 1}, 1, 6, 9, m, aliceStartTime, y2kPlus(5)),
+				makeBoundHistPoint[N](fltrBob, []uint64{0, 1, 2}, 3, 10, 23, m, bobStartTime, y2kPlus(5)),
+			},
+		}, *got)
+
+		// Step 3: Idle cumulative cycle still reports accumulated data points.
+		assert.Equal(t, 2, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.CumulativeTemporality,
+			DataPoints: []metricdata.HistogramDataPoint[N]{
+				makeBoundHistPoint[N](fltrAlice, []uint64{1, 1, 1}, 1, 6, 9, m, aliceStartTime, y2kPlus(6)),
+				makeBoundHistPoint[N](fltrBob, []uint64{0, 1, 2}, 3, 10, 23, m, bobStartTime, y2kPlus(6)),
+			},
+		}, *got)
+
+		// Step 4: Exceed cardinality limit via bound + unbound measurements.
+		boundCarol := bind(carol)
+		boundCarol(ctx, 1)
+		in(ctx, 10, dave)
+
+		assert.Equal(t, 3, out(got))
+		metricdatatest.AssertAggregationsEqual(t, metricdata.Histogram[N]{
+			Temporality: metricdata.CumulativeTemporality,
+			DataPoints: []metricdata.HistogramDataPoint[N]{
+				makeBoundHistPoint[N](fltrAlice, []uint64{1, 1, 1}, 1, 6, 9, m, aliceStartTime, y2kPlus(8)),
+				makeBoundHistPoint[N](fltrBob, []uint64{0, 1, 2}, 3, 10, 23, m, bobStartTime, y2kPlus(8)),
+				makeBoundHistPoint[N](overflowSet, []uint64{1, 0, 1}, 1, 10, 11, m, overflowStartTime, y2kPlus(8)),
+			},
+		}, *got)
+	}
+}
+
+func TestBoundExplicitBucketHistogramDefaultTemporality(t *testing.T) {
+	agg := Builder[int64]{}.BoundExplicitBucketHistogram(bounds, false, false)
+	bm := agg.Bind(alice)
+	bm(t.Context(), 3)
+
+	var dest metricdata.Aggregation
+	require.Equal(t, 1, agg.ComputeAggregation(&dest))
+	h, ok := dest.(metricdata.Histogram[int64])
+	require.True(t, ok)
+	assert.Equal(t, metricdata.CumulativeTemporality, h.Temporality)
+}
+
+func TestBoundExplicitBucketHistogramUnboundToBoundPromotion(t *testing.T) {
+	fltrCarol := attribute.NewSet(userCarol)
+
+	for _, temp := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		t.Run(temp.String(), func(t *testing.T) {
+			ctx := t.Context()
+			agg := Builder[int64]{
+				Temporality:      temp,
+				Filter:           attrFltr,
+				AggregationLimit: 3, // 2 concrete + 1 overflow
+			}.BoundExplicitBucketHistogram(bounds, false, false)
+
+			// Record unbound alice and bob first, then promote alice to bound.
+			agg.Measure(ctx, 2, alice)
+			agg.Measure(ctx, 4, bob)
+			bmAlice := agg.Bind(alice)
+			bmAlice(ctx, 10)
+
+			var dest metricdata.Aggregation
+			require.Equal(t, 2, agg.ComputeAggregation(&dest))
+			h := dest.(metricdata.Histogram[int64])
+			require.Len(t, h.DataPoints, 2)
+
+			byAttr := make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+			for _, dp := range h.DataPoints {
+				byAttr[dp.Attributes] = dp
+			}
+			aliceDP := byAttr[fltrAlice]
+			assert.Equal(t, uint64(2), aliceDP.Count)
+			assert.Equal(t, int64(12), aliceDP.Sum)
+			assert.Equal(t, []uint64{0, 1, 1}, aliceDP.BucketCounts)
+			minV, ok := aliceDP.Min.Value()
+			require.True(t, ok)
+			assert.Equal(t, int64(2), minV)
+			maxV, ok := aliceDP.Max.Value()
+			require.True(t, ok)
+			assert.Equal(t, int64(10), maxV)
+
+			if temp == metricdata.DeltaTemporality {
+				// Next cycle: unbound bob was evicted so carol takes the 2nd concrete slot,
+				// while promoted alice stays pinned (idle -> not emitted, still holds slot 1).
+				agg.Measure(ctx, 1, carol)
+				agg.Measure(ctx, 1, dave) // overflows because alice (pinned) + carol fill both concrete slots
+				require.Equal(t, 2, agg.ComputeAggregation(&dest))
+				h = dest.(metricdata.Histogram[int64])
+				attrs := []attribute.Set{h.DataPoints[0].Attributes, h.DataPoints[1].Attributes}
+				assert.ElementsMatch(t, []attribute.Set{fltrCarol, overflowSet}, attrs)
+			}
+		})
+	}
+}
+
+func TestBoundExplicitBucketHistogramBoundsImmutabilityAndEdgeCases(t *testing.T) {
+	for _, temp := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		t.Run(temp.String()+"/SortedAndImmutable", func(t *testing.T) {
+			inBounds := []float64{5, 1, 10}
+			origInBounds := []float64{5, 1, 10}
+			wantBounds := []float64{1, 5, 10}
+
+			agg := Builder[int64]{
+				Temporality: temp,
+			}.BoundExplicitBucketHistogram(inBounds, false, false)
+
+			// Caller slice must not be mutated in place.
+			assert.Equal(t, origInBounds, inBounds)
+
+			// Mutating caller slice must not affect internal boundaries.
+			inBounds[0] = 999
+			bm := agg.Bind(alice)
+			bm(t.Context(), 5)
+
+			var dest metricdata.Aggregation
+			require.Equal(t, 1, agg.ComputeAggregation(&dest))
+			h := dest.(metricdata.Histogram[int64])
+			require.Len(t, h.DataPoints, 1)
+			assert.Equal(t, wantBounds, h.DataPoints[0].Bounds)
+			assert.Equal(t, []uint64{0, 1, 0, 0}, h.DataPoints[0].BucketCounts)
+
+			// Mutating returned Bounds and BucketCounts must not affect internal state.
+			h.DataPoints[0].Bounds[0] = -100
+			h.DataPoints[0].BucketCounts[0] = 777
+
+			bm(t.Context(), 1)
+			var dest2 metricdata.Aggregation
+			require.Equal(t, 1, agg.ComputeAggregation(&dest2))
+			h2 := dest2.(metricdata.Histogram[int64])
+			require.Len(t, h2.DataPoints, 1)
+			assert.Equal(t, wantBounds, h2.DataPoints[0].Bounds)
+			if temp == metricdata.DeltaTemporality {
+				assert.Equal(t, []uint64{1, 0, 0, 0}, h2.DataPoints[0].BucketCounts)
+			} else {
+				assert.Equal(t, []uint64{1, 1, 0, 0}, h2.DataPoints[0].BucketCounts)
+			}
+		})
+
+		for _, tc := range []struct {
+			name   string
+			bounds []float64
+		}{
+			{name: "NilBounds", bounds: nil},
+			{name: "EmptyBounds", bounds: []float64{}},
+		} {
+			t.Run(temp.String()+"/"+tc.name, func(t *testing.T) {
+				agg := Builder[float64]{
+					Temporality: temp,
+				}.BoundExplicitBucketHistogram(tc.bounds, false, false)
+				bm := agg.Bind(alice)
+				bm(t.Context(), -5.5)
+				bm(t.Context(), 0)
+				bm(t.Context(), 42.5)
+
+				var dest metricdata.Aggregation
+				require.Equal(t, 1, agg.ComputeAggregation(&dest))
+				h := dest.(metricdata.Histogram[float64])
+				require.Len(t, h.DataPoints, 1)
+				assert.Equal(t, tc.bounds, h.DataPoints[0].Bounds)
+				assert.Equal(t, uint64(3), h.DataPoints[0].Count)
+				assert.Equal(t, []uint64{3}, h.DataPoints[0].BucketCounts)
+				assert.InDelta(t, 37.0, h.DataPoints[0].Sum, 1e-9)
+			})
+		}
+	}
+}
+
+func TestBoundExplicitBucketHistogramSpecialValuesParity(t *testing.T) {
+	assertHistPointParity := func(
+		t *testing.T,
+		want, got metricdata.HistogramDataPoint[float64],
+	) {
+		t.Helper()
+		assert.Equal(t, want.Attributes, got.Attributes)
+		assert.Equal(t, want.Count, got.Count)
+		assert.Equal(t, want.Bounds, got.Bounds)
+		assert.Equal(t, want.BucketCounts, got.BucketCounts)
+		if math.IsNaN(want.Sum) {
+			assert.True(t, math.IsNaN(got.Sum), "expected NaN Sum, got %v", got.Sum)
+		} else {
+			assert.Equal(t, want.Sum, got.Sum)
+		}
+		wantMin, wantMinOK := want.Min.Value()
+		gotMin, gotMinOK := got.Min.Value()
+		assert.Equal(t, wantMinOK, gotMinOK)
+		if wantMinOK {
+			if math.IsNaN(wantMin) {
+				assert.True(t, math.IsNaN(gotMin), "expected NaN Min, got %v", gotMin)
+			} else {
+				assert.Equal(t, wantMin, gotMin)
+			}
+		}
+		wantMax, wantMaxOK := want.Max.Value()
+		gotMax, gotMaxOK := got.Max.Value()
+		assert.Equal(t, wantMaxOK, gotMaxOK)
+		if wantMaxOK {
+			if math.IsNaN(wantMax) {
+				assert.True(t, math.IsNaN(gotMax), "expected NaN Max, got %v", gotMax)
+			} else {
+				assert.Equal(t, wantMax, gotMax)
+			}
+		}
+	}
+
+	sequences := []struct {
+		name string
+		vals []float64
+	}{
+		{name: "NegativeAndZero", vals: []float64{-10.5, 0.0, 1.0, 5.0, 5.5}},
+		{name: "NaNFirst", vals: []float64{math.NaN(), 2.0}},
+		{name: "NaNAfterFinite", vals: []float64{2.0, math.NaN(), 4.0}},
+		{name: "Infinities", vals: []float64{math.Inf(-1), 3.0, math.Inf(1)}},
+	}
+
+	for _, temp := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		for _, seq := range sequences {
+			t.Run(temp.String()+"/"+seq.name, func(t *testing.T) {
+				ctx := t.Context()
+				b := Builder[float64]{Temporality: temp}
+				refIn, refOut := b.ExplicitBucketHistogram(bounds, false, false)
+				boundAgg := b.BoundExplicitBucketHistogram(bounds, false, false)
+				bm := boundAgg.Bind(alice)
+
+				for _, v := range seq.vals {
+					refIn(ctx, v, alice)
+					bm(ctx, v)
+				}
+
+				var wantAgg, gotAgg metricdata.Aggregation
+				require.Equal(t, 1, refOut(&wantAgg))
+				require.Equal(t, 1, boundAgg.ComputeAggregation(&gotAgg))
+				wantDP := wantAgg.(metricdata.Histogram[float64]).DataPoints[0]
+				gotDP := gotAgg.(metricdata.Histogram[float64]).DataPoints[0]
+				assertHistPointParity(t, wantDP, gotDP)
+			})
+		}
+	}
+}
+
+func TestBoundExplicitBucketHistogramDatapointReuseNoStaleValues(t *testing.T) {
+	for _, temp := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		t.Run(temp.String(), func(t *testing.T) {
+			ctx := t.Context()
+			// 1. Collect with sum, min/max, and exemplars enabled.
+			agg1 := Builder[int64]{
+				Temporality: temp,
+				ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+					return NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					)
+				},
+			}.BoundExplicitBucketHistogram([]float64{1, 5}, false, false)
+			bm1 := agg1.Bind(alice)
+			bm1(ctx, 5)
+
+			dest := new(metricdata.Aggregation)
+			require.Equal(t, 1, agg1.ComputeAggregation(dest))
+			h := (*dest).(metricdata.Histogram[int64])
+			require.Len(t, h.DataPoints, 1)
+			require.Equal(t, int64(5), h.DataPoints[0].Sum)
+			_, defined := h.DataPoints[0].Min.Value()
+			require.True(t, defined)
+			require.Len(t, h.DataPoints[0].Exemplars, 1)
+
+			// 2. Reuse dest for a histogram with noMinMax=true, noSum=true, different
+			// bounds, and DropReservoir. No stale values may leak.
+			agg2 := Builder[int64]{
+				Temporality: temp,
+			}.BoundExplicitBucketHistogram([]float64{10}, true, true)
+			bm2 := agg2.Bind(bob)
+			bm2(ctx, 7)
+
+			require.Equal(t, 1, agg2.ComputeAggregation(dest))
+			h = (*dest).(metricdata.Histogram[int64])
+			require.Len(t, h.DataPoints, 1)
+			assert.Equal(t, bob, h.DataPoints[0].Attributes)
+			assert.Equal(t, []float64{10}, h.DataPoints[0].Bounds)
+			assert.Equal(t, []uint64{1, 0}, h.DataPoints[0].BucketCounts)
+			assert.Equal(t, int64(0), h.DataPoints[0].Sum, "stale Sum leaked")
+			_, defined = h.DataPoints[0].Min.Value()
+			assert.False(t, defined, "stale Min leaked")
+			_, defined = h.DataPoints[0].Max.Value()
+			assert.False(t, defined, "stale Max leaked")
+			assert.Empty(t, h.DataPoints[0].Exemplars, "stale Exemplars leaked")
+		})
+	}
+}
+
+func TestBoundExplicitBucketHistogramExemplarDroppedAttributes(t *testing.T) {
+	for _, temp := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		t.Run(temp.String(), func(t *testing.T) {
+			agg := Builder[int64]{
+				Temporality: temp,
+				Filter:      attrFltr,
+				ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+					return NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewHistogramReservoir(bounds),
+					)
+				},
+			}.BoundExplicitBucketHistogram(bounds, false, false)
+
+			// alice has userAlice (kept) and adminTrue (dropped by attrFltr).
+			bm := agg.Bind(alice)
+			bm(t.Context(), 3)
+			// Also test unbound measure with exemplars on bob.
+			agg.Measure(t.Context(), 10, bob)
+
+			var dest metricdata.Aggregation
+			require.Equal(t, 2, agg.ComputeAggregation(&dest))
+			h, ok := dest.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			require.Len(t, h.DataPoints, 2)
+
+			byAttr := make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+			for _, dp := range h.DataPoints {
+				byAttr[dp.Attributes] = dp
+			}
+			aliceDP := byAttr[fltrAlice]
+			assert.Equal(t, int64(3), aliceDP.Sum)
+			require.Len(t, aliceDP.Exemplars, 1)
+			assert.Equal(t, int64(3), aliceDP.Exemplars[0].Value)
+			assert.Equal(t, []attribute.KeyValue{adminTrue}, aliceDP.Exemplars[0].FilteredAttributes)
+
+			bobDP := byAttr[fltrBob]
+			assert.Equal(t, int64(10), bobDP.Sum)
+			require.Len(t, bobDP.Exemplars, 1)
+			assert.Equal(t, int64(10), bobDP.Exemplars[0].Value)
+			assert.Equal(t, []attribute.KeyValue{adminFalse}, bobDP.Exemplars[0].FilteredAttributes)
+		})
+	}
+}
+
+func TestBoundDeltaHistogramStaleExemplarsFiltered(t *testing.T) {
+	c := new(clock)
+	t.Cleanup(c.Register())
+
+	t.Run("Int64", func(t *testing.T) {
+		c.Reset()
+		testBoundDeltaHistogramStaleExemplarsFiltered[int64](t)
+	})
+	t.Run("Float64", func(t *testing.T) {
+		c.Reset()
+		testBoundDeltaHistogramStaleExemplarsFiltered[float64](t)
+	})
+}
+
+func testBoundDeltaHistogramStaleExemplarsFiltered[N int64 | float64](t *testing.T) {
+	agg := Builder[N]{
+		Temporality: metricdata.DeltaTemporality,
+		Filter:      attrFltr,
+		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[N] {
+			return &clockFilteredReservoir[N]{
+				filter:    exemplar.TraceBasedFilter,
+				reservoir: exemplar.NewFixedSizeReservoir(1),
+			}
+		},
+	}.BoundExplicitBucketHistogram(bounds, false, false)
+
+	bm := agg.Bind(alice)
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x01, 0x02, 0x03, 0x04},
+		SpanID:     trace.SpanID{0x05, 0x06, 0x07, 0x08},
+		TraceFlags: trace.FlagsSampled,
+	})
+	sampledCtx := trace.ContextWithSpanContext(t.Context(), sc)
+
+	collectPoint := func() metricdata.HistogramDataPoint[N] {
+		t.Helper()
+		var dest metricdata.Aggregation
+		require.Equal(t, 1, agg.ComputeAggregation(&dest))
+		h, ok := dest.(metricdata.Histogram[N])
+		require.True(t, ok)
+		require.Len(t, h.DataPoints, 1)
+		return h.DataPoints[0]
+	}
+
+	// Cycle 1 (buffer 0): sampled measurement produces an exemplar.
+	bm(sampledCtx, 1)
+	dp := collectPoint()
+	assert.Equal(t, N(1), dp.Sum)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, N(1), dp.Exemplars[0].Value)
+	assert.False(t, dp.Exemplars[0].Time.Before(dp.StartTime))
+
+	// Cycle 2 (buffer 1): sampled measurement produces an exemplar.
+	bm(sampledCtx, 2)
+	dp = collectPoint()
+	assert.Equal(t, N(2), dp.Sum)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, N(2), dp.Exemplars[0].Value)
+	assert.False(t, dp.Exemplars[0].Time.Before(dp.StartTime))
+
+	// Cycle 3 (buffer 0 reused): unsampled measurement must not leak cycle 1's exemplar.
+	bm(t.Context(), 3)
+	dp = collectPoint()
+	assert.Equal(t, N(3), dp.Sum)
+	assert.Empty(t, dp.Exemplars)
+
+	// Cycle 4 (buffer 1 reused): unsampled measurement must not leak cycle 2's exemplar.
+	bm(t.Context(), 4)
+	dp = collectPoint()
+	assert.Equal(t, N(4), dp.Sum)
+	assert.Empty(t, dp.Exemplars)
+
+	// Cycle 5 (buffer 0 reused): new sampled measurement produces a fresh exemplar.
+	bm(sampledCtx, 5)
+	dp = collectPoint()
+	assert.Equal(t, N(5), dp.Sum)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, N(5), dp.Exemplars[0].Value)
+	assert.False(t, dp.Exemplars[0].Time.Before(dp.StartTime))
+}
+
+func TestBoundHistogramOfferPanicDoesNotHangCollect(t *testing.T) {
+	collectWithTimeout := func(t *testing.T, out ComputeAggregation) metricdata.Histogram[int64] {
+		t.Helper()
+		done := make(chan int, 1)
+		var dest metricdata.Aggregation
+		go func() {
+			done <- out(&dest)
+		}()
+		select {
+		case n := <-done:
+			require.Equal(t, 1, n)
+			h, ok := dest.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			require.Len(t, h.DataPoints, 1)
+			return h
+		case <-time.After(5 * time.Second):
+			t.Fatal("ComputeAggregation hung after panic in Offer")
+			return metricdata.Histogram[int64]{}
+		}
+	}
+
+	for _, temp := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		t.Run(temp.String()+"/BoundAndUnboundSubsequentCycles", func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				setup func(agg BoundExplicitBucketHistogram[int64]) func(ctx context.Context, v int64)
+			}{
+				{
+					name: "Bound",
+					setup: func(agg BoundExplicitBucketHistogram[int64]) func(ctx context.Context, v int64) {
+						return agg.Bind(alice)
+					},
+				},
+				{
+					name: "Unbound",
+					setup: func(agg BoundExplicitBucketHistogram[int64]) func(ctx context.Context, v int64) {
+						return func(ctx context.Context, v int64) {
+							agg.Measure(ctx, v, alice)
+						}
+					},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var shouldPanic atomic.Bool
+					shouldPanic.Store(true)
+					panicFilter := func(context.Context) bool {
+						if shouldPanic.Load() {
+							panic("offer panic")
+						}
+						return false
+					}
+					agg := Builder[int64]{
+						Temporality: temp,
+						Filter:      attrFltr,
+						ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+							return NewFilteredExemplarReservoir[int64](
+								panicFilter,
+								exemplar.NewFixedSizeReservoir(1),
+							)
+						},
+					}.BoundExplicitBucketHistogram(bounds, false, false)
+
+					record := tc.setup(agg)
+					assert.PanicsWithValue(t, "offer panic", func() {
+						record(t.Context(), 5)
+					})
+
+					h := collectWithTimeout(t, agg.ComputeAggregation)
+					assert.Equal(t, int64(5), h.DataPoints[0].Sum)
+					assert.Equal(t, uint64(1), h.DataPoints[0].Count)
+
+					// Subsequent non-panicking cycle on the swapped buffer must stay balanced.
+					shouldPanic.Store(false)
+					record(t.Context(), 7)
+					h = collectWithTimeout(t, agg.ComputeAggregation)
+					if temp == metricdata.DeltaTemporality {
+						assert.Equal(t, int64(7), h.DataPoints[0].Sum)
+						assert.Equal(t, uint64(1), h.DataPoints[0].Count)
+					} else {
+						assert.Equal(t, int64(12), h.DataPoints[0].Sum)
+						assert.Equal(t, uint64(2), h.DataPoints[0].Count)
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("Delta/MixedDropExemplarsBuffers", func(t *testing.T) {
+		var calls atomic.Int32
+		panicFilter := func(context.Context) bool {
+			panic("offer panic")
+		}
+		agg := Builder[int64]{
+			Temporality: metricdata.DeltaTemporality,
+			Filter:      attrFltr,
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				if calls.Add(1) == 1 {
+					return &dropRes[int64]{}
+				}
+				return NewFilteredExemplarReservoir[int64](
+					panicFilter,
+					exemplar.NewFixedSizeReservoir(1),
+				)
+			},
+		}.BoundExplicitBucketHistogram(bounds, false, false)
+
+		bm := agg.Bind(alice)
+		// Cycle 1 uses buffer 0 (dropRes): does not panic.
+		bm(t.Context(), 3)
+		h := collectWithTimeout(t, agg.ComputeAggregation)
+		assert.Equal(t, int64(3), h.DataPoints[0].Sum)
+
+		// Cycle 2 uses buffer 1 (panicking reservoir): must still release wait group via defer.
+		assert.PanicsWithValue(t, "offer panic", func() {
+			bm(t.Context(), 9)
+		})
+		h = collectWithTimeout(t, agg.ComputeAggregation)
+		assert.Equal(t, int64(9), h.DataPoints[0].Sum)
+	})
+}
+
+func TestBoundHistogramReservoirPanicSafety(t *testing.T) {
+	fltrCarol := attribute.NewSet(userCarol)
+	collectWithTimeout := func(t *testing.T, out ComputeAggregation) metricdata.Histogram[int64] {
+		t.Helper()
+		done := make(chan int, 1)
+		var dest metricdata.Aggregation
+		go func() {
+			done <- out(&dest)
+		}()
+		select {
+		case <-done:
+			h, ok := dest.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			return h
+		case <-time.After(5 * time.Second):
+			t.Fatal("ComputeAggregation hung after ReservoirFunc panic")
+			return metricdata.Histogram[int64]{}
+		}
+	}
+
+	t.Run("CumulativeDoesNotLeakCardinalitySlot", func(t *testing.T) {
+		var shouldPanic atomic.Bool
+		shouldPanic.Store(true)
+		agg := Builder[int64]{
+			Temporality:      metricdata.CumulativeTemporality,
+			Filter:           attrFltr,
+			AggregationLimit: 3, // 2 concrete + 1 overflow
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				if shouldPanic.Load() {
+					panic("reservoir panic")
+				}
+				return &dropRes[int64]{}
+			},
+		}.BoundExplicitBucketHistogram(bounds, false, false)
+
+		assert.PanicsWithValue(t, "reservoir panic", func() { agg.Bind(alice) })
+		assert.PanicsWithValue(t, "reservoir panic", func() { agg.Bind(bob) })
+
+		shouldPanic.Store(false)
+		bmAlice := agg.Bind(alice)
+		bmBob := agg.Bind(bob)
+		bmAlice(t.Context(), 1)
+		bmBob(t.Context(), 2)
+
+		h := collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, h.DataPoints, 2)
+		attrs := []attribute.Set{h.DataPoints[0].Attributes, h.DataPoints[1].Attributes}
+		assert.ElementsMatch(t, []attribute.Set{fltrAlice, fltrBob}, attrs)
+	})
+
+	t.Run("DeltaHotBufferPanicReleasesLockAndSlot", func(t *testing.T) {
+		var shouldPanic atomic.Bool
+		shouldPanic.Store(true)
+		agg := Builder[int64]{
+			Temporality:      metricdata.DeltaTemporality,
+			Filter:           attrFltr,
+			AggregationLimit: 3, // 2 concrete + 1 overflow
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				if shouldPanic.Load() {
+					panic("reservoir panic")
+				}
+				return &dropRes[int64]{}
+			},
+		}.BoundExplicitBucketHistogram(bounds, false, false)
+
+		assert.PanicsWithValue(t, "reservoir panic", func() { agg.Bind(alice) })
+
+		assert.Empty(t, collectWithTimeout(t, agg.ComputeAggregation).DataPoints)
+		assert.Empty(t, collectWithTimeout(t, agg.ComputeAggregation).DataPoints)
+
+		shouldPanic.Store(false)
+		bmAlice := agg.Bind(alice)
+		bmBob := agg.Bind(bob)
+		bmAlice(t.Context(), 1)
+		bmBob(t.Context(), 2)
+
+		h := collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, h.DataPoints, 2)
+		attrs := []attribute.Set{h.DataPoints[0].Attributes, h.DataPoints[1].Attributes}
+		assert.ElementsMatch(t, []attribute.Set{fltrAlice, fltrBob}, attrs)
+	})
+
+	t.Run("DeltaColdBufferPanicIsAtomicAndPreservesLimit", func(t *testing.T) {
+		var calls atomic.Int32
+		agg := Builder[int64]{
+			Temporality:      metricdata.DeltaTemporality,
+			Filter:           attrFltr,
+			AggregationLimit: 3, // 2 concrete + 1 overflow
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				if calls.Add(1) == 2 {
+					panic("cold reservoir panic")
+				}
+				return &dropRes[int64]{}
+			},
+		}.BoundExplicitBucketHistogram(bounds, false, false)
+
+		assert.PanicsWithValue(t, "cold reservoir panic", func() { agg.Bind(alice) })
+
+		// Swap hot to buf[1] (the buffer where initValue panicked).
+		assert.Empty(t, collectWithTimeout(t, agg.ComputeAggregation).DataPoints)
+
+		bmBob := agg.Bind(bob)
+		bmCarol := agg.Bind(carol)
+		bmBob(t.Context(), 1)
+		bmCarol(t.Context(), 2)
+		h := collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, h.DataPoints, 2)
+		attrs := []attribute.Set{h.DataPoints[0].Attributes, h.DataPoints[1].Attributes}
+		assert.ElementsMatch(t, []attribute.Set{fltrBob, fltrCarol}, attrs)
+
+		// Now hot is back on buf[0]. Recording alice (unbound), bob, carol, and dave
+		// must emit at most AggregationLimit (3) points: bob, carol, and overflow.
+		agg.Measure(t.Context(), 10, alice)
+		bmBob(t.Context(), 1)
+		bmCarol(t.Context(), 2)
+		agg.Measure(t.Context(), 20, dave)
+
+		h = collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, h.DataPoints, 3)
+		attrs = []attribute.Set{
+			h.DataPoints[0].Attributes,
+			h.DataPoints[1].Attributes,
+			h.DataPoints[2].Attributes,
+		}
+		assert.ElementsMatch(t, []attribute.Set{fltrBob, fltrCarol, overflowSet}, attrs)
+	})
+
+	t.Run("DeltaUnboundPromotionColdPanicDoesNotPinHot", func(t *testing.T) {
+		var shouldPanic atomic.Bool
+		agg := Builder[int64]{
+			Temporality:      metricdata.DeltaTemporality,
+			Filter:           attrFltr,
+			AggregationLimit: 3, // 2 concrete + 1 overflow
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				if shouldPanic.Load() {
+					panic("reservoir panic")
+				}
+				return &dropRes[int64]{}
+			},
+		}.BoundExplicitBucketHistogram(bounds, false, false)
+
+		agg.Measure(t.Context(), 5, alice)
+
+		shouldPanic.Store(true)
+		assert.PanicsWithValue(t, "reservoir panic", func() { agg.Bind(alice) })
+
+		h := collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, h.DataPoints, 1)
+		assert.Equal(t, fltrAlice, h.DataPoints[0].Attributes)
+		assert.Equal(t, int64(5), h.DataPoints[0].Sum)
+
+		assert.Empty(t, collectWithTimeout(t, agg.ComputeAggregation).DataPoints)
+		shouldPanic.Store(false)
+		bmBob := agg.Bind(bob)
+		bmCarol := agg.Bind(carol)
+		bmBob(t.Context(), 1)
+		bmCarol(t.Context(), 2)
+
+		h = collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, h.DataPoints, 2)
+		attrs := []attribute.Set{h.DataPoints[0].Attributes, h.DataPoints[1].Attributes}
+		assert.ElementsMatch(t, []attribute.Set{fltrBob, fltrCarol}, attrs)
+	})
+}
+
+func TestBoundCumulativeHistogramDelayedFirstMeasurement(t *testing.T) {
+	c := new(clock)
+	t.Cleanup(c.Register())
+
+	for _, enabled := range []bool{false, true} {
+		name := "PerSeriesStartTimeDisabled"
+		if enabled {
+			name = "PerSeriesStartTimeEnabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", strconv.FormatBool(enabled))
+			c.Reset()
+
+			agg := Builder[int64]{
+				Temporality: metricdata.CumulativeTemporality,
+				Filter:      attrFltr,
+			}.BoundExplicitBucketHistogram(bounds, false, false)
+
+			// Step 0: Bind handles while clock is at tick 0 (agg.start is tick 0).
+			// Binding must not record a start timestamp before the first measurement.
+			boundAlice := agg.Bind(alice)
+			boundBob := agg.Bind(bob)
+
+			// Step 1: Multiple collection cycles while both handles are idle.
+			var got metricdata.Aggregation
+			require.Equal(t, 0, agg.ComputeAggregation(&got))
+			require.Equal(t, 0, agg.ComputeAggregation(&got))
+
+			// Step 2: Measure only alice while bob remains idle (0 < i < s.values.Len()),
+			// exercising hDPts[:i] trimming and verifying idle bob is not emitted.
+			aliceMeasurementTime := y2kPlus(c.ticks.Load())
+			boundAlice(t.Context(), 42)
+
+			require.Equal(t, 1, agg.ComputeAggregation(&got))
+			h, ok := got.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			require.Len(t, h.DataPoints, 1)
+
+			expectedAliceStart := y2kPlus(0)
+			if enabled {
+				expectedAliceStart = aliceMeasurementTime
+			}
+			assert.Equal(t, fltrAlice, h.DataPoints[0].Attributes)
+			assert.Equal(t, expectedAliceStart, h.DataPoints[0].StartTime)
+			assert.Equal(t, int64(42), h.DataPoints[0].Sum)
+			assert.Equal(t, uint64(1), h.DataPoints[0].Count)
+
+			// Step 3: Now measure bob on a later cycle and verify both series emit
+			// with their distinct first-measurement start timestamps.
+			bobMeasurementTime := y2kPlus(c.ticks.Load())
+			boundBob(t.Context(), 7)
+
+			require.Equal(t, 2, agg.ComputeAggregation(&got))
+			h, ok = got.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			require.Len(t, h.DataPoints, 2)
+
+			expectedBobStart := y2kPlus(0)
+			if enabled {
+				expectedBobStart = bobMeasurementTime
+				assert.NotEqual(t, expectedAliceStart, expectedBobStart)
+			}
+			byAttr := make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+			for _, dp := range h.DataPoints {
+				byAttr[dp.Attributes] = dp
+			}
+			assert.Equal(t, expectedAliceStart, byAttr[fltrAlice].StartTime)
+			assert.Equal(t, int64(42), byAttr[fltrAlice].Sum)
+			assert.Equal(t, expectedBobStart, byAttr[fltrBob].StartTime)
+			assert.Equal(t, int64(7), byAttr[fltrBob].Sum)
+			assert.Equal(t, uint64(1), byAttr[fltrBob].Count)
+		})
+	}
+}
+
+func TestBoundCumulativeHistogramConcurrentGrow(t *testing.T) {
+	t.Run("DeterministicGrow", func(t *testing.T) {
+		// Deterministically simulate a concurrent insert between s.values.Len()
+		// and s.values.Range() by storing a measured entry directly in Map without
+		// incrementing len, forcing collect() to grow hDPts via append.
+		h := newBoundCumulativeHistogram[int64](bounds, false, false, 0, dropExemplars[int64])
+		h.measure(t.Context(), 2, newLazyFilteredAttributes(alice, nil))
+
+		extra := &boundEntry[boundCumulativeHistogramPoint[int64]]{}
+		h.initValue(&extra.val, bob)
+		h.recordCounters(&extra.val.hotColdPoint[0], 2, 10)
+		markCumulativeHistogramMeasured(extra)
+		h.values.Store(bob.Equivalent(), extra)
+		require.Equal(t, 1, h.values.Len())
+
+		var dest metricdata.Aggregation
+		require.Equal(t, 2, h.collect(&dest))
+		hist, ok := dest.(metricdata.Histogram[int64])
+		require.True(t, ok)
+		require.Len(t, hist.DataPoints, 2)
+
+		byAttr := make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(hist.DataPoints))
+		for _, dp := range hist.DataPoints {
+			byAttr[dp.Attributes] = dp
+		}
+		aliceDP := byAttr[alice]
+		assert.Equal(t, uint64(1), aliceDP.Count)
+		assert.Equal(t, int64(2), aliceDP.Sum)
+		assert.Equal(t, []uint64{0, 1, 0}, aliceDP.BucketCounts)
+		minV, ok := aliceDP.Min.Value()
+		require.True(t, ok)
+		assert.Equal(t, int64(2), minV)
+		maxV, ok := aliceDP.Max.Value()
+		require.True(t, ok)
+		assert.Equal(t, int64(2), maxV)
+
+		bobDP := byAttr[bob]
+		assert.Equal(t, uint64(1), bobDP.Count)
+		assert.Equal(t, int64(10), bobDP.Sum)
+		assert.Equal(t, []uint64{0, 0, 1}, bobDP.BucketCounts)
+		minV, ok = bobDP.Min.Value()
+		require.True(t, ok)
+		assert.Equal(t, int64(10), minV)
+		maxV, ok = bobDP.Max.Value()
+		require.True(t, ok)
+		assert.Equal(t, int64(10), maxV)
+	})
+
+	t.Run("ConcurrentWriters", func(t *testing.T) {
+		ctx := t.Context()
+		agg := Builder[int64]{
+			Temporality: metricdata.CumulativeTemporality,
+		}.BoundExplicitBucketHistogram(bounds, false, false)
+
+		const numWriters = 4
+		const seriesPerWriter = 50
+		start := make(chan struct{})
+		var writersDone atomic.Bool
+		var wg sync.WaitGroup
+		for w := range numWriters {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				<-start
+				base := worker * seriesPerWriter
+				for i := range seriesPerWriter {
+					attr := attribute.NewSet(attribute.Int("k", base+i))
+					agg.Measure(ctx, int64(i%10), attr)
+				}
+			}(w)
+		}
+
+		go func() {
+			wg.Wait()
+			writersDone.Store(true)
+		}()
+
+		close(start)
+		var dest metricdata.Aggregation
+		for !writersDone.Load() {
+			agg.ComputeAggregation(&dest)
+		}
+
+		n := agg.ComputeAggregation(&dest)
+		assert.Equal(t, numWriters*seriesPerWriter, n)
+	})
+}
+
+func TestBoundExplicitBucketHistogramConcurrentSafe(t *testing.T) {
+	t.Run("Int64/Delta", testBoundHistConcurrentSafe[int64](metricdata.DeltaTemporality))
+	t.Run("Float64/Delta", testBoundHistConcurrentSafe[float64](metricdata.DeltaTemporality))
+	t.Run("Int64/Cumulative", func(t *testing.T) {
+		t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", "true")
+		testBoundHistConcurrentSafe[int64](metricdata.CumulativeTemporality)(t)
+	})
+	t.Run("Float64/Cumulative", func(t *testing.T) {
+		t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", "true")
+		testBoundHistConcurrentSafe[float64](metricdata.CumulativeTemporality)(t)
+	})
+}
+
+func testBoundHistConcurrentSafe[N int64 | float64](temp metricdata.Temporality) func(t *testing.T) {
+	return func(t *testing.T) {
+		agg := Builder[N]{
+			Temporality:      temp,
+			Filter:           attrFltr,
+			AggregationLimit: 3,
+		}.BoundExplicitBucketHistogram([]float64{0, 2, 4}, false, false)
+		in, out, bind := agg.Measure, agg.ComputeAggregation, agg.Bind
+
+		ctx := t.Context()
+		var wg sync.WaitGroup
+
+		attrs := make([]attribute.Set, concurrentNumGoroutines)
+		for i := range attrs {
+			attrs[i] = attribute.NewSet(attribute.String(keyUser, strconv.Itoa(i)), adminTrue)
+		}
+
+		vals := getConcurrentVals[N]()
+
+		// Pre-bind half the attribute sets before concurrent writes, and bind the
+		// other half dynamically from inside the worker goroutines while also
+		// mixing bound and unbound measurements.
+		prebound := make([]BoundMeasure[N], concurrentNumGoroutines/2)
+		for i := range prebound {
+			prebound[i] = bind(attrs[i])
+		}
+
+		wg.Add(concurrentNumGoroutines)
+		for i := range concurrentNumGoroutines {
+			go func(id int) {
+				defer wg.Done()
+				attr := attrs[id]
+				var bm BoundMeasure[N]
+				if id < len(prebound) {
+					bm = prebound[id]
+				}
+
+				for j := range concurrentNumRecords {
+					v := vals[j%len(vals)]
+					if bm == nil && j == len(vals) {
+						bm = bind(attr)
+					}
+					if bm != nil && j%2 == 0 {
+						bm(ctx, v)
+					} else {
+						in(ctx, v, attr)
+					}
+				}
+			}(i)
+		}
+
+		var results []metricdata.Aggregation
+		wg.Go(func() {
+			for range concurrentNumRecords {
+				got := new(metricdata.Aggregation)
+				out(got)
+				results = append(results, *got)
+			}
+		})
+
+		wg.Wait()
+
+		got := new(metricdata.Aggregation)
+		out(got)
+		results = append(results, *got)
+
+		validateHistogram[N](t, results)
+	}
+}
+
+func BenchmarkBoundExplicitBucketHistogram(b *testing.B) {
+	b.Run(
+		"Int64/Cumulative",
+		benchmarkBoundAggregate(func() (Measure[int64], ComputeAggregation, Binder[int64]) {
+			h := Builder[int64]{
+				Temporality: metricdata.CumulativeTemporality,
+			}.BoundExplicitBucketHistogram(bounds, noMinMax, false)
+			return h.Measure, h.ComputeAggregation, h.Bind
+		}),
+	)
+	b.Run(
+		"Int64/Delta",
+		benchmarkBoundAggregate(func() (Measure[int64], ComputeAggregation, Binder[int64]) {
+			h := Builder[int64]{
+				Temporality: metricdata.DeltaTemporality,
+			}.BoundExplicitBucketHistogram(bounds, noMinMax, false)
+			return h.Measure, h.ComputeAggregation, h.Bind
+		}),
+	)
+	b.Run(
+		"Float64/Cumulative",
+		benchmarkBoundAggregate(func() (Measure[float64], ComputeAggregation, Binder[float64]) {
+			h := Builder[float64]{
+				Temporality: metricdata.CumulativeTemporality,
+			}.BoundExplicitBucketHistogram(bounds, noMinMax, false)
+			return h.Measure, h.ComputeAggregation, h.Bind
+		}),
+	)
+	b.Run(
+		"Float64/Delta",
+		benchmarkBoundAggregate(func() (Measure[float64], ComputeAggregation, Binder[float64]) {
+			h := Builder[float64]{
+				Temporality: metricdata.DeltaTemporality,
+			}.BoundExplicitBucketHistogram(bounds, noMinMax, false)
+			return h.Measure, h.ComputeAggregation, h.Bind
+		}),
+	)
+}
