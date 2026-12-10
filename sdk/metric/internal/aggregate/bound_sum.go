@@ -397,7 +397,7 @@ func (s *boundDeltaSum[N]) collect(
 	cold.Range(func(key, value any) bool {
 		e := value.(*boundEntry[sumValue[N]])
 		if e.measured.Load() {
-			collectExemplars(&dPts[i].Exemplars, e.val.res.Collect)
+			collectExemplarsAfter[N](&dPts[i].Exemplars, s.start, e.val.res.Collect)
 			dPts[i].Attributes = e.val.attrs
 			dPts[i].StartTime = s.start
 			dPts[i].Time = t
