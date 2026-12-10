@@ -5,6 +5,7 @@ package trace
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -531,4 +533,69 @@ func TestOnEndingDrainsBeforeProcessorShutdown(t *testing.T) {
 			assert.Equal(t, 1, p.shutdownCount)
 		})
 	}
+}
+
+// retainingOnEndingProcessor keeps the ReadWriteSpan passed to OnEnding so the
+// test can use it after the callback has returned.
+type retainingOnEndingProcessor struct {
+	testSpanProcessor
+	ending          ReadWriteSpan
+	recordingDuring bool
+	panicValue      any
+}
+
+func (p *retainingOnEndingProcessor) OnEnding(s ReadWriteSpan, _ trace.Span) {
+	p.ending = s
+	p.recordingDuring = s.IsRecording()
+	if p.panicValue != nil {
+		panic(p.panicValue)
+	}
+}
+
+func TestOnEndingSpanImmutableAfterCallback(t *testing.T) {
+	tp := basicTracerProvider(t)
+	p := &retainingOnEndingProcessor{}
+	tp.RegisterSpanProcessor(p)
+
+	_, span := tp.Tracer("t").Start(t.Context(), "s")
+	span.End()
+
+	require.NotNil(t, p.ending)
+	assert.True(t, p.recordingDuring, "span should be recording during OnEnding")
+	assert.False(t, p.ending.IsRecording(), "retained span must not be recording after OnEnding")
+
+	p.ending.SetAttributes(attribute.String("late", "attr"))
+	p.ending.SetName("late")
+	p.ending.SetStatus(codes.Error, "late")
+	p.ending.AddEvent("late")
+	p.ending.RecordError(errors.New("late"))
+	p.ending.AddLink(trace.Link{SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1},
+		SpanID:     trace.SpanID{1},
+		TraceFlags: trace.FlagsSampled,
+	})})
+
+	ro := span.(ReadOnlySpan)
+	assert.Equal(t, "s", ro.Name())
+	assert.NotContains(t, ro.Attributes(), attribute.String("late", "attr"))
+	for _, e := range ro.Events() {
+		assert.NotEqual(t, "late", e.Name)
+		assert.NotEqual(t, "exception", e.Name)
+	}
+	assert.Empty(t, ro.Links())
+	assert.Equal(t, codes.Unset, ro.Status().Code)
+}
+
+func TestOnEndingSpanImmutableAfterCallbackPanics(t *testing.T) {
+	tp := basicTracerProvider(t)
+	p := &retainingOnEndingProcessor{panicValue: "boom"}
+	tp.RegisterSpanProcessor(p)
+
+	_, span := tp.Tracer("t").Start(t.Context(), "s")
+	assert.PanicsWithValue(t, "boom", func() { span.End() })
+
+	require.NotNil(t, p.ending)
+	assert.False(t, p.ending.IsRecording(), "retained span must not be recording after a panicking OnEnding")
+	p.ending.SetName("late")
+	assert.Equal(t, "s", span.(ReadOnlySpan).Name())
 }

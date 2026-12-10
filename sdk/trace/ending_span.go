@@ -12,17 +12,23 @@ import (
 
 // endingSpan wraps a recordingSpan that has stopped recording (endTime set)
 // and is handed to span processor OnEnding callbacks. It is the only way to
-// mutate a span once the span has stopped recording; its mutating methods skip
-// the isRecording check so that processors can still modify the span before it
-// becomes truly immutable after all OnEnding callbacks have returned.
+// mutate a span once the span has stopped recording; its mutating methods
+// check recordingSpan.ending instead of isRecording so that processors can
+// still modify the span while OnEnding callbacks run. Once they have returned
+// the mutating methods are no-ops.
 type endingSpan struct {
 	*recordingSpan
 }
 
 var _ ReadWriteSpan = endingSpan{}
 
-// IsRecording returns true because the span is still mutable during OnEnding.
-func (endingSpan) IsRecording() bool { return true }
+// IsRecording returns true only while OnEnding callbacks are running. A span
+// retained past the callback is immutable and reports false.
+func (s endingSpan) IsRecording() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ending
+}
 
 // End is a no-op: the span is already in the process of ending.
 func (endingSpan) End(...trace.SpanEndOption) {}
@@ -31,6 +37,9 @@ func (endingSpan) End(...trace.SpanEndOption) {}
 func (s endingSpan) SetStatus(code codes.Code, description string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.ending {
+		return
+	}
 	s.setStatus(code, description)
 }
 
@@ -41,6 +50,9 @@ func (s endingSpan) SetAttributes(attributes ...attribute.KeyValue) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.ending {
+		return
+	}
 	s.setAttributes(attributes...)
 }
 
@@ -48,6 +60,9 @@ func (s endingSpan) SetAttributes(attributes ...attribute.KeyValue) {
 func (s endingSpan) SetName(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.ending {
+		return
+	}
 	s.setName(name)
 }
 
@@ -55,6 +70,9 @@ func (s endingSpan) SetName(name string) {
 func (s endingSpan) AddEvent(name string, o ...trace.EventOption) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.ending {
+		return
+	}
 	s.addEvent(name, o...)
 }
 
@@ -66,6 +84,9 @@ func (s endingSpan) AddLink(link trace.Link) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.ending {
+		return
+	}
 	s.addLink(link)
 }
 
@@ -89,5 +110,8 @@ func (s endingSpan) RecordError(err error, opts ...trace.EventOption) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.ending {
+		return
+	}
 	s.addEvent(semconv.ExceptionEventName, opts...)
 }

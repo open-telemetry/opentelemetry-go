@@ -19,7 +19,8 @@ import (
 )
 
 // endedRecordingSpan starts and ends a span, returning the underlying
-// *recordingSpan. The span is already ended when returned.
+// *recordingSpan. The span is already ended when returned and marked as
+// running OnEnding callbacks, so endingSpan is mutable.
 func endedRecordingSpan(t *testing.T) *recordingSpan {
 	t.Helper()
 	te := NewTestExporter()
@@ -28,6 +29,7 @@ func endedRecordingSpan(t *testing.T) *recordingSpan {
 	span.End()
 	rs, ok := span.(*recordingSpan)
 	require.True(t, ok)
+	rs.ending = true
 	return rs
 }
 

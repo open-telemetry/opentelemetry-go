@@ -143,6 +143,9 @@ type recordingSpan struct {
 	// attributesShared indicates the attributes backing array has been exposed
 	// to a reader and must not be modified.
 	attributesShared bool
+	// ending is true only while OnEnding callbacks are running, during which
+	// the span is mutable through endingSpan despite having stopped recording.
+	ending bool
 
 	// events are stored in FIFO queue capped by configured limit.
 	events evictedQueue[Event]
@@ -482,12 +485,31 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 	if len(set.all) == 0 {
 		return
 	}
-	for _, sp := range set.onEnding {
-		sp.onEndingCall(endingSpan{recordingSpan: s}, s)
+	if len(set.onEnding) > 0 {
+		s.onEnding(set.onEnding)
 	}
 	snap := s.snapshot()
 	for _, sp := range set.all {
 		sp.onEnd(snap)
+	}
+}
+
+// onEnding calls the OnEnding callback of each processor in sps. The span is
+// mutable through endingSpan only until this method returns, including when a
+// callback panics.
+func (s *recordingSpan) onEnding(sps spanProcessorStates) {
+	s.mu.Lock()
+	s.ending = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.ending = false
+		s.mu.Unlock()
+	}()
+
+	es := endingSpan{recordingSpan: s}
+	for _, sp := range sps {
+		sp.onEndingCall(es, s)
 	}
 }
 
