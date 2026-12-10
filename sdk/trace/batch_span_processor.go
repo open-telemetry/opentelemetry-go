@@ -97,6 +97,9 @@ func NewBatchSpanProcessor(exporter SpanExporter, options ...BatchSpanProcessorO
 	}
 
 	batchTimeout := time.Duration(env.BatchSpanProcessorScheduleDelay(DefaultScheduleDelay)) * time.Millisecond
+	if batchTimeout <= 0 {
+		batchTimeout = DefaultScheduleDelay * time.Millisecond
+	}
 
 	o := BatchSpanProcessorOptions{
 		BatchTimeout:       batchTimeout,

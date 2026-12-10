@@ -269,11 +269,44 @@ func TestNewBatchSpanProcessorInvalidOptions(t *testing.T) {
 	defaultTimeout := DefaultScheduleDelay * time.Millisecond
 	for _, test := range []struct {
 		name        string
+		envs        map[string]string
 		options     []BatchSpanProcessorOption
 		wantQueue   int
 		wantBatch   int
 		wantTimeout time.Duration
 	}{
+		{
+			name: "invalid options keep positive environment values",
+			envs: map[string]string{
+				env.BatchSpanProcessorMaxQueueSizeKey:       "50",
+				env.BatchSpanProcessorMaxExportBatchSizeKey: "20",
+				env.BatchSpanProcessorScheduleDelayKey:      "250",
+			},
+			options: []BatchSpanProcessorOption{
+				WithMaxQueueSize(-1),
+				WithMaxExportBatchSize(-1),
+				WithBatchTimeout(0),
+			},
+			wantQueue:   50,
+			wantBatch:   20,
+			wantTimeout: 250 * time.Millisecond,
+		},
+		{
+			name:        "non-positive environment delay uses the default",
+			envs:        map[string]string{env.BatchSpanProcessorScheduleDelayKey: "0"},
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name:        "negative environment delay uses the default",
+			envs:        map[string]string{env.BatchSpanProcessorScheduleDelayKey: "-1"},
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(-time.Second)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
 		{
 			name:        "negative queue",
 			options:     []BatchSpanProcessorOption{WithMaxQueueSize(-1)},
@@ -330,6 +363,9 @@ func TestNewBatchSpanProcessorInvalidOptions(t *testing.T) {
 			t.Setenv(env.BatchSpanProcessorMaxQueueSizeKey, "")
 			t.Setenv(env.BatchSpanProcessorMaxExportBatchSizeKey, "")
 			t.Setenv(env.BatchSpanProcessorScheduleDelayKey, "")
+			for k, v := range test.envs {
+				t.Setenv(k, v)
+			}
 			var processor SpanProcessor
 			require.NotPanics(t, func() {
 				processor = NewBatchSpanProcessor(&testBatchExporter{}, test.options...)
