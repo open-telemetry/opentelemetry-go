@@ -707,9 +707,7 @@ func TestNewPublisherConcurrentSafe(t *testing.T) {
 		errs    []error
 	)
 	for range goroutines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			pub, err := NewPublisher(r)
 			mu.Lock()
@@ -719,7 +717,7 @@ func TestNewPublisherConcurrentSafe(t *testing.T) {
 				return
 			}
 			winners = append(winners, pub)
-		}()
+		})
 	}
 	close(start)
 	// The winner stays alive until every attempt has finished, so no
@@ -746,18 +744,15 @@ func TestPublisherUpdateShutdownConcurrentSafe(t *testing.T) {
 		start = make(chan struct{})
 	)
 	for range goroutines {
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			// May succeed or fail depending on ordering with Shutdown.
 			_ = pub.Update(r)
-		}()
-		go func() {
-			defer wg.Done()
+		})
+		wg.Go(func() {
 			<-start
 			assert.NoError(t, pub.Shutdown(t.Context()))
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
