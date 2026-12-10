@@ -22,6 +22,7 @@ with further details in the [versioning policy](VERSIONING.md).
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
   Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
+- Add experimental support for the `OnEnding` span processor callback via the `OnEndingSpanProcessor` interface in `go.opentelemetry.io/otel/sdk/trace/x`, called by `go.opentelemetry.io/otel/sdk/trace`. (#8957)
 
 ### Fixed
 
@@ -69,7 +70,6 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
   in `go.opentelemetry.io/otel/sdk/metric/x`. (#8962)
 - Add experimental support for enabling/disabling `Meter`s per instrumentation scope via `MeterConfigurator`, `MeterConfig`, and `MeterConfiguratorHandle` in `go.opentelemetry.io/otel/sdk/metric/x`. Configuration is set at `MeterProvider` construction via `WithMeterConfigurator` and can be updated live through `MeterConfiguratorHandle.Set`. This gates recording (`Add`/`Record`/`Observe`) only. `MeterProvider`s without it are unaffected. (#8743)
 - Add `WithViewMatchingMode` and `ViewMatchingMode` in `go.opentelemetry.io/otel/sdk/metric/x` to support composable view matching. (#8510)
-- Add experimental support for the `OnEnding` span processor callback via the `OnEndingSpanProcessor` interface in `go.opentelemetry.io/otel/sdk/trace/x`, called by `go.opentelemetry.io/otel/sdk/trace`. (#8957)
 
 ### Changed
 
