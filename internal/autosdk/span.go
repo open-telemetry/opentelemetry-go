@@ -45,6 +45,14 @@ func (s *span) SpanContext() trace.SpanContext {
 	return s.spanContext
 }
 
+// started is an eBPF hook for supplying the span context after its storage has
+// been initialized and before the SDK copies it into the exported span.
+//
+//go:noinline
+func (s *span) started() trace.SpanContext {
+	return s.spanContext
+}
+
 func (s *span) IsRecording() bool {
 	if s == nil {
 		return false

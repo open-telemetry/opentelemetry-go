@@ -39,11 +39,12 @@ func (t tracer) Start(
 
 	span.sampled.Store(sampled)
 	span.spanContext = sc
+	sc = span.started()
 
 	if sampled {
 		// Only build traces if sampled.
 		cfg := trace.NewSpanStartConfig(opts...)
-		span.traces, span.span = t.traces(name, cfg, span.spanContext, psc)
+		span.traces, span.span = t.traces(name, cfg, sc, psc)
 	}
 
 	return ctx, span
