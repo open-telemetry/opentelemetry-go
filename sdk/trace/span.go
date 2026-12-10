@@ -478,17 +478,15 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 		defer s.tracer.inst.SpanEnded(ctx, s)
 	}
 
-	sps := s.tracer.provider.getSpanProcessors()
-	if len(sps) == 0 {
+	set := s.tracer.provider.spanProcessors.Load()
+	if len(set.all) == 0 {
 		return
 	}
-	if s.tracer.provider.hasOnEnding.Load() {
-		for _, sp := range sps {
-			sp.onEndingCall(endingSpan{recordingSpan: s}, s)
-		}
+	for _, sp := range set.onEnding {
+		sp.onEndingCall(endingSpan{recordingSpan: s}, s)
 	}
 	snap := s.snapshot()
-	for _, sp := range sps {
+	for _, sp := range set.all {
 		sp.onEnd(snap)
 	}
 }

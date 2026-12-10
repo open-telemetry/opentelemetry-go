@@ -89,15 +89,22 @@ func newSpanProcessorState(sp SpanProcessor) *spanProcessorState {
 
 type spanProcessorStates []*spanProcessorState
 
-// hasOnEnding reports whether any processor in the slice implements the
-// OnEnding callback.
-func (s spanProcessorStates) hasOnEnding() bool {
-	for _, sps := range s {
+// spanProcessorSet is an immutable snapshot of the registered processors.
+// It is swapped atomically so a reader observes a consistent view of all
+// processors and the subset implementing OnEnding.
+type spanProcessorSet struct {
+	all      spanProcessorStates
+	onEnding spanProcessorStates
+}
+
+func newSpanProcessorSet(all spanProcessorStates) *spanProcessorSet {
+	set := &spanProcessorSet{all: all}
+	for _, sps := range all {
 		if sps.onEnding != nil {
-			return true
+			set.onEnding = append(set.onEnding, sps)
 		}
 	}
-	return false
+	return set
 }
 
 // begin reports whether a new operation on sp is admitted. If it returns true,
