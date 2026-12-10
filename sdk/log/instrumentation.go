@@ -19,11 +19,39 @@ type loggerInstrumentation struct {
 	created metric.Int64Counter
 }
 
-func newLoggerInstrumentation() (*loggerInstrumentation, error) {
-	if !x.Observability.Enabled() {
-		return nil, nil
-	}
+const (
+	loggerInstrumentationPending uint32 = iota
+	loggerInstrumentationRetry
+	loggerInstrumentationDone
+)
 
+func (p *LoggerProvider) initInstrumentation(state uint32) {
+	var err error
+	switch state {
+	case loggerInstrumentationPending:
+		p.instOnce.Do(func() {
+			if x.Observability.Enabled() {
+				err = p.registerInstrumentation()
+			} else {
+				p.instState.Store(loggerInstrumentationDone)
+			}
+		})
+	case loggerInstrumentationRetry:
+		// Concurrent and reentrant callers can use their loggers during a
+		// retry. The initial attempt's Once has already completed.
+		if p.instState.CompareAndSwap(loggerInstrumentationRetry, loggerInstrumentationPending) {
+			err = p.registerInstrumentation()
+		}
+	}
+	if err != nil {
+		// Error handlers may request a logger. Allow a retry only after the
+		// handler returns.
+		defer p.instState.Store(loggerInstrumentationRetry)
+		otel.Handle(err)
+	}
+}
+
+func (p *LoggerProvider) registerInstrumentation() error {
 	m := otel.GetMeterProvider().Meter(
 		"go.opentelemetry.io/otel/sdk/log",
 		metric.WithInstrumentationVersion(sdk.Version()),
@@ -32,11 +60,15 @@ func newLoggerInstrumentation() (*loggerInstrumentation, error) {
 
 	created, err := otelconv.NewSDKLogCreated(m)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create log created metric: %w", err)
+		return fmt.Errorf("failed to create log created metric: %w", err)
 	}
-	return &loggerInstrumentation{created: created.Inst()}, nil
+	p.inst.Store(&loggerInstrumentation{created: created.Inst()})
+	p.instState.Store(loggerInstrumentationDone)
+	return nil
 }
 
 func (i *loggerInstrumentation) recordCreated(ctx context.Context) {
-	i.created.Add(ctx, 1)
+	if i != nil {
+		i.created.Add(ctx, 1)
+	}
 }

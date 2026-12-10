@@ -56,7 +56,7 @@ func (l *logger) Emit(ctx context.Context, r log.Record) {
 		}
 		// Emit remains observable without processors, but no lifecycle
 		// admission or SDK record construction is needed.
-		l.recordCreated(ctx)
+		l.provider.inst.Load().recordCreated(ctx)
 		return
 	}
 
@@ -71,7 +71,7 @@ func (l *logger) emit(ctx context.Context, r log.Record, processors []Processor)
 	}
 	defer l.provider.endProcessorOperation()
 
-	l.recordCreated(ctx)
+	l.provider.inst.Load().recordCreated(ctx)
 	newRecord := l.newRecord(ctx, r)
 	var errs []error
 	for _, processor := range processors {
@@ -80,12 +80,6 @@ func (l *logger) emit(ctx context.Context, r log.Record, processors []Processor)
 		}
 	}
 	return errs
-}
-
-func (l *logger) recordCreated(ctx context.Context) {
-	if inst := l.provider.inst; inst != nil {
-		inst.recordCreated(ctx)
-	}
 }
 
 // Enabled returns true if at least one Processor held by the LoggerProvider

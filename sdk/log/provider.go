@@ -92,7 +92,8 @@ type LoggerProvider struct {
 	attributeValueDepthLimit  int
 	allowDupKeys              bool
 	instOnce                  sync.Once
-	inst                      *loggerInstrumentation
+	instState                 atomic.Uint32
+	inst                      atomic.Pointer[loggerInstrumentation]
 
 	loggersMu                   sync.Mutex
 	loggers                     map[instrumentation.Scope]weak.Pointer[logger]
@@ -117,7 +118,6 @@ var _ log.LoggerProvider = (*LoggerProvider)(nil)
 // Resource and no Processors. Processors cannot be added after a LoggerProvider
 // is created. This means the returned LoggerProvider, one created with no
 // Processors, will perform no operations.
-// SDK observability is initialized when the first Logger is requested.
 func NewLoggerProvider(opts ...LoggerProviderOption) *LoggerProvider {
 	cfg := newProviderConfig(opts)
 	return &LoggerProvider{
@@ -145,7 +145,14 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 	if p.stopped.Load() {
 		return noop.NewLoggerProvider().Logger(name, opts...)
 	}
-	p.initInstrumentation()
+
+	// Meter creation can synchronously invoke diagnostics that construct a
+	// LoggerProvider. Register on first use to keep the constructor from
+	// triggering recursive diagnostics or reentering the meter forwarding lock
+	// during SetMeterProvider.
+	if state := p.instState.Load(); state != loggerInstrumentationDone {
+		p.initInstrumentation(state)
+	}
 
 	cfg := log.NewLoggerConfig(opts...)
 	attrs := cfg.InstrumentationAttributes()
@@ -185,18 +192,6 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 	l := newLogger(p, scope)
 	p.loggers[scope] = weak.Make(l)
 	return l
-}
-
-func (p *LoggerProvider) initInstrumentation() {
-	var err error
-	p.instOnce.Do(func() {
-		p.inst, err = newLoggerInstrumentation()
-	})
-	if err != nil {
-		// Error handlers may create loggers, so call them after Once releases
-		// its lock.
-		otel.Handle(err)
-	}
 }
 
 // sweepLoggers removes stale entries and resets the sweep interval.

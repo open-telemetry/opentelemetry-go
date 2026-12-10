@@ -847,6 +847,42 @@ func TestLoggerProviderObservabilityMeterBinding(t *testing.T) {
 	require.Zero(t, collectLogCreatedCount(t, secondReader))
 }
 
+func TestLoggerProviderObservabilityRetriesRegistration(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	original := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	invalidView := sdkmetric.NewView(
+		sdkmetric.Instrument{Name: (otelconv.SDKLogCreated{}).Name()},
+		sdkmetric.Stream{Aggregation: sdkmetric.AggregationLastValue{}},
+	)
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(sdkmetric.NewManualReader()),
+		sdkmetric.WithView(invalidView),
+	))
+
+	originalHandler := otel.GetErrorHandler()
+	t.Cleanup(func() { otel.SetErrorHandler(originalHandler) })
+	var registrationErrors []error
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+		registrationErrors = append(registrationErrors, err)
+	}))
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	p := NewLoggerProvider()
+	l := p.Logger("scope")
+	require.Len(t, registrationErrors, 1)
+	require.ErrorContains(t, registrationErrors[0], "failed to create log created metric")
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false") // The initial opt-in still applies.
+	reader := sdkmetric.NewManualReader()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	require.Same(t, l, p.Logger("scope"), "retry registration even on a cache hit")
+	l.Emit(t.Context(), log.Record{})
+
+	require.Equal(t, int64(1), collectLogCreatedCount(t, reader))
+	require.Len(t, registrationErrors, 1)
+}
+
 func collectLogCreatedCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
 	t.Helper()
 	var data metricdata.ResourceMetrics

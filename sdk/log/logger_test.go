@@ -1154,8 +1154,14 @@ func TestFirstLoggerObservabilityErrorHandled(t *testing.T) {
 
 	var errs []error
 	var p *LoggerProvider
+	var handling bool
 	eh := otel.ErrorHandlerFunc(func(e error) {
 		errs = append(errs, e)
+		if handling {
+			return
+		}
+		handling = true
+		defer func() { handling = false }()
 		p.Logger("diagnostics")
 	})
 	otel.SetErrorHandler(eh)
@@ -1169,6 +1175,10 @@ func TestFirstLoggerObservabilityErrorHandled(t *testing.T) {
 	p.Logger("test")
 	require.Len(t, errs, 1)
 	assert.ErrorIs(t, errs[0], assert.AnError)
+
+	p.Logger("retry")
+	require.Len(t, errs, 2)
+	assert.ErrorIs(t, errs[1], assert.AnError)
 }
 
 type errMeterProvider struct {
