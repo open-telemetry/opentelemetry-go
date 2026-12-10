@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/noop"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -883,15 +884,115 @@ func TestLoggerProviderObservabilityRetriesRegistration(t *testing.T) {
 	require.Len(t, registrationErrors, 1)
 }
 
+func TestLoggerProviderObservabilityRetryConcurrentSafe(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	reader := sdkmetric.NewManualReader()
+	releaseRetry := make(chan struct{})
+	mp := &retryMeterProvider{
+		MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)),
+		retryStarted:  make(chan struct{}),
+		releaseRetry:  releaseRetry,
+	}
+	original := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	otel.SetMeterProvider(mp.MeterProvider)
+	otel.SetMeterProvider(mp)
+
+	originalHandler := otel.GetErrorHandler()
+	t.Cleanup(func() { otel.SetErrorHandler(originalHandler) })
+	var registrationErrors atomic.Int64
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
+		registrationErrors.Add(1)
+	}))
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	p := NewLoggerProvider()
+	before := p.Logger("before")
+	require.Equal(t, int64(1), mp.attempts.Load())
+	require.Equal(t, int64(1), registrationErrors.Load())
+
+	ctx := t.Context()
+	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	await := func(ch <-chan struct{}, failure string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-deadline.Done():
+			t.Fatal(failure)
+		}
+	}
+
+	var workers sync.WaitGroup
+	release := sync.OnceFunc(func() { close(releaseRetry) })
+	defer func() {
+		release()
+		workers.Wait()
+	}()
+	workers.Go(func() { p.Logger("retry") })
+	await(mp.retryStarted, "counter registration retry did not start")
+
+	var during log.Logger
+	loggerDone := make(chan struct{})
+	workers.Go(func() {
+		during = p.Logger("during")
+		close(loggerDone)
+	})
+	emitDone := make(chan struct{})
+	workers.Go(func() {
+		before.Emit(ctx, log.Record{})
+		close(emitDone)
+	})
+	await(loggerDone, "Logger blocked during counter registration retry")
+	await(emitDone, "Emit blocked during counter registration retry")
+	require.Equal(t, int64(2), mp.attempts.Load(), "a concurrent call started another registration")
+	require.Zero(t, collectLogCreatedCount(t, reader))
+
+	// Release an Emit and the retry together so the counter read can race
+	// with publication under the race detector.
+	workers.Go(func() {
+		<-releaseRetry
+		before.Emit(ctx, log.Record{})
+	})
+	release()
+	workers.Wait()
+
+	count := collectLogCreatedCount(t, reader)
+	require.LessOrEqual(t, count, int64(1))
+	before.Emit(ctx, log.Record{})
+	during.Emit(ctx, log.Record{})
+	require.Equal(t, count+2, collectLogCreatedCount(t, reader))
+	require.Equal(t, int64(2), mp.attempts.Load())
+	require.Equal(t, int64(1), registrationErrors.Load())
+}
+
+type retryMeterProvider struct {
+	metric.MeterProvider
+	attempts     atomic.Int64
+	retryStarted chan struct{}
+	releaseRetry <-chan struct{}
+}
+
+func (p *retryMeterProvider) Meter(name string, opts ...metric.MeterOption) metric.Meter {
+	switch p.attempts.Add(1) {
+	case 1:
+		return &errMeter{err: assert.AnError}
+	case 2:
+		close(p.retryStarted)
+		<-p.releaseRetry
+	}
+	return p.MeterProvider.Meter(name, opts...)
+}
+
 func collectLogCreatedCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
 	t.Helper()
 	var data metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(t.Context(), &data))
 	var count int64
 	for _, scope := range data.ScopeMetrics {
-		for _, metric := range scope.Metrics {
-			if metric.Name == (otelconv.SDKLogCreated{}).Name() {
-				for _, point := range metric.Data.(metricdata.Sum[int64]).DataPoints {
+		for _, m := range scope.Metrics {
+			if m.Name == (otelconv.SDKLogCreated{}).Name() {
+				for _, point := range m.Data.(metricdata.Sum[int64]).DataPoints {
 					count += point.Value
 				}
 			}
