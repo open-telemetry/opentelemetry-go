@@ -17,6 +17,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Added
 
+- Add experimental `WithBinding` support for `Int64Counter`, `Float64Counter`, `Int64UpDownCounter`, and `Float64UpDownCounter` Sum aggregation in `go.opentelemetry.io/otel/sdk/metric/x`. (#9590)
 - Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
@@ -24,6 +25,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
 - Allow unused loggers to be garbage collected and reclaim stale logger cache entries during logger creation in `go.opentelemetry.io/otel/sdk/log`. (#9638)
 - Fix `Logger.Emit` in `go.opentelemetry.io/otel/sdk/log` taking time quadratic in the number of attributes when de-duplicating attribute keys. (#9579)
@@ -34,6 +36,8 @@ with further details in the [versioning policy](VERSIONING.md).
   Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
 - Count valid U+FFFD replacement characters toward attribute value length limits, and truncate string attribute values to empty strings when the configured limit is zero, in `go.opentelemetry.io/otel/auto/sdk`. (#9735)
+- Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
+- Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
