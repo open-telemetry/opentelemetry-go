@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type testPinVal struct {
@@ -567,6 +568,102 @@ func TestBoundSumExemplarDroppedAttributes(t *testing.T) {
 			assert.Equal(t, []attribute.KeyValue{adminTrue}, s.DataPoints[0].Exemplars[0].FilteredAttributes)
 		})
 	}
+}
+
+type clockFilteredReservoir[N int64 | float64] struct {
+	filter    exemplar.Filter
+	reservoir exemplar.Reservoir
+}
+
+func (r *clockFilteredReservoir[N]) Offer(ctx context.Context, val N, lazy lazyFilteredAttributes) {
+	if r.filter(ctx) {
+		r.reservoir.Offer(ctx, now(), exemplar.NewValue(val), lazy.Dropped())
+	}
+}
+
+func (r *clockFilteredReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
+	r.reservoir.Collect(dest)
+}
+
+func TestBoundDeltaSumStaleExemplarsFiltered(t *testing.T) {
+	c := new(clock)
+	t.Cleanup(c.Register())
+
+	t.Run("Int64", func(t *testing.T) {
+		c.Reset()
+		testBoundDeltaSumStaleExemplarsFiltered[int64](t)
+	})
+	t.Run("Float64", func(t *testing.T) {
+		c.Reset()
+		testBoundDeltaSumStaleExemplarsFiltered[float64](t)
+	})
+}
+
+func testBoundDeltaSumStaleExemplarsFiltered[N int64 | float64](t *testing.T) {
+	agg := Builder[N]{
+		Temporality: metricdata.DeltaTemporality,
+		Filter:      attrFltr,
+		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[N] {
+			return &clockFilteredReservoir[N]{
+				filter:    exemplar.TraceBasedFilter,
+				reservoir: exemplar.NewFixedSizeReservoir(1),
+			}
+		},
+	}.BoundSum(true)
+
+	bm := agg.Bind(alice)
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x01, 0x02, 0x03, 0x04},
+		SpanID:     trace.SpanID{0x05, 0x06, 0x07, 0x08},
+		TraceFlags: trace.FlagsSampled,
+	})
+	sampledCtx := trace.ContextWithSpanContext(t.Context(), sc)
+
+	collectPoint := func() metricdata.DataPoint[N] {
+		t.Helper()
+		var dest metricdata.Aggregation
+		require.Equal(t, 1, agg.ComputeAggregation(&dest))
+		s, ok := dest.(metricdata.Sum[N])
+		require.True(t, ok)
+		require.Len(t, s.DataPoints, 1)
+		return s.DataPoints[0]
+	}
+
+	// Cycle 1 (buffer 0): sampled measurement produces an exemplar.
+	bm(sampledCtx, 1)
+	dp := collectPoint()
+	assert.Equal(t, N(1), dp.Value)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, N(1), dp.Exemplars[0].Value)
+	assert.False(t, dp.Exemplars[0].Time.Before(dp.StartTime))
+
+	// Cycle 2 (buffer 1): sampled measurement produces an exemplar.
+	bm(sampledCtx, 2)
+	dp = collectPoint()
+	assert.Equal(t, N(2), dp.Value)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, N(2), dp.Exemplars[0].Value)
+	assert.False(t, dp.Exemplars[0].Time.Before(dp.StartTime))
+
+	// Cycle 3 (buffer 0 reused): unsampled measurement must not leak cycle 1's exemplar.
+	bm(t.Context(), 3)
+	dp = collectPoint()
+	assert.Equal(t, N(3), dp.Value)
+	assert.Empty(t, dp.Exemplars)
+
+	// Cycle 4 (buffer 1 reused): unsampled measurement must not leak cycle 2's exemplar.
+	bm(t.Context(), 4)
+	dp = collectPoint()
+	assert.Equal(t, N(4), dp.Value)
+	assert.Empty(t, dp.Exemplars)
+
+	// Cycle 5 (buffer 0 reused): new sampled measurement produces a fresh exemplar.
+	bm(sampledCtx, 5)
+	dp = collectPoint()
+	assert.Equal(t, N(5), dp.Value)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, N(5), dp.Exemplars[0].Value)
+	assert.False(t, dp.Exemplars[0].Time.Before(dp.StartTime))
 }
 
 func TestBoundDeltaSumOfferPanicDoesNotHangCollect(t *testing.T) {
