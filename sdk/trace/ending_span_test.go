@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/resource"
+	semconv "go.opentelemetry.io/otel/semconv/v1.44.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -111,6 +112,21 @@ func TestEndingSpanRecordError(t *testing.T) {
 	evts := rs.Events()
 	require.Len(t, evts, 1)
 	assert.Equal(t, "exception", evts[0].Name)
+}
+
+func TestEndingSpanRecordErrorWithStackTrace(t *testing.T) {
+	rs := endedRecordingSpan(t)
+	endingSpan{recordingSpan: rs}.RecordError(errors.New("test error"), trace.WithStackTrace(true))
+	evts := rs.Events()
+	require.Len(t, evts, 1)
+
+	var stack string
+	for _, kv := range evts[0].Attributes {
+		if kv.Key == semconv.ExceptionStacktraceKey {
+			stack = kv.Value.AsString()
+		}
+	}
+	assert.Contains(t, stack, "recordStackTrace", "stack trace attribute should be recorded")
 }
 
 func TestEndingSpanRecordErrorNil(t *testing.T) {
