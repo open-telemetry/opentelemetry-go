@@ -401,6 +401,81 @@ func TestPeriodicReaderRun(t *testing.T) {
 	})
 }
 
+func TestPeriodicReaderShutdownLetsInFlightExportFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var (
+			calls       atomic.Int64
+			firstCancel atomic.Bool
+		)
+		exp := &fnExporter{
+			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				if calls.Add(1) != 1 {
+					return nil
+				}
+				// The periodic export that Shutdown has to wait for.
+				close(started)
+				<-release
+				firstCancel.Store(ctx.Err() != nil)
+				return nil
+			},
+		}
+
+		r := NewPeriodicReader(exp, WithProducer(testExternalProducer{}))
+		r.register(testSDKProducer{})
+		<-started
+
+		done := make(chan error, 1)
+		go func() { done <- r.Shutdown(t.Context()) }()
+
+		// Shutdown must not cancel the export that is in flight.
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("Shutdown returned before the in-flight export finished: %v", err)
+		default:
+		}
+
+		close(release)
+		require.NoError(t, <-done)
+		assert.False(t, firstCancel.Load(), "in-flight export was canceled")
+		assert.Equal(t, int64(2), calls.Load(), "periodic export and the final flush")
+	})
+}
+
+func TestPeriodicReaderShutdownCancelsInFlightExportOnTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		var (
+			calls    atomic.Int64
+			canceled atomic.Bool
+		)
+		exp := &fnExporter{
+			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				if calls.Add(1) == 1 {
+					close(started)
+					<-ctx.Done()
+					canceled.Store(true)
+					return ctx.Err()
+				}
+				return nil
+			},
+		}
+
+		r := NewPeriodicReader(exp, WithProducer(testExternalProducer{}))
+		r.register(testSDKProducer{})
+		<-started
+
+		// The export never finishes on its own, so the Shutdown deadline has
+		// to cancel it instead of blocking forever.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_ = r.Shutdown(ctx)
+		assert.True(t, canceled.Load(), "the in-flight export is canceled when ctx is done")
+	})
+}
+
 func TestPeriodicReaderBatching(t *testing.T) {
 	var exported []metricdata.ResourceMetrics
 	exp := &fnExporter{
