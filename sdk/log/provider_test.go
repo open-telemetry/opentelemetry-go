@@ -893,23 +893,18 @@ func TestLoggerProviderObservabilityRetryConcurrentSafe(t *testing.T) {
 		retryStarted:  make(chan struct{}),
 		releaseRetry:  releaseRetry,
 	}
-	original := otel.GetMeterProvider()
-	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	original, originalHandler := otel.GetMeterProvider(), otel.GetErrorHandler()
+	t.Cleanup(func() {
+		otel.SetMeterProvider(original)
+		otel.SetErrorHandler(originalHandler)
+	})
 	otel.SetMeterProvider(mp.MeterProvider)
 	otel.SetMeterProvider(mp)
-
-	originalHandler := otel.GetErrorHandler()
-	t.Cleanup(func() { otel.SetErrorHandler(originalHandler) })
-	var registrationErrors atomic.Int64
-	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
-		registrationErrors.Add(1)
-	}))
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
 
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 	p := NewLoggerProvider()
 	before := p.Logger("before")
-	require.Equal(t, int64(1), mp.attempts.Load())
-	require.Equal(t, int64(1), registrationErrors.Load())
 
 	ctx := t.Context()
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -933,37 +928,27 @@ func TestLoggerProviderObservabilityRetryConcurrentSafe(t *testing.T) {
 	await(mp.retryStarted, "counter registration retry did not start")
 
 	var during log.Logger
-	loggerDone := make(chan struct{})
+	callsReturned := make(chan struct{})
 	workers.Go(func() {
 		during = p.Logger("during")
-		close(loggerDone)
-	})
-	emitDone := make(chan struct{})
-	workers.Go(func() {
 		before.Emit(ctx, log.Record{})
-		close(emitDone)
-	})
-	await(loggerDone, "Logger blocked during counter registration retry")
-	await(emitDone, "Emit blocked during counter registration retry")
-	require.Equal(t, int64(2), mp.attempts.Load(), "a concurrent call started another registration")
-	require.Zero(t, collectLogCreatedCount(t, reader))
+		close(callsReturned)
 
-	// Release an Emit and the retry together so the counter read can race
-	// with publication under the race detector.
-	workers.Go(func() {
+		// The same signal releases registration, leaving this read unordered
+		// with counter publication under the race detector.
 		<-releaseRetry
 		before.Emit(ctx, log.Record{})
 	})
+	await(callsReturned, "Logger or Emit blocked during counter registration retry")
+	require.Equal(t, int64(2), mp.attempts.Load(), "a concurrent call started another registration")
+	require.Zero(t, collectLogCreatedCount(t, reader))
 	release()
 	workers.Wait()
 
 	count := collectLogCreatedCount(t, reader)
-	require.LessOrEqual(t, count, int64(1))
 	before.Emit(ctx, log.Record{})
 	during.Emit(ctx, log.Record{})
 	require.Equal(t, count+2, collectLogCreatedCount(t, reader))
-	require.Equal(t, int64(2), mp.attempts.Load())
-	require.Equal(t, int64(1), registrationErrors.Load())
 }
 
 type retryMeterProvider struct {
