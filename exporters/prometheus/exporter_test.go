@@ -178,6 +178,19 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 	// the process fails until the series is gone.
 	const invalid = "Mozilla\xff/5.0"
 
+	// handledErrors redirects the global error handler for the rest of the
+	// subtest and reports what it collected.
+	handledErrors := func(t *testing.T) func() error {
+		t.Helper()
+		var handled error
+		original := otel.GetErrorHandler()
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+			handled = errors.Join(handled, err)
+		}))
+		t.Cleanup(func() { otel.SetErrorHandler(original) })
+		return func() error { return handled }
+	}
+
 	t.Run("data_point_attributes", func(t *testing.T) {
 		attrs := attribute.NewSet(attribute.String("user.agent\xff", invalid))
 
@@ -250,13 +263,7 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		// registry rejects a collection holding duplicate series, so the
 		// later point is dropped and reported instead.
 		ctx := t.Context()
-
-		var handled error
-		originalHandler := otel.GetErrorHandler()
-		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
-			handled = errors.Join(handled, err)
-		}))
-		defer otel.SetErrorHandler(originalHandler)
+		handled := handledErrors(t)
 
 		registry := prometheus.NewRegistry()
 		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo(), WithoutScopeInfo())
@@ -278,7 +285,120 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		require.Len(t, got[0].Metric[0].Label, 1)
 		assert.Equal(t, "user_agent", got[0].Metric[0].Label[0].GetName())
 		assert.Equal(t, "Mozilla\uFFFD/5.0", got[0].Metric[0].Label[0].GetValue())
-		assert.ErrorIs(t, handled, errDuplicateSeries)
+		assert.ErrorIs(t, handled(), errDuplicateSeries)
+	})
+
+	t.Run("colliding_repaired_series_reordered_labels", func(t *testing.T) {
+		// Repairing a label name can move it relative to the other labels of
+		// the point, so two points can carry the same labels in opposite slice
+		// orders. The registry sorts label pairs before hashing them, so those
+		// are still duplicate series.
+		//
+		// "tag\xff" sorts after "tag\U0001F600" while the "tag\uFFFD" it
+		// repairs to sorts before it.
+		ctx := t.Context()
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithoutScopeInfo(),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+		)
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		counter, err := provider.Meter("scope").Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("tag\xff", "x"),
+			attribute.String("tag\U0001F600", "y"),
+		))
+		counter.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("tag\uFFFD", "x"),
+			attribute.String("tag\U0001F600", "y"),
+		))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+		assert.ErrorIs(t, handled(), errDuplicateSeries)
+	})
+
+	t.Run("colliding_repaired_scopes", func(t *testing.T) {
+		// Repairing scope metadata can collapse two ScopeMetrics onto one
+		// series of the same metric, so the collision has to be tracked for
+		// the whole collection rather than per metric.
+		ctx := t.Context()
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo())
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		for _, scope := range []string{"scope\xfe", "scope\xff"} {
+			counter, cErr := provider.Meter(scope).Int64Counter("requests")
+			require.NoError(t, cErr)
+			counter.Add(ctx, 1)
+		}
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+
+		labels := map[string]string{}
+		for _, label := range got[0].Metric[0].Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		assert.Equal(t, map[string]string{
+			"otel_scope_name":       "scope\uFFFD",
+			"otel_scope_schema_url": "",
+			"otel_scope_version":    "",
+		}, labels)
+		assert.ErrorIs(t, handled(), errDuplicateSeries)
+	})
+
+	t.Run("distinct_series_with_nul_in_label_values", func(t *testing.T) {
+		// A valid label value may hold any byte, NUL included, so the series
+		// identity cannot delimit its fields with one. These two points
+		// describe different series and both have to be exported.
+		ctx := t.Context()
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo(), WithoutScopeInfo())
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		counter, err := provider.Meter("scope").Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("a", "\uFFFD\x00b\x00x"),
+			attribute.String("b", "y"),
+		))
+		counter.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("a", "\uFFFD"),
+			attribute.String("b", "x\x00b\x00y"),
+		))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Len(t, got[0].Metric, 2)
+		assert.NoError(t, handled())
 	})
 
 	t.Run("exemplar_labels", func(t *testing.T) {
@@ -2336,6 +2456,7 @@ func TestExponentialHistogramScaleValidation(t *testing.T) {
 			"test_histogram",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		assert.Zero(t, n)
 		require.ErrorIs(t, err, errEHScaleBelowMin)
@@ -2579,6 +2700,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_high_scale_histogram",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
@@ -2643,6 +2765,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_very_high_scale_histogram",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
@@ -2707,6 +2830,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_histogram_with_negative_buckets",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
@@ -2765,6 +2889,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_int64_exponential_histogram",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
