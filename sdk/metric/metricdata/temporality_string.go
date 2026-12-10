@@ -18,9 +18,9 @@ const _Temporality_name = "undefinedTemporalityCumulativeTemporalityDeltaTempora
 var _Temporality_index = [...]uint8{0, 20, 41, 57}
 
 func (i Temporality) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_Temporality_index)-1 {
+	if i < 0 || i > 2 {
 		return "Temporality(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := uint64(i) - 0
 	return _Temporality_name[_Temporality_index[idx]:_Temporality_index[idx+1]]
 }

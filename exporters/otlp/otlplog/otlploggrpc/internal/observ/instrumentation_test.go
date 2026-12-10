@@ -241,15 +241,19 @@ func logOperationDurationMetrics(err error, code codes.Code) metricdata.Metrics 
 
 func setup(t *testing.T) (*Instrumentation, func() metricdata.ScopeMetrics) {
 	t.Helper()
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
 	original := otel.GetMeterProvider()
 	t.Cleanup(func() {
 		otel.SetMeterProvider(original)
 	})
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	inst, err := NewInstrumentation(ID, TARGET)
 	require.NoError(t, err)
