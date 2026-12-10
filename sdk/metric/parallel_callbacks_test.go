@@ -361,6 +361,8 @@ func TestParallelCallbacksShutdownStopsWorkers(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			base := baselineWorkers(t)
+			defer assertNoWorkers(t)()
 			reader := tt.newReader()
 			mp := metric.NewMeterProvider(metric.WithReader(reader))
 			_, err := mp.Meter("test").Int64ObservableCounter("ctr",
@@ -371,12 +373,10 @@ func TestParallelCallbacksShutdownStopsWorkers(t *testing.T) {
 			require.NoError(t, err)
 			// Eventually: a worker not yet scheduled has no worker frame.
 			require.Eventually(t, func() bool {
-				return countGoroutines(t, poolWorkerFunc) > 0
+				return countGoroutines(t, poolWorkerFunc) > base
 			}, time.Second, time.Millisecond, "enabling the feature should start worker goroutines")
 
 			require.NoError(t, tt.shutdown(t.Context(), mp, reader))
-
-			assertNoWorkers(t)
 		})
 	}
 }
@@ -392,16 +392,16 @@ func TestParallelCallbacksRejectedRegistrationStopsWorkers(t *testing.T) {
 	}
 	for name, newReader := range readers {
 		t.Run(name+"/RegisteredTwice", func(t *testing.T) {
+			defer assertNoWorkers(t)()
 			reader := newReader()
 			_ = metric.NewMeterProvider(metric.WithReader(reader), metric.WithReader(reader))
 			require.NoError(t, reader.Shutdown(t.Context()))
-			assertNoWorkers(t)
 		})
 		t.Run(name+"/RegisteredAfterShutdown", func(t *testing.T) {
+			defer assertNoWorkers(t)()
 			reader := newReader()
 			require.NoError(t, reader.Shutdown(t.Context()))
 			_ = metric.NewMeterProvider(metric.WithReader(reader))
-			assertNoWorkers(t)
 		})
 	}
 }
@@ -652,11 +652,25 @@ const (
 	deferredTeardownFunc = "created by go.opentelemetry.io/otel/sdk/metric.(*pipeline).stop in "
 )
 
-func assertNoWorkers(t *testing.T) {
+func baselineWorkers(t *testing.T) int {
 	t.Helper()
-	assert.Eventually(t, func() bool {
-		return countGoroutines(t, poolWorkerFunc) == 0
-	}, time.Second, time.Millisecond, "all worker goroutines must be stopped")
+	return countGoroutines(t, poolWorkerFunc)
+}
+
+// assertNoWorkers returns a deferred check that no new pool workers have
+// leaked since the call. Compares to a baseline, not zero, so a binary-wide
+// OTEL_GO_X_PARALLEL_CALLBACKS does not fail it with pools other tests started.
+//
+//	defer assertNoWorkers(t)()
+func assertNoWorkers(t *testing.T) func() {
+	t.Helper()
+	base := baselineWorkers(t)
+	return func() {
+		t.Helper()
+		assert.Eventually(t, func() bool {
+			return countGoroutines(t, poolWorkerFunc) <= base
+		}, time.Second, time.Millisecond, "worker goroutines added by this test must be stopped")
+	}
 }
 
 // countGoroutines counts goroutine stacks containing fn; unlike a NumGoroutine
