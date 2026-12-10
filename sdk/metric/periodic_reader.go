@@ -215,6 +215,14 @@ func (r *PeriodicReader) run(ctx context.Context, interval time.Duration) {
 	defer ticker.Stop()
 
 	for {
+		// Prefer stop over a ready ticker or flush so that Shutdown is not
+		// followed by another export after one that was in flight finishes.
+		select {
+		case <-r.stop:
+			return
+		default:
+		}
+
 		select {
 		case <-ticker.C:
 			err := r.collectAndExport(ctx)
