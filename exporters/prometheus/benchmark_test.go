@@ -157,8 +157,7 @@ func BenchmarkAppendConstLabels(b *testing.B) {
 			}
 
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				k, v := appendConstLabels(slices.Clip(keys), slices.Clip(vals), kv)
 				if len(k) != len(v) {
 					b.Fatal("length mismatch")
