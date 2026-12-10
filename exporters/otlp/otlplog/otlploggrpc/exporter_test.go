@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc/internal"
 
@@ -17,6 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 	collogpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	logpb "go.opentelemetry.io/proto/otlp/logs/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -132,6 +135,137 @@ func TestExporterExportConcurrentShutdown(t *testing.T) {
 
 	assert.ErrorIs(t, <-errCh, sdklog.ErrExporterShutdown)
 	assert.Zero(t, c.uploads, "client UploadLogs calls")
+}
+
+func TestExporterShutdownCancelsInFlightExport(t *testing.T) {
+	testCases := []struct {
+		name     string
+		injected bool          // Use a caller-owned connection via WithGRPCConn.
+		timeout  time.Duration // Shutdown context deadline, or 0 to cancel it manually.
+		want     error
+	}{
+		{name: "DeadlineExceeded/OwnedConnection", timeout: 10 * time.Millisecond, want: context.DeadlineExceeded},
+		{
+			name:     "DeadlineExceeded/InjectedConnection",
+			injected: true,
+			timeout:  10 * time.Millisecond,
+			want:     context.DeadlineExceeded,
+		},
+		{name: "Canceled/OwnedConnection", want: context.Canceled},
+		{name: "Canceled/InjectedConnection", injected: true, want: context.Canceled},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The collector does not respond until released.
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var startedOnce, releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			coll, err := newGRPCCollector(t.Context(), "", nil, grpc.UnaryInterceptor(
+				func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+					startedOnce.Do(func() { close(started) })
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+					return &collogpb.ExportLogsServiceResponse{}, nil
+				},
+			))
+			require.NoError(t, err)
+			t.Cleanup(coll.srv.Stop)
+			t.Cleanup(unblock)
+
+			endpoint := coll.listener.Addr().String()
+			// No export timeout: only Shutdown can end the export.
+			opts := []Option{WithEndpoint(endpoint), WithInsecure(), WithTimeout(0)}
+			var conn *grpc.ClientConn
+			if tc.injected {
+				conn, err = grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+				opts = append(opts, WithGRPCConn(conn))
+			}
+			e, err := New(t.Context(), opts...)
+			require.NoError(t, err)
+
+			exportErr := make(chan error, 1)
+			go func() { exportErr <- e.Export(t.Context(), records) }()
+			<-started
+
+			// The blocked export holds the client, so Shutdown can only
+			// return by taking the cancellation path.
+			ctx, cancel := context.WithCancel(t.Context())
+			if tc.timeout > 0 {
+				ctx, cancel = context.WithTimeout(t.Context(), tc.timeout)
+			}
+			defer cancel()
+			shutdownErr := make(chan error, 1)
+			go func() { shutdownErr <- e.Shutdown(ctx) }()
+			if tc.timeout == 0 {
+				cancel()
+			}
+
+			select {
+			case err := <-shutdownErr:
+				assert.ErrorIs(t, err, tc.want)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Shutdown blocked after its context was done")
+			}
+			assert.Error(t, <-exportErr, "in-flight Export")
+
+			if tc.injected {
+				unblock()
+				_, err := collogpb.NewLogsServiceClient(conn).
+					Export(t.Context(), &collogpb.ExportLogsServiceRequest{})
+				assert.NoError(t, err, "injected connection remains usable")
+			}
+		})
+	}
+}
+
+func TestExporterShutdownWaitsForInFlightExport(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	coll, err := newGRPCCollector(t.Context(), "", nil, grpc.UnaryInterceptor(
+		func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+			startedOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+				return &collogpb.ExportLogsServiceResponse{}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	))
+	require.NoError(t, err)
+	t.Cleanup(coll.srv.Stop)
+	t.Cleanup(unblock)
+
+	e, err := New(t.Context(), WithEndpoint(coll.listener.Addr().String()), WithInsecure(), WithTimeout(time.Minute))
+	require.NoError(t, err)
+
+	exportErr := make(chan error, 1)
+	go func() { exportErr <- e.Export(t.Context(), records) }()
+	<-started
+
+	// The Shutdown context stays live, so the export must not be canceled.
+	shutdownErr := make(chan error, 1)
+	go func() { shutdownErr <- e.Shutdown(t.Context()) }()
+
+	select {
+	case err := <-shutdownErr:
+		t.Fatalf("Shutdown returned before the in-flight export completed: %v", err)
+	case err := <-exportErr:
+		t.Fatalf("in-flight export ended before the server responded: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	unblock()
+	assert.NoError(t, <-exportErr, "in-flight Export")
+	assert.NoError(t, <-shutdownErr, "Shutdown")
 }
 
 func TestExporterForceFlush(t *testing.T) {

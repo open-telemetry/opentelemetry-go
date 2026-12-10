@@ -5,7 +5,6 @@ package otlploggrpc
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 
 	logpb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -23,11 +22,17 @@ type logClient interface {
 // OTLP protobufs using gRPC.
 // All Exporter values must be created with [New].
 type Exporter struct {
-	// Ensure synchronous access to the client across all functionality.
-	clientMu sync.Mutex
-	client   logClient
+	// clientSem is a one-slot semaphore that ensures synchronous access to the
+	// client across all functionality. Unlike a mutex, Shutdown can stop
+	// waiting for it when its context is done.
+	clientSem chan struct{}
+	client    logClient
 
 	stopped atomic.Bool
+
+	// stop is closed to abort an in-flight export when the context passed to
+	// Shutdown is done before that export completes.
+	stop chan struct{}
 }
 
 // This is a compile-time check that Exporter implements [log.Exporter].
@@ -48,7 +53,9 @@ func New(_ context.Context, options ...Option) (*Exporter, error) {
 
 func newExporter(c logClient) *Exporter {
 	var e Exporter
+	e.clientSem = make(chan struct{}, 1)
 	e.client = c
+	e.stop = make(chan struct{})
 	return &e
 }
 
@@ -70,12 +77,23 @@ func (e *Exporter) Export(ctx context.Context, records []log.Record) error {
 		return nil
 	}
 
-	e.clientMu.Lock()
-	defer e.clientMu.Unlock()
+	e.clientSem <- struct{}{}
+	defer func() { <-e.clientSem }()
 
 	if e.stopped.Load() {
 		return log.ErrExporterShutdown
 	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-e.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
 	return e.client.UploadLogs(ctx, otlp)
 }
 
@@ -85,14 +103,26 @@ func (e *Exporter) Export(ctx context.Context, records []log.Record) error {
 // Calling Shutdown more than once is safe: subsequent calls do nothing and
 // return nil.
 //
+// Shutdown waits for an in-flight Export to complete. If ctx is done first,
+// that Export is canceled and the context error is returned once the Exporter
+// has released its resources.
+//
 // This method is safe to call concurrently.
 func (e *Exporter) Shutdown(ctx context.Context) error {
 	if e.stopped.Swap(true) {
 		return nil
 	}
 
-	e.clientMu.Lock()
-	defer e.clientMu.Unlock()
+	select {
+	case e.clientSem <- struct{}{}:
+	case <-ctx.Done():
+		// Only the first Shutdown call gets here, so stop is closed once.
+		close(e.stop)
+		// The client cannot be released until the canceled export returns
+		// and gives up the semaphore.
+		e.clientSem <- struct{}{}
+	}
+	defer func() { <-e.clientSem }()
 
 	err := e.client.Shutdown(ctx)
 	e.client = newNoopClient()
