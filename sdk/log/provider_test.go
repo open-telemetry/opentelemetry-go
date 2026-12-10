@@ -6,6 +6,7 @@ package log
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"runtime"
 	"strconv"
 	"sync"
@@ -713,11 +714,11 @@ func TestLoggerProviderReleasesLoggers(t *testing.T) {
 		}
 		require.Equal(t, batchSize, cleared, "discarded logger %d in batch %d is still reachable", cleared, batch)
 
-		for i := range p.loggerCacheMissesUntilSweep {
+		for i, misses := 0, p.loggers.missesUntilSweep; i < misses || p.loggers.remaining > 0; i++ {
 			p.Logger(fmt.Sprintf("sweep-%d-%d", batch, i))
 		}
 		for _, entry := range discarded {
-			require.NotContains(t, p.loggers, entry.scope)
+			require.NotContains(t, p.loggers.entries, entry.scope)
 		}
 
 		require.Same(t, live, p.Logger("scope"))
@@ -729,40 +730,179 @@ func TestLoggerProviderReleasesLoggers(t *testing.T) {
 	require.Equal(t, "scope", proc.records[0].InstrumentationScope().Name)
 }
 
-func TestLoggerProviderSweepRebuildsBelowQuarterOccupancy(t *testing.T) {
-	const peak = 64
-	p := NewLoggerProvider()
-	p.loggersMu.Lock()
-	defer p.loggersMu.Unlock()
+func TestLoggerCacheAllStale(t *testing.T) {
+	for _, size := range []int{loggerCacheSweepBatchSize, 4*minLoggerCacheSweepInterval + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			cache := loggerCache{
+				entries:          make(map[instrumentation.Scope]weak.Pointer[logger]),
+				missesUntilSweep: 1,
+				peakSize:         size,
+			}
+			if size > loggerCacheSweepBatchSize {
+				cache.scopes = new(loggerScopeQueue)
+			}
+			for i := range size {
+				scope := instrumentation.Scope{Name: strconv.Itoa(i)}
+				cache.entries[scope] = weak.Pointer[logger]{}
+				if cache.scopes != nil {
+					cache.scopes.push(scope)
+				}
+			}
 
-	live := newLogger(p, instrumentation.Scope{Name: "live"})
-	ptr := weak.Make(live)
-	original := make(map[instrumentation.Scope]weak.Pointer[logger], peak)
-	var scopes [peak]instrumentation.Scope
+			if cache.scopes == nil {
+				cache.missesUntilSweep = minLoggerCacheSweepInterval
+				for range minLoggerCacheSweepInterval - 1 {
+					cache.maintain()
+				}
+				require.Len(t, cache.entries, size, "small cache swept before the interval")
+			}
+			for range max(1, (size+loggerCacheSweepBatchSize-1)/loggerCacheSweepBatchSize) {
+				cache.maintain()
+			}
+			require.Empty(t, cache.entries)
+			require.Nil(t, cache.previousEntries)
+			require.Equal(t, minLoggerCacheSweepInterval, cache.missesUntilSweep)
+			if cache.scopes != nil {
+				require.Nil(t, cache.scopes.first)
+				require.Nil(t, cache.scopes.last)
+			}
+
+			scope := instrumentation.Scope{Name: "new"}
+			l := &logger{instrumentationScope: scope}
+			cache.store(scope, l)
+			require.Same(t, l, cache.lookup(scope).Value())
+			runtime.KeepAlive(l)
+		})
+	}
+}
+
+func TestLoggerCacheBoundsSweepAndRebuildWork(t *testing.T) {
+	for _, peak := range []int{minLoggerCacheSweepInterval + 1, 4*minLoggerCacheSweepInterval + 1} {
+		t.Run(fmt.Sprint(peak), func(t *testing.T) {
+			cache := loggerCache{
+				entries:          make(map[instrumentation.Scope]weak.Pointer[logger]),
+				scopes:           new(loggerScopeQueue),
+				missesUntilSweep: 1,
+				peakSize:         peak,
+			}
+			live := make([]*logger, 3*loggerCacheSweepBatchSize)
+			for i := range peak - len(live) {
+				scope := instrumentation.Scope{Name: fmt.Sprintf("discarded-%d", i)}
+				cache.entries[scope] = weak.Pointer[logger]{}
+				cache.scopes.push(scope)
+			}
+			for i := range live {
+				scope := instrumentation.Scope{Name: fmt.Sprintf("live-%d", i)}
+				live[i] = &logger{instrumentationScope: scope}
+				cache.entries[scope] = weak.Make(live[i])
+				cache.scopes.push(scope)
+			}
+
+			cache.maintain()
+			require.Len(t, cache.entries, peak-loggerCacheSweepBatchSize)
+			for cache.remaining > 0 && cache.previousEntries == nil {
+				cache.maintain()
+			}
+
+			if peak > 4*minLoggerCacheSweepInterval {
+				require.Len(t, cache.previousEntries, len(live))
+				require.Empty(t, cache.entries)
+				require.Same(t, live[0], cache.lookup(live[0].instrumentationScope).Value())
+
+				last := len(live) - 1
+				staleScope := live[last].instrumentationScope
+				cache.previousEntries[staleScope] = weak.Pointer[logger]{}
+				live[last] = &logger{instrumentationScope: staleScope}
+				cache.store(staleScope, live[last])
+				require.Len(t, cache.previousEntries, len(live)-loggerCacheSweepBatchSize)
+				require.Len(t, cache.entries, loggerCacheSweepBatchSize)
+				require.Same(t, live[last], cache.lookup(staleScope).Value())
+
+				scope := instrumentation.Scope{Name: "during-rebuild"}
+				added := &logger{instrumentationScope: scope}
+				cache.store(scope, added)
+				require.Len(t, cache.previousEntries, len(live)-2*loggerCacheSweepBatchSize)
+				require.Len(t, cache.entries, 2*loggerCacheSweepBatchSize+1)
+				require.Same(t, added, cache.lookup(scope).Value())
+				for cache.remaining > 0 {
+					cache.maintain()
+				}
+				require.Same(t, added, cache.lookup(scope).Value())
+				require.Len(t, cache.entries, len(live)+1)
+			} else {
+				require.Len(t, cache.entries, len(live))
+			}
+			require.Nil(t, cache.previousEntries)
+			for _, liveLogger := range live {
+				require.Same(t, liveLogger, cache.lookup(liveLogger.instrumentationScope).Value())
+			}
+			runtime.KeepAlive(live)
+		})
+	}
+}
+
+func TestLoggerCacheScopeQueueChurn(t *testing.T) {
+	var cache loggerCache
+	var live [256]*logger
+	var scopes [len(live)]instrumentation.Scope
 	for i := range scopes {
-		scopes[i].Name = strconv.Itoa(i)
-		original[scopes[i]] = ptr
+		scopes[i] = instrumentation.Scope{Name: fmt.Sprintf("scope-%d", i)}
 	}
-	p.loggers = original
 
-	// Changes made through the original map reach the cache until it rebuilds.
-	previous := peak
-	for _, remaining := range []int{peak - 1, peak / 4, peak/4 - 1} {
-		for _, scope := range scopes[remaining:previous] {
-			original[scope] = weak.Pointer[logger]{}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for i := range 5000 {
+		index := rng.IntN(len(scopes))
+		scope := scopes[index]
+		if live[index] != nil && rng.IntN(4) == 0 {
+			if _, ok := cache.entries[scope]; ok {
+				cache.entries[scope] = weak.Pointer[logger]{}
+			} else {
+				require.Contains(t, cache.previousEntries, scope)
+				cache.previousEntries[scope] = weak.Pointer[logger]{}
+			}
+			live[index] = nil
 		}
-		p.sweepLoggers()
-		require.Len(t, p.loggers, remaining, "cache size after sweeping")
-		previous = remaining
-	}
-	delete(original, scopes[0])
-	require.Same(t, live, p.loggers[scopes[0]].Value())
+		if live[index] == nil {
+			live[index] = &logger{instrumentationScope: scope}
+			cache.store(scope, live[index])
+		}
+		require.Same(t, live[index], cache.lookup(scope).Value())
 
-	// The rebuilt cache starts with a new peak size.
-	rebuilt := p.loggers
-	p.sweepLoggers()
-	delete(rebuilt, scopes[0])
-	require.NotContains(t, p.loggers, scopes[0])
+		// Transient scopes keep the sweep active while held loggers are replaced.
+		transient := instrumentation.Scope{Name: fmt.Sprintf("transient-%d", i)}
+		cache.store(transient, &logger{instrumentationScope: transient})
+		cache.entries[transient] = weak.Pointer[logger]{}
+
+		if i%100 != 0 {
+			continue
+		}
+		keys := make(map[instrumentation.Scope]bool)
+		for key := range cache.entries {
+			keys[key] = true
+		}
+		for key := range cache.previousEntries {
+			require.False(t, keys[key], "scope is present in both maps")
+			keys[key] = true
+		}
+		if cache.scopes != nil {
+			for block := cache.scopes.first; block != nil; block = block.next {
+				start := 0
+				if block == cache.scopes.first {
+					start = cache.scopes.read
+				}
+				for _, queued := range block.scopes[start:block.count] {
+					require.True(t, keys[queued], "queued scope has no map entry")
+					delete(keys, queued)
+				}
+			}
+			require.Empty(t, keys, "map entries are missing from the queue")
+		}
+		for index, held := range live {
+			if held != nil {
+				require.Same(t, held, cache.lookup(scopes[index]).Value())
+			}
+		}
+	}
 	runtime.KeepAlive(live)
 }
 
@@ -974,6 +1114,28 @@ func BenchmarkLoggerProviderCachedLogger(b *testing.B) {
 		p.Logger("scope")
 	}
 	runtime.KeepAlive(l)
+}
+
+func BenchmarkLoggerCacheSweepBatch(b *testing.B) {
+	for _, size := range []int{4096, 32768} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			var cache loggerCache
+			loggers := make([]*logger, size)
+			for i := range loggers {
+				scope := instrumentation.Scope{Name: fmt.Sprintf("logger-%d", i)}
+				loggers[i] = &logger{instrumentationScope: scope}
+				cache.store(scope, loggers[i])
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if cache.remaining == 0 {
+					cache.missesUntilSweep = 1
+				}
+				cache.maintain()
+			}
+			runtime.KeepAlive(loggers)
+		})
+	}
 }
 
 type testExperimentalOption struct {
