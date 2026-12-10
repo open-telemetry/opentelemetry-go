@@ -1215,7 +1215,78 @@ func testBoundHistConcurrentSafe[N int64 | float64](temp metricdata.Temporality)
 		results = append(results, *got)
 
 		validateHistogram[N](t, results)
+		for _, res := range results {
+			h, ok := res.(metricdata.Histogram[N])
+			require.True(t, ok)
+			for _, dp := range h.DataPoints {
+				assert.False(
+					t,
+					dp.StartTime.After(dp.Time),
+					"StartTime %v must not be after Time %v",
+					dp.StartTime,
+					dp.Time,
+				)
+			}
+		}
 	}
+}
+
+func TestBoundCumulativeHistogramDefersStartTimeAfterCollect(t *testing.T) {
+	t.Run("Int64", testBoundCumulativeHistogramDefersStartTimeAfterCollect[int64])
+	t.Run("Float64", testBoundCumulativeHistogramDefersStartTimeAfterCollect[float64])
+}
+
+func testBoundCumulativeHistogramDefersStartTimeAfterCollect[N int64 | float64](t *testing.T) {
+	t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", "true")
+	require.True(t, x.PerSeriesStartTimestamps.Enabled())
+
+	origNow := now
+	t.Cleanup(func() { now = origNow })
+
+	var ticks atomic.Int64
+	var triggerOnce sync.Once
+	var triggerRecord func()
+
+	now = func() time.Time {
+		tick := ticks.Add(1) - 1
+		ts := y2kPlus(tick)
+		// Tick 0: aggregator construction; Tick 1: first ComputeAggregation samples t.
+		// Synchronously record on the idle bound handle right after t is sampled
+		// (so its first-measurement startTime is tick 2 > t) before Range visits it.
+		if tick == 1 && triggerRecord != nil {
+			triggerOnce.Do(triggerRecord)
+		}
+		return ts
+	}
+
+	agg := Builder[N]{
+		Temporality: metricdata.CumulativeTemporality,
+		Filter:      attrFltr,
+	}.BoundExplicitBucketHistogram([]float64{0, 10}, false, false)
+
+	boundAlice := agg.Bind(alice)
+	triggerRecord = func() {
+		boundAlice(t.Context(), 5)
+	}
+
+	// First collection samples t = y2kPlus(1); boundAlice starts at y2kPlus(2) > t
+	// and must be deferred rather than exported with StartTime > Time.
+	var got metricdata.Aggregation
+	require.Equal(t, 0, agg.ComputeAggregation(&got))
+	h, ok := got.(metricdata.Histogram[N])
+	require.True(t, ok)
+	assert.Empty(t, h.DataPoints)
+
+	// Next collection samples t = y2kPlus(3) >= y2kPlus(2) and exports the deferred point.
+	require.Equal(t, 1, agg.ComputeAggregation(&got))
+	h, ok = got.(metricdata.Histogram[N])
+	require.True(t, ok)
+	require.Len(t, h.DataPoints, 1)
+	assert.Equal(t, fltrAlice, h.DataPoints[0].Attributes)
+	assert.Equal(t, y2kPlus(2), h.DataPoints[0].StartTime)
+	assert.Equal(t, y2kPlus(3), h.DataPoints[0].Time)
+	assert.Equal(t, uint64(1), h.DataPoints[0].Count)
+	assert.Equal(t, N(5), h.DataPoints[0].Sum)
 }
 
 func BenchmarkBoundExplicitBucketHistogram(b *testing.B) {

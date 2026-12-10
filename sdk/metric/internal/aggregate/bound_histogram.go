@@ -343,14 +343,19 @@ func (s *boundCumulativeHistogram[N]) collect(
 			return true
 		}
 
-		if bounds == nil {
-			bounds = slices.Clone(s.bounds)
-		}
-
 		val := &e.val.hotColdHistogramPoint
 		startTime := s.start
 		if perSeriesStartTimeEnabled {
 			startTime = val.startTime
+			if startTime.After(t) {
+				// Defer series whose first measurement occurred after this
+				// collection sampled t so StartTime never exceeds Time.
+				return true
+			}
+		}
+
+		if bounds == nil {
+			bounds = slices.Clone(s.bounds)
 		}
 
 		// Swap, observe, and clear the point.
