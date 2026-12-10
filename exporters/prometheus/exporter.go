@@ -5,6 +5,7 @@ package prometheus
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -173,46 +174,72 @@ func mergeRepairedDups(keys, vals []string, startIdx int) ([]string, []string) {
 	return keys[:out], vals[:out]
 }
 
-// seriesDedup drops the data points of one metric whose exported labels
-// collide with an earlier point of the same metric.
+// seriesDedup drops the data points of one collection whose exported labels
+// collide with a point already exported under the same metric name.
 //
-// Replacing invalid UTF-8 can map distinct attribute sets onto a single series,
-// and the client_golang registry rejects a whole collection that contains
-// duplicate series. Only labels holding U+FFFD can take part in such a
-// collision, so the tracker stays dormant, and allocates nothing, for metrics
-// whose labels are untouched.
+// Replacing invalid UTF-8 can map distinct attribute sets, scope names or scope
+// attributes onto a single series, and the client_golang registry rejects a
+// whole collection that contains duplicate series. A collision can cross
+// ScopeMetrics, so the state is kept for the whole collection rather than per
+// metric. Only labels holding U+FFFD can take part in a collision, so the
+// tracker stays dormant, and allocates nothing, while no label was repaired.
 type seriesDedup struct {
-	seen map[string]struct{}
+	seen map[string]map[string]struct{}
 }
 
 // skip records a data point with these label names and values and returns the
-// error to report when an earlier point of the metric already exported them.
+// error to report when an earlier point of name already exported them.
 func (d *seriesDedup) skip(name string, keys, vals []string) error {
 	if !hasReplacementChar(keys) && !hasReplacementChar(vals) {
 		return nil
 	}
-	n := 0
-	for i, k := range keys {
-		n += len(k) + len(vals[i]) + 2
-	}
-	b := make([]byte, 0, n)
-	for i, k := range keys {
-		b = append(b, k...)
-		b = append(b, 0)
-		b = append(b, vals[i]...)
-		b = append(b, 0)
-	}
-	id := string(b)
-	if _, ok := d.seen[id]; ok {
+	id := seriesID(keys, vals)
+	if _, ok := d.seen[name][id]; ok {
 		err := fmt.Errorf("%w: %s", errDuplicateSeries, name)
 		otel.Handle(err)
 		return err
 	}
 	if d.seen == nil {
-		d.seen = make(map[string]struct{}, 2)
+		d.seen = make(map[string]map[string]struct{}, 1)
 	}
-	d.seen[id] = struct{}{}
+	if d.seen[name] == nil {
+		d.seen[name] = make(map[string]struct{}, 2)
+	}
+	d.seen[name][id] = struct{}{}
 	return nil
+}
+
+// seriesID encodes label names and values into a key that is equal exactly for
+// the label sets Prometheus considers the same series.
+//
+// Pairs are ordered by name, because repairing a name can reorder the labels of
+// a data point relative to another point holding the same labels, and each
+// field is length prefixed, because a valid label value may hold any byte
+// including the one that would otherwise separate the fields.
+func seriesID(keys, vals []string) string {
+	order := make([]int, len(keys))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if c := strings.Compare(keys[a], keys[b]); c != 0 {
+			return c
+		}
+		return strings.Compare(vals[a], vals[b])
+	})
+
+	n := 0
+	for i, k := range keys {
+		n += len(k) + len(vals[i]) + 2*binary.MaxVarintLen64
+	}
+	b := make([]byte, 0, n)
+	for _, i := range order {
+		b = binary.AppendUvarint(b, uint64(len(keys[i])))
+		b = append(b, keys[i]...)
+		b = binary.AppendUvarint(b, uint64(len(vals[i])))
+		b = append(b, vals[i]...)
+	}
+	return string(b)
 }
 
 func hasReplacementChar(ss []string) bool {
@@ -411,6 +438,10 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 
 	ln := c.newLabelNamer()
 
+	// Shared by every metric of this collection: repairing invalid UTF-8 can
+	// collide series that belong to different ScopeMetrics.
+	var dedup seriesDedup
+
 	for j, scopeMetrics := range metrics.ScopeMetrics {
 		if scopeMetrics.Scope.Name == bridgeScopeName {
 			c.bridgeErrorOnce.Do(func() {
@@ -484,21 +515,21 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 			var n int64
 			switch v := m.Data.(type) {
 			case metricdata.Histogram[int64]:
-				n, e = addHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addHistogramMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Histogram[float64]:
-				n, e = addHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addHistogramMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.ExponentialHistogram[int64]:
-				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.ExponentialHistogram[float64]:
-				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Sum[int64]:
-				n, e = addSumMetric(ch, v, m, name, kv, ln)
+				n, e = addSumMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Sum[float64]:
-				n, e = addSumMetric(ch, v, m, name, kv, ln)
+				n, e = addSumMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Gauge[int64]:
-				n, e = addGaugeMetric(ch, v, m, name, kv, ln)
+				n, e = addGaugeMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Gauge[float64]:
-				n, e = addGaugeMetric(ch, v, m, name, kv, ln)
+				n, e = addGaugeMetric(ch, v, m, name, kv, ln, &dedup)
 			}
 			success += n
 			if e != nil {
@@ -605,13 +636,13 @@ func addExponentialHistogramMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	dedup *seriesDedup,
 ) (int64, error) {
 	var (
 		err      error
 		success  int64
 		lastDesc *prometheus.Desc
 		lastKeys []string
-		dedup    seriesDedup
 	)
 	for j, dp := range histogram.DataPoints {
 		keys, values, e := getAttrsWithKV(dp.Attributes, kv, labelNamer)
@@ -711,13 +742,13 @@ func addHistogramMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	dedup *seriesDedup,
 ) (int64, error) {
 	var (
 		err      error
 		success  int64
 		lastDesc *prometheus.Desc
 		lastKeys []string
-		dedup    seriesDedup
 	)
 	for j, dp := range histogram.DataPoints {
 		keys, values, e := getAttrsWithKV(dp.Attributes, kv, labelNamer)
@@ -774,11 +805,11 @@ func addSumMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	dedup *seriesDedup,
 ) (int64, error) {
 	var (
 		err     error
 		success int64
-		dedup   seriesDedup
 	)
 
 	valueType := prometheus.CounterValue
@@ -842,13 +873,13 @@ func addGaugeMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	dedup *seriesDedup,
 ) (int64, error) {
 	var (
 		err      error
 		success  int64
 		lastDesc *prometheus.Desc
 		lastKeys []string
-		dedup    seriesDedup
 	)
 	for i, dp := range gauge.DataPoints {
 		keys, values, e := getAttrsWithKV(dp.Attributes, kv, labelNamer)
