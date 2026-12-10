@@ -74,7 +74,7 @@ type TracerProvider struct {
 
 	mu             sync.Mutex
 	namedTracer    map[instrumentation.Scope]*tracer
-	spanProcessors atomic.Pointer[spanProcessorStates]
+	spanProcessors atomic.Pointer[spanProcessorSet]
 	// unregistering maps processors removed from spanProcessors, whose
 	// UnregisterSpanProcessor call has not finished cleaning them up yet, to
 	// a channel closed when it does. Shutdown waits on these channels so it
@@ -138,7 +138,7 @@ func NewTracerProvider(opts ...TracerProviderOption) *TracerProvider {
 	for _, sp := range o.processors {
 		spss = append(spss, newSpanProcessorState(sp))
 	}
-	tp.spanProcessors.Store(&spss)
+	tp.spanProcessors.Store(newSpanProcessorSet(spss))
 
 	return tp
 }
@@ -237,7 +237,7 @@ func (p *TracerProvider) RegisterSpanProcessor(sp SpanProcessor) {
 	newSPS := make(spanProcessorStates, 0, len(current)+1)
 	newSPS = append(newSPS, current...)
 	newSPS = append(newSPS, newSpanProcessorState(sp))
-	p.spanProcessors.Store(&newSPS)
+	p.spanProcessors.Store(newSpanProcessorSet(newSPS))
 }
 
 // UnregisterSpanProcessor removes the given SpanProcessor from the list of
@@ -304,7 +304,7 @@ func (p *TracerProvider) removeSpanProcessor(sp SpanProcessor) (*spanProcessorSt
 	spss := make(spanProcessorStates, 0, len(old)-1)
 	spss = append(spss, old[:idx]...)
 	spss = append(spss, old[idx+1:]...)
-	p.spanProcessors.Store(&spss)
+	p.spanProcessors.Store(newSpanProcessorSet(spss))
 	if p.unregistering == nil {
 		p.unregistering = make(map[*spanProcessorState]chan struct{})
 	}
@@ -394,7 +394,6 @@ func (p *TracerProvider) Shutdown(ctx context.Context) error {
 		})
 		retErr = errors.Join(retErr, err)
 	}
-
 	return retErr
 }
 
@@ -412,7 +411,7 @@ func (p *TracerProvider) beginShutdown() (spanProcessorStates, []<-chan struct{}
 	for _, sps := range spss {
 		sps.stop()
 	}
-	p.spanProcessors.Store(&spanProcessorStates{})
+	p.spanProcessors.Store(&spanProcessorSet{})
 
 	unregistering := make([]<-chan struct{}, 0, len(p.unregistering))
 	for _, done := range p.unregistering {
@@ -422,7 +421,7 @@ func (p *TracerProvider) beginShutdown() (spanProcessorStates, []<-chan struct{}
 }
 
 func (p *TracerProvider) getSpanProcessors() spanProcessorStates {
-	return *p.spanProcessors.Load()
+	return p.spanProcessors.Load().all
 }
 
 // TracerProviderOption configures a TracerProvider.

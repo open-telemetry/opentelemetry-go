@@ -22,6 +22,7 @@ with further details in the [versioning policy](VERSIONING.md).
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
   Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
+- Add experimental support for the `OnEnding` span processor callback via the `OnEndingSpanProcessor` interface in `go.opentelemetry.io/otel/sdk/trace/x`, called by `go.opentelemetry.io/otel/sdk/trace`. (#8957)
 
 ### Fixed
 

@@ -143,6 +143,9 @@ type recordingSpan struct {
 	// attributesShared indicates the attributes backing array has been exposed
 	// to a reader and must not be modified.
 	attributesShared bool
+	// ending is true only while OnEnding callbacks are running, during which
+	// the span is mutable through endingSpan despite having stopped recording.
+	ending bool
 
 	// events are stored in FIFO queue capped by configured limit.
 	events evictedQueue[Event]
@@ -217,6 +220,13 @@ func (s *recordingSpan) SetStatus(code codes.Code, description string) {
 	if !s.isRecording() {
 		return
 	}
+	s.setStatus(code, description)
+}
+
+// setStatus sets the status of the span.
+//
+// This method assumes s.mu.Lock is held by the caller.
+func (s *recordingSpan) setStatus(code codes.Code, description string) {
 	if s.status.Code > code {
 		return
 	}
@@ -249,7 +259,13 @@ func (s *recordingSpan) SetAttributes(attributes ...attribute.KeyValue) {
 	if !s.isRecording() {
 		return
 	}
+	s.setAttributes(attributes...)
+}
 
+// setAttributes adds attributes to the span.
+//
+// This method assumes s.mu.Lock is held by the caller.
+func (s *recordingSpan) setAttributes(attributes ...attribute.KeyValue) {
 	limit := s.tracer.provider.spanLimits.AttributeCountLimit
 	if limit == 0 {
 		// No attributes allowed.
@@ -465,13 +481,35 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 		defer s.tracer.inst.SpanEnded(ctx, s)
 	}
 
-	sps := s.tracer.provider.getSpanProcessors()
-	if len(sps) == 0 {
+	set := s.tracer.provider.spanProcessors.Load()
+	if len(set.all) == 0 {
 		return
 	}
+	if len(set.onEnding) > 0 {
+		s.onEnding(set.onEnding)
+	}
 	snap := s.snapshot()
-	for _, sp := range sps {
+	for _, sp := range set.all {
 		sp.onEnd(snap)
+	}
+}
+
+// onEnding calls the OnEnding callback of each processor in sps. The span is
+// mutable through endingSpan only until this method returns, including when a
+// callback panics.
+func (s *recordingSpan) onEnding(sps spanProcessorStates) {
+	s.mu.Lock()
+	s.ending = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.ending = false
+		s.mu.Unlock()
+	}()
+
+	es := endingSpan{recordingSpan: s}
+	for _, sp := range sps {
+		sp.onEndingCall(es, s)
 	}
 }
 
@@ -582,6 +620,13 @@ func (s *recordingSpan) SetName(name string) {
 	if !s.isRecording() {
 		return
 	}
+	s.setName(name)
+}
+
+// setName sets the name of the span.
+//
+// This method assumes s.mu.Lock is held by the caller.
+func (s *recordingSpan) setName(name string) {
 	s.name = name
 }
 
@@ -731,7 +776,13 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 	if !s.isRecording() {
 		return
 	}
+	s.addLink(link)
+}
 
+// addLink adds a link to the span.
+//
+// This method assumes s.mu.Lock is held by the caller.
+func (s *recordingSpan) addLink(link trace.Link) {
 	attrs, _, _ := attrnorm.KeyValuesDedupLimitDepth(
 		link.Attributes,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
