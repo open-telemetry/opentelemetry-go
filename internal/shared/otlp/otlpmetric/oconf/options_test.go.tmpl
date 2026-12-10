@@ -10,13 +10,20 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+{{- if not .isHTTP }}
 	"google.golang.org/grpc"
+{{- end }}
 
+	"go.opentelemetry.io/otel"
 	"{{ .envconfigImportPath }}"
+	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -531,11 +538,15 @@ func TestConfigs(t *testing.T) {
 		{
 			name: "Test Default Certificate",
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+{{- if .isHTTP }}
+				assert.Nil(t, c.Metrics.TLSCfg)
+{{- else }}
 				if grpcOption {
 					assert.NotNil(t, c.Metrics.GRPCCredentials)
 				} else {
 					assert.Nil(t, c.Metrics.TLSCfg)
 				}
+{{- end }}
 			},
 		},
 		{
@@ -544,6 +555,10 @@ func TestConfigs(t *testing.T) {
 				WithTLSClientConfig(tlsCert),
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+{{- if .isHTTP }}
+				// nolint:staticcheck // Subjects is deprecated but needed for verification
+				assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
+{{- else }}
 				if grpcOption {
 					// TODO: make sure gRPC's credentials actually works
 					assert.NotNil(t, c.Metrics.GRPCCredentials)
@@ -551,6 +566,7 @@ func TestConfigs(t *testing.T) {
 					// nolint:staticcheck // Subjects is deprecated but needed for verification
 					assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
 				}
+{{- end }}
 			},
 		},
 		{
@@ -562,12 +578,17 @@ func TestConfigs(t *testing.T) {
 				"cert_path": []byte(WeakCertificate),
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+{{- if .isHTTP }}
+				// nolint:staticcheck // Subjects is deprecated but needed for verification
+				assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
+{{- else }}
 				if grpcOption {
 					assert.NotNil(t, c.Metrics.GRPCCredentials)
 				} else {
 					// nolint:staticcheck // Subjects is deprecated but needed for verification
 					assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
 				}
+{{- end }}
 			},
 		},
 		{
@@ -581,12 +602,17 @@ func TestConfigs(t *testing.T) {
 				"invalid_cert": []byte("invalid certificate file."),
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+{{- if .isHTTP }}
+				// nolint:staticcheck // Subjects is deprecated but needed for verification
+				assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
+{{- else }}
 				if grpcOption {
 					assert.NotNil(t, c.Metrics.GRPCCredentials)
 				} else {
 					// nolint:staticcheck // Subjects is deprecated but needed for verification
 					assert.Equal(t, tlsCert.RootCAs.Subjects(), c.Metrics.TLSCfg.RootCAs.Subjects())
 				}
+{{- end }}
 			},
 		},
 		{
@@ -599,12 +625,17 @@ func TestConfigs(t *testing.T) {
 				"cert_path": []byte(WeakCertificate),
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+{{- if .isHTTP }}
+				// nolint:staticcheck // Subjects is deprecated but needed for verification
+				assert.Len(t, c.Metrics.TLSCfg.RootCAs.Subjects(), 1)
+{{- else }}
 				if grpcOption {
 					assert.NotNil(t, c.Metrics.GRPCCredentials)
 				} else {
 					// nolint:staticcheck // Subjects is deprecated but needed for verification
 					assert.Len(t, c.Metrics.TLSCfg.RootCAs.Subjects(), 1)
 				}
+{{- end }}
 			},
 		},
 
@@ -666,9 +697,27 @@ func TestConfigs(t *testing.T) {
 			},
 		},
 		{
+			name: "Test Environment Compression Case Insensitive",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_COMPRESSION": "GZIP",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+				assert.Equal(t, GzipCompression, c.Metrics.Compression)
+			},
+		},
+		{
 			name: "Test Environment Signal Specific Compression",
 			env: map[string]string{
 				"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": "gzip",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+				assert.Equal(t, GzipCompression, c.Metrics.Compression)
+			},
+		},
+		{
+			name: "Test Environment Signal Specific Compression Case Insensitive",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": "GZip",
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
 				assert.Equal(t, GzipCompression, c.Metrics.Compression)
@@ -681,6 +730,47 @@ func TestConfigs(t *testing.T) {
 			},
 			env: map[string]string{
 				"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": "gzip",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+				assert.Equal(t, NoCompression, c.Metrics.Compression)
+			},
+		},
+
+		{
+			name: "Test Environment Invalid Compression",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_COMPRESSION":         "bogus",
+				"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": "",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+				assert.Equal(t, NoCompression, c.Metrics.Compression)
+			},
+		},
+		{
+			name: "Test Environment Invalid Compression Override",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_COMPRESSION":         "gzip",
+				"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": "bogus",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+				assert.Equal(t, GzipCompression, c.Metrics.Compression)
+			},
+		},
+		{
+			name: "Test Environment Explicit None Compression Override",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_COMPRESSION":         "gzip",
+				"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": "none",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+				assert.Equal(t, NoCompression, c.Metrics.Compression)
+			},
+		},
+		{
+			name: "Test Environment Case Insensitive None Compression Override",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_COMPRESSION":         "gzip",
+				"OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": "NoNe",
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
 				assert.Equal(t, NoCompression, c.Metrics.Compression)
@@ -714,6 +804,34 @@ func TestConfigs(t *testing.T) {
 			},
 			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
 				assert.Equal(t, 28*time.Second, c.Metrics.Timeout)
+			},
+		},
+		{
+			name: "Test Environment Negative Timeout",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_TIMEOUT": "-1",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+				assert.Equal(t, DefaultTimeout, c.Metrics.Timeout)
+			},
+		},
+		{
+			name: "Test Environment Overflowing Timeout",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_TIMEOUT": "9223372036854775807",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+				assert.Equal(t, DefaultTimeout, c.Metrics.Timeout)
+			},
+		},
+		{
+			name: "Test Environment Signal Specific Negative Timeout",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_TIMEOUT":         "15000",
+				"OTEL_EXPORTER_OTLP_METRICS_TIMEOUT": "-1",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) { //nolint:revive // interface compliance
+				assert.Equal(t, 15*time.Second, c.Metrics.Timeout)
 			},
 		},
 		{
@@ -803,6 +921,8 @@ func TestConfigs(t *testing.T) {
 			},
 		},
 
+{{- if not .isHTTP }}
+
 		{
 			name: "Test With ServiceConfig, ReconnectionPeriod, And Caller-Supplied DialOption",
 			opts: []GenericOption{
@@ -826,6 +946,7 @@ func TestConfigs(t *testing.T) {
 				assert.Len(t, c.DialOptions, len(baseline.DialOptions)+3)
 			},
 		},
+{{- end }}
 	}
 
 	for _, tt := range tests {
@@ -842,9 +963,12 @@ func TestConfigs(t *testing.T) {
 			cfg := NewHTTPConfig(asHTTPOptions(tt.opts)...)
 			tt.asserts(t, &cfg, false)
 
+{{- if not .isHTTP }}
+
 			// Tests Generic options as gRPC Options
 			cfg = NewGRPCConfig(asGRPCOptions(tt.opts)...)
 			tt.asserts(t, &cfg, true)
+{{- end }}
 		})
 	}
 }
@@ -906,6 +1030,8 @@ func asHTTPOptions(opts []GenericOption) []HTTPOption {
 	return converted
 }
 
+{{- if not .isHTTP }}
+
 func asGRPCOptions(opts []GenericOption) []GRPCOption {
 	converted := make([]GRPCOption, len(opts))
 	for i, o := range opts {
@@ -913,6 +1039,7 @@ func asGRPCOptions(opts []GenericOption) []GRPCOption {
 	}
 	return converted
 }
+{{- end }}
 {{- if .isHTTP }}
 
 func TestMaxResponseSize(t *testing.T) {
@@ -993,4 +1120,89 @@ func TestCleanPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWithEndpointURLRedaction(t *testing.T) {
+	const secret = "sentinel-credential"
+	var output string
+	original := global.GetLogger()
+	global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+	t.Cleanup(func() { global.SetLogger(original) })
+{{- if not .isHTTP }}
+	_ = NewGRPCConfig(WithEndpointURL("https://user:" + secret + "@localhost/%XX"))
+	assert.Contains(t, output, "invalid URL")
+	assert.NotContains(t, output, secret)
+
+	output = ""
+{{- end }}
+	_ = NewHTTPConfig(WithEndpointURL("https://user:" + secret + "@localhost/%XX"))
+	assert.Contains(t, output, "invalid URL")
+	assert.NotContains(t, output, secret)
+}
+
+func TestWithHeadersDropsInvalidKeys(t *testing.T) {
+	const secret = "sentinel-credential"
+	var handled []error
+	original := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+	t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+	opts := []GenericOption{WithHeaders(map[string]string{"valid": "v", secret + " key": "v"})}
+	cfg := NewHTTPConfig(asHTTPOptions(opts)...)
+	assert.Equal(t, map[string]string{"valid": "v"}, cfg.Metrics.Headers)
+
+	require.Len(t, handled, 1)
+	assert.Contains(t, handled[0].Error(), "invalid header key")
+	assert.NotContains(t, handled[0].Error(), secret)
+}
+
+{{- if not .isHTTP }}
+
+func TestWithHeadersDropsKeysInvalidForGRPC(t *testing.T) {
+	const secret = "sentinel-credential"
+	var handled []error
+	original := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+	t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+	// Valid HTTP header names that gRPC metadata rejects.
+	// U+212A (Kelvin sign) lowercases to the ASCII "k".
+	opts := []GenericOption{WithHeaders(map[string]string{
+		"valid":           "v",
+		"Valid-UPPER":     "v",
+		secret + "%":      "v",
+		secret + "!":      "v",
+		"\u212A" + secret: "v",
+	})}
+	cfg := NewGRPCConfig(asGRPCOptions(opts)...)
+	assert.Equal(t, map[string]string{"valid": "v", "Valid-UPPER": "v"}, cfg.Metrics.Headers)
+
+	require.Len(t, handled, 3)
+	for _, err := range handled {
+		assert.Contains(t, err.Error(), "invalid header key")
+		assert.NotContains(t, err.Error(), secret)
+	}
+}
+{{- end }}
+
+func TestWithEnvCompressionInvalidValue(t *testing.T) {
+	var output strings.Builder
+	origLogger := global.GetLogger()
+	t.Cleanup(func() { global.SetLogger(origLogger) })
+	global.SetLogger(funcr.New(func(_, message string) {
+		output.WriteString(message)
+	}, funcr.Options{Verbosity: 1}))
+
+	reader := envconfig.EnvOptionsReader{
+		Namespace: "OTEL_EXPORTER_OTLP",
+		GetEnv:    func(string) string { return "BoGuS" },
+	}
+	called := false
+	reader.Apply(WithEnvCompression("COMPRESSION", func(Compression) { called = true }))
+	assert.False(t, called, "invalid values must not override existing configuration")
+	assert.Contains(t, output.String(), "OTEL_EXPORTER_OTLP_COMPRESSION")
+	assert.NotContains(t, output.String(), "BoGuS")
+	assert.Contains(t, output.String(), "Supported values:")
+	assert.Contains(t, output.String(), "gzip")
+	assert.Contains(t, output.String(), "none")
 }

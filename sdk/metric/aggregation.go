@@ -84,9 +84,9 @@ type AggregationExplicitBucketHistogram struct {
 	// Boundaries are the increasing bucket boundary values. Boundary values
 	// define bucket upper bounds. Buckets are exclusive of their lower
 	// boundary and inclusive of their upper bound (except at positive
-	// infinity). A measurement is defined to fall into the greatest-numbered
-	// bucket with a boundary that is greater than or equal to the
-	// measurement. As an example, boundaries defined as:
+	// infinity). A measurement is defined to fall into the first bucket
+	// whose upper bound is greater than or equal to the measurement. As an
+	// example, boundaries defined as:
 	//
 	// []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 1000}
 	//
@@ -180,7 +180,10 @@ var errExpoHist = fmt.Errorf("%w: exponential histogram", errAgg)
 // err returns an error for any misconfigured Aggregation.
 func (e AggregationBase2ExponentialHistogram) err() error {
 	if e.MaxScale > expoMaxScale {
-		return fmt.Errorf("%w: max size %d is greater than maximum scale %d", errExpoHist, e.MaxSize, expoMaxScale)
+		return fmt.Errorf("%w: max scale %d is greater than maximum scale %d", errExpoHist, e.MaxScale, expoMaxScale)
+	}
+	if e.MaxScale < expoMinScale {
+		return fmt.Errorf("%w: max scale %d is less than minimum scale %d", errExpoHist, e.MaxScale, expoMinScale)
 	}
 	if e.MaxSize <= 0 {
 		return fmt.Errorf("%w: max size %d is less than or equal to zero", errExpoHist, e.MaxSize)

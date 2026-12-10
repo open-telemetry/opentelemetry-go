@@ -12,16 +12,17 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
-	cpb "go.opentelemetry.io/proto/otlp/common/v1"
-	mpb "go.opentelemetry.io/proto/otlp/metrics/v1"
-	rpb "go.opentelemetry.io/proto/otlp/resource/v1"
+	cpb "go.opentelemetry.io/proto/slim/otlp/common/v1"
+	mpb "go.opentelemetry.io/proto/slim/otlp/metrics/v1"
+	rpb "go.opentelemetry.io/proto/slim/otlp/resource/v1"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
-	semconv "go.opentelemetry.io/otel/semconv/v1.44.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 type unknownAggT struct {
@@ -942,6 +943,57 @@ func TestTransformations(t *testing.T) {
 	assert.ErrorIs(t, err, errUnknownTemporality)
 	assert.ErrorIs(t, err, errUnknownAggregation)
 	require.Equal(t, pbResourceMetrics, rm)
+}
+
+func TestResourceMetricsInvalidUTF8(t *testing.T) {
+	const invalid = "test-\xff"
+	const fixed = "test-\uFFFD"
+
+	dp := metricdata.DataPoint[int64]{
+		Attributes: attribute.NewSet(attribute.String("key-\xff", invalid)),
+		Value:      1,
+	}
+	metrics := metricdata.Metrics{
+		Name:        invalid,
+		Description: invalid,
+		Unit:        invalid,
+		Data:        metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{dp}},
+	}
+	scope := metricdata.ScopeMetrics{
+		Scope: instrumentation.Scope{
+			Name:      invalid,
+			Version:   invalid,
+			SchemaURL: invalid,
+		},
+		Metrics: []metricdata.Metrics{metrics},
+	}
+	got, err := ResourceMetrics(&metricdata.ResourceMetrics{
+		Resource:     resource.NewWithAttributes(invalid, attribute.String("r-\xff", invalid)),
+		ScopeMetrics: []metricdata.ScopeMetrics{scope},
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, fixed, got.SchemaUrl)
+	require.Len(t, got.Resource.Attributes, 1)
+	assert.Equal(t, "r-\uFFFD", got.Resource.Attributes[0].Key)
+	require.Len(t, got.ScopeMetrics, 1)
+	sm := got.ScopeMetrics[0]
+	assert.Equal(t, fixed, sm.SchemaUrl)
+	assert.Equal(t, fixed, sm.Scope.Name)
+	assert.Equal(t, fixed, sm.Scope.Version)
+	require.Len(t, sm.Metrics, 1)
+	m := sm.Metrics[0]
+	assert.Equal(t, fixed, m.Name)
+	assert.Equal(t, fixed, m.Description)
+	assert.Equal(t, fixed, m.Unit)
+	pdp := m.GetGauge().DataPoints[0]
+	require.Len(t, pdp.Attributes, 1)
+	assert.Equal(t, "key-\uFFFD", pdp.Attributes[0].Key)
+	assert.Equal(t, []byte(invalid), pdp.Attributes[0].Value.GetBytesValue())
+
+	// The exported request must be encodable.
+	_, err = proto.Marshal(got)
+	assert.NoError(t, err)
 }
 
 func BenchmarkResourceMetrics(b *testing.B) {

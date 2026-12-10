@@ -5,6 +5,7 @@ package observ_test
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,14 +14,15 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	mapi "go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/sdk"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/internal/observ"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
-	semconv "go.opentelemetry.io/otel/semconv/v1.44.0"
-	"go.opentelemetry.io/otel/semconv/v1.44.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 const (
@@ -31,32 +33,62 @@ const (
 var Scope = instrumentation.Scope{
 	Name:      observ.ScopeName,
 	Version:   sdk.Version(),
-	SchemaURL: observ.SchemaURL,
+	SchemaURL: "https://opentelemetry.io/schemas/1.45.0",
 }
 
 type errMeterProvider struct {
 	mapi.MeterProvider
-	err error
+	err              error
+	histogramOptions *[]mapi.Float64HistogramOption
 }
 
 func (m *errMeterProvider) Meter(string, ...mapi.MeterOption) mapi.Meter {
-	return &errMeter{err: m.err}
+	return &errMeter{err: m.err, histogramOptions: m.histogramOptions}
 }
 
 type errMeter struct {
 	mapi.Meter
-	err error
+	err              error
+	histogramOptions *[]mapi.Float64HistogramOption
 }
 
-func (m *errMeter) Float64Histogram(string, ...mapi.Float64HistogramOption) (mapi.Float64Histogram, error) {
+func (m *errMeter) Float64Histogram(_ string, opts ...mapi.Float64HistogramOption) (mapi.Float64Histogram, error) {
+	if m.histogramOptions != nil {
+		*m.histogramOptions = opts
+	}
 	return nil, m.err
 }
 
-func TestNewInstrumentationObservabilityErrors(t *testing.T) {
+var initMeterProviderOnce sync.Once
+
+func setMeterProvider(t testing.TB, mp mapi.MeterProvider) {
+	t.Helper()
 	orig := otel.GetMeterProvider()
-	t.Cleanup(func() { otel.SetMeterProvider(orig) })
-	mp := &errMeterProvider{err: assert.AnError}
+	initMeterProviderOnce.Do(func() {
+		// Bind the initial delegating MeterProvider to a stateless no-op so
+		// restoring orig does not leave it delegating to a test-scoped mp.
+		otel.SetMeterProvider(noop.NewMeterProvider())
+	})
 	otel.SetMeterProvider(mp)
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+}
+
+func TestNewInstrumentationDurationBucketAdvice(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	var opts []mapi.Float64HistogramOption
+	setMeterProvider(t, &errMeterProvider{err: assert.AnError, histogramOptions: &opts})
+
+	_, err := observ.NewInstrumentation(ComponentType, ID)
+	require.ErrorIs(t, err, assert.AnError)
+
+	boundaries := mapi.NewFloat64HistogramConfig(opts...).ExplicitBucketBoundaries()
+	require.NotNil(t, boundaries, "specify advice rather than leave boundaries unspecified")
+	assert.Empty(t, boundaries, "recommend a single bucket with no boundaries")
+}
+
+func TestNewInstrumentationObservabilityErrors(t *testing.T) {
+	mp := &errMeterProvider{err: assert.AnError}
+	setMeterProvider(t, mp)
 
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
@@ -78,14 +110,14 @@ func TestNewInstrumentationObservabilityDisabled(t *testing.T) {
 func setup(t *testing.T) (*observ.Instrumentation, func() metricdata.ScopeMetrics) {
 	t.Helper()
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
-	original := otel.GetMeterProvider()
-	t.Cleanup(func() { otel.SetMeterProvider(original) })
-
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
-	otel.SetMeterProvider(mp)
+	t.Cleanup(func() { assert.NoError(t, mp.Shutdown(t.Context())) })
+	setMeterProvider(t, mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	inst, err := observ.NewInstrumentation(ComponentType, ID)
 	require.NoError(t, err)
@@ -178,15 +210,16 @@ func TestComponentName(t *testing.T) {
 
 func setupBench(b *testing.B) *observ.Instrumentation {
 	b.Helper()
-	b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
-	// Set up a proper MeterProvider for benchmarks
-	original := otel.GetMeterProvider()
-	b.Cleanup(func() { otel.SetMeterProvider(original) })
-
+	// Set up a proper MeterProvider for benchmarks.
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
-	otel.SetMeterProvider(mp)
+	b.Cleanup(func() { _ = mp.Shutdown(b.Context()) })
+	setMeterProvider(b, mp)
+
+	b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	inst, err := observ.NewInstrumentation(ComponentType, ID)
 	if err != nil {
@@ -200,8 +233,8 @@ func setupBench(b *testing.B) *observ.Instrumentation {
 
 func BenchmarkInstrumentationCollectMetrics(b *testing.B) {
 	run := func(err error) func(*testing.B) {
-		inst := setupBench(b)
 		return func(b *testing.B) {
+			inst := setupBench(b)
 			ctx := b.Context()
 			b.ReportAllocs()
 			b.ResetTimer()

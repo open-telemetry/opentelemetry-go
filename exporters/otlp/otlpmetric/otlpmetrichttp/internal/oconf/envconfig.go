@@ -107,13 +107,8 @@ func getOptionsFromEnv() []GenericOption {
 		envconfig.WithCertPool("CERTIFICATE", func(p *x509.CertPool) { tlsConf.RootCAs = p }),
 		envconfig.WithCertPool("METRICS_CERTIFICATE", func(p *x509.CertPool) { tlsConf.RootCAs = p }),
 		envconfig.WithClientCert(
-			"CLIENT_CERTIFICATE",
-			"CLIENT_KEY",
-			func(c tls.Certificate) { tlsConf.Certificates = []tls.Certificate{c} },
-		),
-		envconfig.WithClientCert(
-			"METRICS_CLIENT_CERTIFICATE",
-			"METRICS_CLIENT_KEY",
+			[]string{"METRICS_CLIENT_CERTIFICATE", "CLIENT_CERTIFICATE"},
+			[]string{"METRICS_CLIENT_KEY", "CLIENT_KEY"},
 			func(c tls.Certificate) { tlsConf.Certificates = []tls.Certificate{c} },
 		),
 		envconfig.WithBool("INSECURE", withInsecureEnv),
@@ -162,9 +157,17 @@ func grpcEndpoint(u *url.URL) string {
 func WithEnvCompression(n string, fn func(Compression)) func(e *envconfig.EnvOptionsReader) {
 	return func(e *envconfig.EnvOptionsReader) {
 		if v, ok := e.GetEnvValue(n); ok {
-			cp := NoCompression
-			if v == "gzip" {
+			var cp Compression
+			switch {
+			case strings.EqualFold(v, "gzip"):
 				cp = GzipCompression
+			case strings.EqualFold(v, "none"):
+				cp = NoCompression
+			default:
+				global.Warn(
+					e.Namespace + "_" + n + " is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
+				)
+				return
 			}
 
 			fn(cp)
@@ -218,8 +221,6 @@ func withEnvTemporalityPreference(n string, fn func(metric.TemporalitySelector))
 			default:
 				global.Warn(
 					"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE is set to an invalid value, ignoring.",
-					"value",
-					s,
 				)
 			}
 		}
@@ -246,8 +247,6 @@ func withEnvAggPreference(n string, fn func(metric.AggregationSelector)) func(e 
 			default:
 				global.Warn(
 					"OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION is set to an invalid value, ignoring.",
-					"value",
-					s,
 				)
 			}
 		}

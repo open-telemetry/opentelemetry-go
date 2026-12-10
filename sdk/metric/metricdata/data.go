@@ -22,7 +22,8 @@ type ResourceMetrics struct {
 	ScopeMetrics []ScopeMetrics
 }
 
-// ScopeMetrics is a collection of Metrics Produces by a Meter.
+// ScopeMetrics is a collection of [Metrics] produced by a Meter, grouped
+// under the [instrumentation.Scope] that the Meter was created with.
 type ScopeMetrics struct {
 	// Scope is the Scope that the Meter was created with.
 	Scope instrumentation.Scope
@@ -43,7 +44,8 @@ type Metrics struct {
 }
 
 // Aggregation is the store of data reported by an Instrument.
-// It will be one of: Gauge, Sum, Histogram.
+// It will be one of: [Gauge], [Sum], [Histogram], [ExponentialHistogram], or
+// [Summary].
 type Aggregation interface {
 	privateAggregation()
 }
@@ -210,7 +212,8 @@ func (e Extrema[N]) MarshalText() ([]byte, error) {
 	return json.Marshal(e.value)
 }
 
-// MarshalJSON converts the Extrema value to JSON number.
+// MarshalJSON encodes a defined Extrema as a JSON number and an undefined
+// zero-value Extrema as JSON null.
 func (e *Extrema[N]) MarshalJSON() ([]byte, error) {
 	return e.MarshalText()
 }
@@ -236,12 +239,15 @@ type Exemplar[N int64 | float64] struct {
 	Time time.Time
 	// Value is the measured value.
 	Value N
-	// SpanID is the ID of the span that was active during the measurement. If
-	// no span was active or the span was not sampled this will be empty.
+	// SpanID is the ID of the span that was active during the measurement.
+	// It is empty if the span context captured with the measurement has no
+	// span ID. It is not cleared for unsampled spans; the exemplar filter
+	// determines which measurements are offered.
 	SpanID []byte `json:",omitempty"`
 	// TraceID is the ID of the trace the active span belonged to during the
-	// measurement. If no span was active or the span was not sampled this will
-	// be empty.
+	// measurement. It is empty if the span context captured with the
+	// measurement has no trace ID. It is not cleared for unsampled spans; the
+	// exemplar filter determines which measurements are offered.
 	TraceID []byte `json:",omitempty"`
 }
 

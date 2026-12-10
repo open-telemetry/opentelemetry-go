@@ -30,8 +30,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace/internal/observ"
-	semconv "go.opentelemetry.io/otel/semconv/v1.44.0"
-	"go.opentelemetry.io/otel/semconv/v1.44.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -3179,13 +3179,16 @@ func TestObservability(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 			prev := otel.GetMeterProvider()
 			t.Cleanup(func() { otel.SetMeterProvider(prev) })
 
+			// Create ManualReader before enabling observability so it does not
+			// record its own collection metrics into mp.
 			r := metric.NewManualReader()
 			mp := metric.NewMeterProvider(metric.WithReader(r))
 			otel.SetMeterProvider(mp)
+
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 
 			scopeMetrics := func() metricdata.ScopeMetrics {
 				var got metricdata.ResourceMetrics
@@ -3206,7 +3209,6 @@ type ctxKeyT string
 var ctxKey = ctxKeyT("testKey")
 
 func TestObservabilityContextPropagation(t *testing.T) {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 	prev := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(prev) })
 
@@ -3244,6 +3246,8 @@ func TestObservabilityContextPropagation(t *testing.T) {
 
 	// At least one reader is required to not get a no-op MeterProvider and
 	// short-circuit any instrumentation measurements.
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(
 		metric.WithExemplarFilter(fltr),
@@ -3251,6 +3255,7 @@ func TestObservabilityContextPropagation(t *testing.T) {
 	)
 	otel.SetMeterProvider(mp)
 
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "True")
 	tp := NewTracerProvider()
 
 	wrap := func(parentCtx context.Context, name string, fn func(context.Context)) {

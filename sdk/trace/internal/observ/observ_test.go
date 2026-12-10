@@ -20,14 +20,16 @@ import (
 )
 
 func setup(t *testing.T) func() metricdata.ScopeMetrics {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	orig := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(orig) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	reader := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(reader))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	return func() metricdata.ScopeMetrics {
 		var got metricdata.ResourceMetrics

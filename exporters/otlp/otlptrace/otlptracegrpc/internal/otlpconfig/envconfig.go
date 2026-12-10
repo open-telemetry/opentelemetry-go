@@ -16,6 +16,7 @@ import (
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc/internal/envconfig"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc/internal/grpcendpoint"
+	"go.opentelemetry.io/otel/internal/global"
 )
 
 // DefaultEnvOptionsReader is the default environments reader.
@@ -105,13 +106,8 @@ func getOptionsFromEnv() []GenericOption {
 		envconfig.WithCertPool("CERTIFICATE", func(p *x509.CertPool) { tlsConf.RootCAs = p }),
 		envconfig.WithCertPool("TRACES_CERTIFICATE", func(p *x509.CertPool) { tlsConf.RootCAs = p }),
 		envconfig.WithClientCert(
-			"CLIENT_CERTIFICATE",
-			"CLIENT_KEY",
-			func(c tls.Certificate) { tlsConf.Certificates = []tls.Certificate{c} },
-		),
-		envconfig.WithClientCert(
-			"TRACES_CLIENT_CERTIFICATE",
-			"TRACES_CLIENT_KEY",
+			[]string{"TRACES_CLIENT_CERTIFICATE", "CLIENT_CERTIFICATE"},
+			[]string{"TRACES_CLIENT_KEY", "CLIENT_KEY"},
 			func(c tls.Certificate) { tlsConf.Certificates = []tls.Certificate{c} },
 		),
 		withTLSConfig(tlsConf, func(c *tls.Config) { opts = append(opts, WithTLSClientConfig(c)) }),
@@ -153,9 +149,17 @@ func withEndpointForGRPC(u *url.URL) func(cfg Config) Config {
 func WithEnvCompression(n string, fn func(Compression)) func(e *envconfig.EnvOptionsReader) {
 	return func(e *envconfig.EnvOptionsReader) {
 		if v, ok := e.GetEnvValue(n); ok {
-			cp := NoCompression
-			if v == "gzip" {
+			var cp Compression
+			switch {
+			case strings.EqualFold(v, "gzip"):
 				cp = GzipCompression
+			case strings.EqualFold(v, "none"):
+				cp = NoCompression
+			default:
+				global.Warn(
+					e.Namespace + "_" + n + " is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
+				)
+				return
 			}
 
 			fn(cp)

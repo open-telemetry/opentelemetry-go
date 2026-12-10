@@ -516,16 +516,18 @@ type aggVal[N int64 | float64] struct {
 	ID      uint64
 	Measure aggregate.Measure[N]
 	Finish  finish.Func
+	Bind    aggregate.Binder[N]
 	Err     error
 }
 
 // streamAggregation contains the operations of one resolved metric stream.
 // The pipeline retains compute; the instrument retains measure and, when
-// present, finish.
+// present, finish or bind.
 type streamAggregation[N int64 | float64] struct {
 	measure aggregate.Measure[N]
 	compute aggregate.ComputeAggregation
 	finish  func(attribute.Distinct, time.Time)
+	bind    aggregate.Binder[N]
 }
 
 // streamAggregationFactory constructs a stream's operations after its Builder
@@ -671,6 +673,7 @@ func (i *inserter[N]) cachedAggregator( // nolint:revive // optIn is not a contr
 			ID:      id,
 			Measure: funcs.measure,
 			Finish:  finishFunc,
+			Bind:    funcs.bind,
 		}
 	})
 	return cv
@@ -940,7 +943,7 @@ func (r resolver[N]) Aggregators(
 
 // HistogramAggregators returns the histogram Aggregators that must be updated by the instrument
 // defined by key. If boundaries were provided on instrument instantiation, those take precedence
-// over boundaries provided by the reader.
+// over boundaries provided by the reader. A non-nil empty slice requests a single bucket.
 func (r resolver[N]) HistogramAggregators(
 	id Instrument,
 	allowedKeys []attribute.Key,
@@ -952,7 +955,7 @@ func (r resolver[N]) HistogramAggregators(
 	var err error
 	for _, i := range r.inserters {
 		agg := i.readerDefaultAggregation(id.Kind)
-		if histAgg, ok := agg.(AggregationExplicitBucketHistogram); ok && len(boundaries) > 0 {
+		if histAgg, ok := agg.(AggregationExplicitBucketHistogram); ok && boundaries != nil {
 			histAgg.Boundaries = boundaries
 			agg = histAgg
 		}

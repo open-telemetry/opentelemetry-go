@@ -19,8 +19,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
-	semconv "go.opentelemetry.io/otel/semconv/v1.44.0"
-	"go.opentelemetry.io/otel/semconv/v1.44.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 func TestNextExporterID(t *testing.T) {
@@ -114,16 +114,18 @@ func TestNewSLPDisabled(t *testing.T) {
 }
 
 func setup(t *testing.T) (*SLP, func() metricdata.ScopeMetrics) {
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	orig := otel.GetMeterProvider()
 	t.Cleanup(func() {
 		otel.SetMeterProvider(orig)
 	})
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	reader := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(reader))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	slp, err := NewSLP(slpComponentID)
 	require.NoError(t, err)
