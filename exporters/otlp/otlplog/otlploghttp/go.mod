@@ -18,7 +18,7 @@ require (
 	go.opentelemetry.io/otel/sdk/log/logtest v0.24.0
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
-	go.opentelemetry.io/proto/slim/otlp v1.11.1
+	go.opentelemetry.io/proto/slim/otlp v1.12.0
 	google.golang.org/protobuf v1.36.12
 )
 
