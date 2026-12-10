@@ -17,6 +17,8 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Added
 
+- Add experimental Finish support for `Int64Histogram` and `Float64Histogram` in `go.opentelemetry.io/otel/sdk/metric/x`.
+  Support explicit bucket Histogram aggregation on all synchronous instruments, including streams selected by Views, and Sum aggregation on Histogram instruments.
 - Add experimental `WithBinding` support for `Int64Counter`, `Float64Counter`, `Int64UpDownCounter`, and `Float64UpDownCounter` Sum aggregation in `go.opentelemetry.io/otel/sdk/metric/x`. (#9590)
 - Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
