@@ -11,9 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"go.opentelemetry.io/otel/auto/sdk"
-
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/internal/autosdk"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/embedded"
 	"go.opentelemetry.io/otel/trace/noop"
@@ -292,7 +291,7 @@ func TestNewSpanType(t *testing.T) {
 	t.Cleanup(func() { *autoInstEnabled = orig })
 
 	_, got = tracer.newSpan(ctx, autoInstEnabled, "", nil)
-	autoTracer := sdk.TracerProvider().Tracer("")
+	autoTracer := autosdk.TracerProvider().Tracer("")
 	_, span := autoTracer.Start(ctx, "")
 	assert.IsType(t, span, got, "auto span type")
 }

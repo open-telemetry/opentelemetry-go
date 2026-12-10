@@ -1,6 +1,6 @@
-# Contributing to go.opentelemetry.io/otel/auto/sdk
+# Contributing to the Auto SDK
 
-The `go.opentelemetry.io/otel/auto/sdk` package is a purpose built OpenTelemetry SDK.
+The Auto SDK is a purpose built OpenTelemetry SDK.
 It is designed to be:
 
 0. An OpenTelemetry compliant SDK

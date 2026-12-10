@@ -1,17 +1,16 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package sdk
+package autosdk
 
 import (
 	"context"
 	"math"
 	"time"
 
+	"go.opentelemetry.io/otel/internal/autosdk/internal/telemetry"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
-
-	"go.opentelemetry.io/otel/auto/sdk/internal/telemetry"
 )
 
 type tracer struct {
@@ -31,13 +30,15 @@ func (t tracer) Start(
 	sampled := true
 	span := new(span)
 
+	ctx = trace.ContextWithSpan(ctx, span)
+	// Retain the context while the span is live because eBPF can use its
+	// address to correlate spans.
+	span.hookCtx = ctx
 	// Ask eBPF for sampling decision and span context info.
 	t.start(ctx, span, &psc, &sampled, &sc)
 
 	span.sampled.Store(sampled)
 	span.spanContext = sc
-
-	ctx = trace.ContextWithSpan(ctx, span)
 
 	if sampled {
 		// Only build traces if sampled.

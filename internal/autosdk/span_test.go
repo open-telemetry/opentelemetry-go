@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package sdk
+package autosdk
 
 import (
 	"context"
@@ -18,10 +18,9 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/internal/autosdk/internal/telemetry"
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
-
-	"go.opentelemetry.io/otel/auto/sdk/internal/telemetry"
 )
 
 var (

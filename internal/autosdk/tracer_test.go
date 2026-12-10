@@ -1,20 +1,22 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package sdk
+package autosdk
 
 import (
 	"context"
 	"math"
+	"reflect"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 
+	"go.opentelemetry.io/otel/internal/autosdk/internal/telemetry"
 	"go.opentelemetry.io/otel/trace"
-
-	"go.opentelemetry.io/otel/auto/sdk/internal/telemetry"
 )
 
 const tName = "tracer.name"
@@ -65,6 +67,42 @@ func TestTracerStartAddsSpanToCtx(t *testing.T) {
 	ctx, s := tr.Start(t.Context(), "span.name")
 
 	assert.Same(t, s, trace.SpanFromContext(ctx))
+}
+
+func TestTracerStartSiblingsHookCtx(t *testing.T) {
+	originalStart := start
+	t.Cleanup(func() { start = originalStart })
+
+	hookCtxs := map[trace.Span]context.Context{}
+	start = func(ctx context.Context, s *span, _ *trace.SpanContext, _ *bool, _ *trace.SpanContext) {
+		hookCtxs[s] = ctx
+	}
+
+	tr := TracerProvider().Tracer(tName)
+	ctx, parent := tr.Start(t.Context(), "parent")
+	_, a := tr.Start(ctx, "a")
+	_, b := tr.Start(ctx, "b")
+
+	assert.Same(t, parent, trace.SpanFromContext(hookCtxs[parent]))
+	assert.Same(t, a, trace.SpanFromContext(hookCtxs[a]))
+	assert.Same(t, b, trace.SpanFromContext(hookCtxs[b]))
+}
+
+func TestTracerStartSpanRetainsHookCtx(t *testing.T) {
+	originalStart := start
+	t.Cleanup(func() { start = originalStart })
+
+	var weakHookCtx weak.Pointer[byte]
+	start = func(ctx context.Context, _ *span, _ *trace.SpanContext, _ *bool, _ *trace.SpanContext) {
+		ctxAddr := (*byte)(reflect.ValueOf(ctx).UnsafePointer())
+		weakHookCtx = weak.Make(ctxAddr)
+	}
+
+	tr := TracerProvider().Tracer(tName)
+	_, s := tr.Start(t.Context(), "span")
+	runtime.GC()
+	assert.NotNil(t, weakHookCtx.Value(), "hook context collected while span is alive")
+	runtime.KeepAlive(s)
 }
 
 func TestTracerConcurrentSafe(t *testing.T) {

@@ -18,10 +18,12 @@ with further details in the [versioning policy](VERSIONING.md).
 ### Added
 
 - Add experimental `WithBinding` support for `Int64Counter`, `Float64Counter`, `Int64UpDownCounter`, and `Float64UpDownCounter` Sum aggregation in `go.opentelemetry.io/otel/sdk/metric/x`. (#9590)
-- Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
-  It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
-  Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
-  Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
+
+### Changed
+
+- Move the Auto SDK used by the default global tracer from `go.opentelemetry.io/auto/sdk` into an internal package in `go.opentelemetry.io/otel`.
+  Applications using an auto-instrumentation agent with the default global tracer need an agent release that supports the new probe symbols.
+  Applications that call the legacy `TracerProvider()` directly can migrate to `otel.Tracer` if they can use the global provider.
 
 ### Fixed
 
@@ -35,7 +37,8 @@ with further details in the [versioning policy](VERSIONING.md).
 - Do not detect numbers in systemd unit names as container IDs with `WithContainerID` in `go.opentelemetry.io/otel/sdk/resource`. (#9628)
   Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
-- Count valid U+FFFD replacement characters toward attribute value length limits, and truncate string attribute values to empty strings when the configured limit is zero, in `go.opentelemetry.io/otel/auto/sdk`. (#9735)
+- Count valid U+FFFD replacement characters toward attribute value length limits, and truncate string attribute values to empty strings when the configured limit is zero, in the Auto SDK in `go.opentelemetry.io/otel`. (#9735)
+- Pass each new span's context to the Auto SDK start hook in `go.opentelemetry.io/otel` so agents can correlate sibling spans correctly.
 - Fall back to the next location when `/etc/machine-id`, `/var/lib/dbus/machine-id`, `/etc/hostid` or the `kenv` output is empty in `go.opentelemetry.io/otel/sdk/resource`, instead of reporting an empty `host.id`. Return an error when `IOPlatformUUID` on macOS or `MachineGuid` on Windows is empty. (#9687)
 - Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
