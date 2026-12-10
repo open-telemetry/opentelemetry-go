@@ -8,7 +8,6 @@ require (
 	github.com/go-logr/stdr v1.2.2
 	github.com/google/go-cmp v0.7.0
 	github.com/stretchr/testify v1.12.1
-	go.opentelemetry.io/auto/sdk v1.2.2
 	go.opentelemetry.io/otel/log v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
@@ -21,5 +20,3 @@ replace go.opentelemetry.io/otel/trace => ./trace
 replace go.opentelemetry.io/otel/metric => ./metric
 
 replace go.opentelemetry.io/otel/log => ./log
-
-replace go.opentelemetry.io/otel/log/global => ./log/global

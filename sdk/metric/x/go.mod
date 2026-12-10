@@ -17,10 +17,9 @@ require (
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/otel/log v1.48.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 )
 
 replace go.opentelemetry.io/otel/trace => ../../../trace
@@ -36,5 +35,3 @@ replace go.opentelemetry.io/otel/metric/x => ../../../metric/x
 replace go.opentelemetry.io/otel/sdk => ../..
 
 replace go.opentelemetry.io/otel/sdk/metric => ..
-
-replace go.opentelemetry.io/otel/log/global => ../../../log/global
