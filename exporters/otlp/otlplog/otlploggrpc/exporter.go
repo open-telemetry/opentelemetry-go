@@ -30,10 +30,9 @@ type Exporter struct {
 
 	stopped atomic.Bool
 
-	// stopCtx is canceled to abort an in-flight export when the context passed
-	// to Shutdown is done before that export completes.
-	stopCtx  context.Context
-	stopFunc context.CancelFunc
+	// stop is closed to abort an in-flight export when the context passed to
+	// Shutdown is done before that export completes.
+	stop chan struct{}
 }
 
 // This is a compile-time check that Exporter implements [log.Exporter].
@@ -56,7 +55,7 @@ func newExporter(c logClient) *Exporter {
 	var e Exporter
 	e.clientSem = make(chan struct{}, 1)
 	e.client = c
-	e.stopCtx, e.stopFunc = context.WithCancel(context.Background())
+	e.stop = make(chan struct{})
 	return &e
 }
 
@@ -87,8 +86,13 @@ func (e *Exporter) Export(ctx context.Context, records []log.Record) error {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stop := context.AfterFunc(e.stopCtx, cancel)
-	defer stop()
+	go func() {
+		select {
+		case <-e.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 
 	return e.client.UploadLogs(ctx, otlp)
 }
@@ -109,13 +113,11 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 		return nil
 	}
 
-	// Free stopCtx when no context-triggered cancellation happened.
-	defer e.stopFunc()
-
 	select {
 	case e.clientSem <- struct{}{}:
 	case <-ctx.Done():
-		e.stopFunc()
+		// Only the first Shutdown call gets here, so stop is closed once.
+		close(e.stop)
 		// The client cannot be released until the canceled export returns
 		// and gives up the semaphore.
 		e.clientSem <- struct{}{}
