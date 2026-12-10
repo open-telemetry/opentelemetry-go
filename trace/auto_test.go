@@ -1092,7 +1092,7 @@ func TestSpanAttributeDedupAndEmpty(t *testing.T) {
 			require.Len(t, s.span.Links, 1)
 			return s.span.Links[0].Attrs, s.span.Links[0].DroppedAttrs
 		}},
-		{"link creation", func(_ *testing.T, in ...attribute.KeyValue) ([]telemetry.Attr, uint32) {
+		{"link creation", func(t *testing.T, in ...attribute.KeyValue) ([]telemetry.Attr, uint32) {
 			s := spanBuilder{Options: []SpanStartOption{WithLinks(Link{
 				SpanContext: spanContext0,
 				Attributes:  in,
