@@ -35,6 +35,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Do not detect numbers in systemd unit names as container IDs with `WithContainerID` in `go.opentelemetry.io/otel/sdk/resource`. (#9628)
   Previously, on hosts that are not containers, numbers from systemd cgroup paths such as `/user.slice/user-1000.slice/session-2.scope` were reported as `container.id`.
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
+- Count valid U+FFFD replacement characters toward attribute value length limits, and truncate string attribute values to empty strings when the configured limit is zero, in `go.opentelemetry.io/otel/auto/sdk`. (#9735)
 - Fall back to the next location when `/etc/machine-id`, `/var/lib/dbus/machine-id`, `/etc/hostid` or the `kenv` output is empty in `go.opentelemetry.io/otel/sdk/resource`, instead of reporting an empty `host.id`. Return an error when `IOPlatformUUID` on macOS or `MachineGuid` on Windows is empty. (#9687)
 - Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
