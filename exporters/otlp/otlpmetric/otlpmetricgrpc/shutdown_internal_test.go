@@ -14,7 +14,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 func TestExporterExportAfterShutdownReportsShutdown(t *testing.T) {
@@ -91,6 +94,23 @@ func TestExporterConcurrentShutdownHonorsContext(t *testing.T) {
 	assert.NoError(t, <-firstErr)
 }
 
+// Shutdown with a done context and no export in flight must take the free
+// semaphore instead of closing stop. With a single select it chose at random.
+func TestExporterShutdownIdleKeepsStopOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 100 {
+		exp, err := New(t.Context(), WithEndpoint("127.0.0.1:0"), WithInsecure())
+		require.NoError(t, err)
+		_ = exp.Shutdown(ctx)
+		select {
+		case <-exp.stop:
+			t.Fatal("Shutdown closed stop with no export in flight")
+		default:
+		}
+	}
+}
+
 func TestExporterQueuedExportAfterShutdownTimeout(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var startedOnce, releaseOnce sync.Once
@@ -129,6 +149,69 @@ func TestExporterQueuedExportAfterShutdownTimeout(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("queued Export did not return")
 	}
+}
+
+// An export rejected because Shutdown's context expired must be recorded as a
+// failure by the self-observability instrumentation, not with an OK status.
+func TestExporterQueuedExportAfterShutdownTimeoutRecordsFailure(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+	reader := sdkmetric.NewManualReader()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	url := startBlockingServer(t, &startedOnce, started, release)
+	t.Cleanup(unblock)
+
+	exp, err := New(
+		t.Context(),
+		WithEndpoint(url),
+		WithInsecure(),
+		WithTimeout(time.Minute),
+		WithRetry(RetryConfig{Enabled: false}),
+	)
+	require.NoError(t, err)
+
+	rm := &metricdata.ResourceMetrics{}
+	go func() { _ = exp.Export(t.Context(), rm) }()
+	<-started
+
+	queued := make(chan error, 1)
+	go func() { queued <- exp.Export(t.Context(), rm) }()
+	time.Sleep(100 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, exp.Shutdown(ctx), context.DeadlineExceeded)
+	require.ErrorIs(t, <-queued, errShutdown)
+
+	var got metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &got))
+
+	statusKey := semconv.RPCStatusCode("").Key
+	var unknownFailures int
+	for _, sm := range got.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			h, ok := m.Data.(metricdata.Histogram[float64])
+			if !ok {
+				continue
+			}
+			for _, dp := range h.DataPoints {
+				if _, failed := dp.Attributes.Value(semconv.ErrorTypeKey); !failed {
+					continue
+				}
+				status, _ := dp.Attributes.Value(statusKey)
+				assert.NotEqual(t, "OK", status.AsString(), "failed export recorded with OK status")
+				if status.AsString() == "Unknown" {
+					unknownFailures++
+				}
+			}
+		}
+	}
+	assert.Positive(t, unknownFailures, "export rejected after shutdown is recorded as a failure")
 }
 
 // startBlockingServer returns the address of a gRPC server that accepts

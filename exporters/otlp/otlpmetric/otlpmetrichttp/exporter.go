@@ -90,8 +90,9 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 	var upErr error
 	select {
 	case <-e.stop:
-		// Shutdown's context expired and it closed stop. Report
-		// that, not the cancellation Shutdown used to stop an earlier export.
+		// Shutdown's context expired and it closed stop. Return errShutdown
+		// rather than the context.Canceled that Shutdown used to abort an
+		// earlier export, which this export did not cause.
 		upErr = errShutdown
 	default:
 		uploadCtx, release := e.cancelOnStop(ctx)
@@ -170,14 +171,22 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 	}
 	defer close(e.shutdownDone)
 
+	// Try to acquire the semaphore before looking at ctx: if both are ready, a
+	// single select picks at random and could cancel an export needlessly.
 	select {
 	case e.clientSem <- struct{}{}:
-	case <-ctx.Done():
-		// Only the first Shutdown call gets here, so stop is closed once.
-		close(e.stop)
-		// The client cannot be released until the canceled export returns
-		// and gives up the semaphore.
-		e.clientSem <- struct{}{}
+	default:
+		// An export is in flight. Wait for it, but cancel it if ctx is done
+		// first.
+		select {
+		case e.clientSem <- struct{}{}:
+		case <-ctx.Done():
+			// Only the first Shutdown call gets here, so stop is closed once.
+			close(e.stop)
+			// The client cannot be released until the canceled export returns
+			// and gives up the semaphore.
+			e.clientSem <- struct{}{}
+		}
 	}
 	client := e.client
 	e.client = shutdownClient{}

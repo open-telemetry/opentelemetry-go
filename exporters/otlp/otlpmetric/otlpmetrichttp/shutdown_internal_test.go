@@ -91,6 +91,23 @@ func TestExporterConcurrentShutdownHonorsContext(t *testing.T) {
 	assert.NoError(t, <-firstErr)
 }
 
+// Shutdown with a done context and no export in flight must take the free
+// semaphore instead of closing stop. With a single select it chose at random.
+func TestExporterShutdownIdleKeepsStopOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 100 {
+		exp, err := New(t.Context(), WithEndpoint("127.0.0.1:0"), WithInsecure())
+		require.NoError(t, err)
+		_ = exp.Shutdown(ctx)
+		select {
+		case <-exp.stop:
+			t.Fatal("Shutdown closed stop with no export in flight")
+		default:
+		}
+	}
+}
+
 func TestExporterQueuedExportAfterShutdownTimeout(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var startedOnce, releaseOnce sync.Once
