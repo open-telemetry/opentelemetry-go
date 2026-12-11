@@ -11,8 +11,24 @@ They may be changed in backwards-incompatible ways, or removed entirely.
 
 ## Features
 
+- [Finish](#finish)
 - [MeterConfigurator](#meterconfigurator)
 - [View Enabled and Opt-In Instruments](#view-enabled-and-opt-in-instruments)
+
+### Finish
+
+`WithFinish()` enables the optional `go.opentelemetry.io/otel/metric/x.Finisher` interface on all eight synchronous instrument types created directly from the configured provider.
+Finish supports Sum aggregation on Counters, UpDownCounters, and Histograms; LastValue on Gauges; and explicit bucket Histogram aggregation on every synchronous instrument, including streams selected through Views.
+Exponential Histogram streams do not yet support Finish.
+
+Pass the complete recording attributes to `Finish(ctx, attrs...)`.
+For supported streams, Finish applies each stream's attribute filter and makes any remaining aggregation available for one final collection per reader before releasing the series.
+A measurement before that collection cancels the pending Finish.
+Calling Finish without attributes selects only the series recorded without attributes, and shared cardinality overflow cannot be finished.
+
+Use a type assertion to detect `Finisher`, as shown in the [Histogram example](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/metric/x#example-WithFinish-Histogram).
+Global proxy instruments obtained before provider registration cannot acquire the optional interface later.
+Combining `WithFinish()` with `WithBinding()` or `WithMeterConfigurator()` is not supported.
 
 ### MeterConfigurator
 

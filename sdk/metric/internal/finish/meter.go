@@ -7,6 +7,8 @@ import "go.opentelemetry.io/otel/metric"
 
 // Factory constructs Finish-aware synchronous instruments.
 type Factory interface {
+	Int64Histogram(string, ...metric.Int64HistogramOption) (metric.Int64Histogram, error)
+	Float64Histogram(string, ...metric.Float64HistogramOption) (metric.Float64Histogram, error)
 	Int64Counter(string, ...metric.Int64CounterOption) (metric.Int64Counter, error)
 	Float64Counter(string, ...metric.Float64CounterOption) (metric.Float64Counter, error)
 	Int64UpDownCounter(string, ...metric.Int64UpDownCounterOption) (metric.Int64UpDownCounter, error)
@@ -53,4 +55,15 @@ func (m *meter) Float64UpDownCounter(
 	options ...metric.Float64UpDownCounterOption,
 ) (metric.Float64UpDownCounter, error) {
 	return m.factory.Float64UpDownCounter(name, options...)
+}
+
+func (m *meter) Int64Histogram(name string, options ...metric.Int64HistogramOption) (metric.Int64Histogram, error) {
+	return m.factory.Int64Histogram(name, options...)
+}
+
+func (m *meter) Float64Histogram(
+	name string,
+	options ...metric.Float64HistogramOption,
+) (metric.Float64Histogram, error) {
+	return m.factory.Float64Histogram(name, options...)
 }
