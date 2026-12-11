@@ -39,6 +39,9 @@ func (d detectAttributes) Detect(context.Context) (*Resource, error) {
 }
 
 // WithDetectors adds detectors to be evaluated for the configured resource.
+// Detectors run in the order they are supplied, and when two detectors set
+// the same attribute key the value from the later detector wins. See [Detect]
+// for how detector errors are handled.
 func WithDetectors(detectors ...Detector) Option {
 	return detectorsOption{detectors: detectors}
 }
@@ -67,7 +70,9 @@ func WithHostID() Option {
 	return WithDetectors(hostIDDetector{})
 }
 
-// WithTelemetrySDK adds TelemetrySDK version info to the configured resource.
+// WithTelemetrySDK adds the telemetry.sdk.name, telemetry.sdk.language and
+// telemetry.sdk.version attributes, which identify this SDK, to the configured
+// resource.
 func WithTelemetrySDK() Option {
 	return WithDetectors(telemetrySDK{})
 }
@@ -196,7 +201,10 @@ func WithContainerID() Option {
 	return WithDetectors(cgroupContainerIDDetector{})
 }
 
-// WithService adds all the Service attributes to the configured Resource.
+// WithService adds the service.name and service.instance.id attributes to the
+// configured Resource. service.name defaults to "unknown_service:" followed by
+// the executable name, and service.instance.id is a randomly generated UUID.
+// Use [WithFromEnv] to also add values set through environment variables.
 func WithService() Option {
 	return WithDetectors(
 		defaultServiceInstanceIDDetector{},

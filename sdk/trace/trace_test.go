@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -25,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
+	"go.opentelemetry.io/otel/sdk/internal/attrnorm"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
@@ -1310,6 +1313,108 @@ func TestRecordErrorAllowsReentrantErrorFormatting(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("RecordError deadlocked while formatting a reentrant error")
 	}
+}
+
+type ptrRecvError struct{ msg string }
+
+func (e *ptrRecvError) Error() string { return e.msg }
+
+type valueRecvError struct{}
+
+func (valueRecvError) Error() string { return "boom" }
+
+type nilSafeError struct{}
+
+func (*nilSafeError) Error() string { return "nil-safe" }
+
+type panicError struct{}
+
+func (panicError) Error() string { panic("boom") }
+
+type nilPanicError struct{}
+
+func (nilPanicError) Error() string { panic(nil) }
+
+func TestRecordErrorTypedNil(t *testing.T) {
+	const pkg = "*trace."
+	testcases := []struct {
+		name string
+		err  error
+		want []attribute.KeyValue
+	}{
+		{
+			name: "pointer receiver Error",
+			err:  (*ptrRecvError)(nil),
+			want: []attribute.KeyValue{semconv.ExceptionType(pkg + "ptrRecvError")},
+		},
+		{
+			name: "value receiver Error",
+			err:  (*valueRecvError)(nil),
+			want: []attribute.KeyValue{semconv.ExceptionType(pkg + "valueRecvError")},
+		},
+		{
+			name: "nil-safe Error",
+			err:  (*nilSafeError)(nil),
+			want: []attribute.KeyValue{
+				semconv.ExceptionType(pkg + "nilSafeError"),
+				semconv.ExceptionMessage("nil-safe"),
+			},
+		},
+		{
+			name: "empty message",
+			err:  &ptrRecvError{},
+			want: []attribute.KeyValue{
+				semconv.ExceptionType(pkg + "ptrRecvError"),
+				semconv.ExceptionMessage(""),
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			te := NewTestExporter()
+			tp := NewTracerProvider(WithSyncer(te), WithResource(resource.Empty()))
+			_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+
+			require.NotPanics(t, func() { span.RecordError(tc.err) })
+			span.End()
+
+			got := te.Spans()
+			require.Len(t, got, 1)
+			require.Len(t, got[0].events, 1)
+			assert.Equal(t, tc.want, got[0].events[0].Attributes)
+		})
+	}
+
+	t.Run("other panics propagate", func(t *testing.T) {
+		tp := NewTracerProvider()
+		_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+		assert.PanicsWithValue(t, "boom", func() { span.RecordError(panicError{}) })
+		assert.PanicsWithValue(t, "boom", func() { span.RecordError(&panicError{}) })
+	})
+}
+
+func TestRecordErrorNilPanicPropagates(t *testing.T) {
+	// With GODEBUG=panicnil=1, recover returns nil for panic(nil), so a
+	// recover-based check cannot tell it apart from a normal return.
+	const env = "OTEL_TEST_RECORD_ERROR_PANICNIL"
+	if os.Getenv(env) != "1" {
+		cmd := exec.CommandContext(
+			t.Context(),
+			os.Args[0],
+			"-test.run=^TestRecordErrorNilPanicPropagates$",
+		)
+		cmd.Env = append(os.Environ(), env+"=1", "GODEBUG=panicnil=1")
+
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "subprocess output:\n%s", output)
+		return
+	}
+
+	tp := NewTracerProvider()
+	_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+	assert.Panics(t, func() { span.RecordError(nilPanicError{}) })
+	assert.Panics(t, func() { span.RecordError(&nilPanicError{}) })
 }
 
 func TestRecordErrorAfterEnd(t *testing.T) {
@@ -3385,4 +3490,183 @@ func BenchmarkTraceStart(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestSpanLinkCopiesAttributes(t *testing.T) {
+	ctx := t.Context()
+	newAttrs := func() []attribute.KeyValue {
+		return []attribute.KeyValue{
+			attribute.String("key", "before"),
+			attribute.String("other", "before"),
+		}
+	}
+
+	tests := []struct {
+		name        string
+		limit       int
+		record      func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span
+		wantAttrs   int
+		wantDropped int
+	}{
+		{
+			name:  "AddLink",
+			limit: -1,
+			record: func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span {
+				_, span := tr.Start(ctx, "test")
+				span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+				return span
+			},
+			wantAttrs: 2,
+		},
+		{
+			name:  "WithLinks",
+			limit: -1,
+			record: func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span {
+				_, span := tr.Start(
+					ctx, "test",
+					trace.WithLinks(trace.Link{SpanContext: sc, Attributes: attrs}),
+				)
+				return span
+			},
+			wantAttrs: 2,
+		},
+		{
+			name:  "AttributePerLinkCountLimit",
+			limit: 1,
+			record: func(tr trace.Tracer, attrs []attribute.KeyValue) trace.Span {
+				_, span := tr.Start(ctx, "test")
+				span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+				return span
+			},
+			wantAttrs:   1,
+			wantDropped: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+				AttributePerLinkCountLimit: tt.limit,
+				LinkCountLimit:             -1,
+			}))
+			attrs := newAttrs()
+			span := tt.record(tp.Tracer("test"), attrs)
+			// The caller owns the slice and may reuse it after the call returns.
+			for i := range attrs {
+				attrs[i] = attribute.String(string(attrs[i].Key), "after")
+			}
+			span.End()
+
+			links := span.(*recordingSpan).snapshot().Links()
+			if len(links) != 1 {
+				t.Fatalf("links = %d, want 1", len(links))
+			}
+			got := links[0]
+			if len(got.Attributes) != tt.wantAttrs {
+				t.Fatalf("attributes = %d, want %d", len(got.Attributes), tt.wantAttrs)
+			}
+			if got.DroppedAttributeCount != tt.wantDropped {
+				t.Errorf("dropped = %d, want %d", got.DroppedAttributeCount, tt.wantDropped)
+			}
+			for _, kv := range got.Attributes {
+				if v := kv.Value.AsString(); v != "before" {
+					t.Errorf("attribute %q = %q, want %q", kv.Key, v, "before")
+				}
+			}
+		})
+	}
+}
+
+func TestAddLinkAllocations(t *testing.T) {
+	attrs := make([]attribute.KeyValue, 128)
+	for i := range attrs {
+		attrs[i] = attribute.String(fmt.Sprintf("key%d", i), "value")
+	}
+	// A map value with a duplicate key needs normalization, so
+	// KeyValuesDedupLimitDepth returns a fresh slice.
+	normalized := []attribute.KeyValue{
+		attribute.Map("map", attribute.String("key", "one"), attribute.String("key", "two")),
+	}
+
+	// The count limit drops every attribute, so the copy is skipped and the
+	// caller's slice is never touched.
+	t.Run("countLimitDropsAll", func(t *testing.T) {
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: 0,
+			LinkCountLimit:             1,
+		}))
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+		}); allocs != 0 {
+			t.Errorf("allocations per AddLink = %v, want 0 when the count limit drops every attribute", allocs)
+		}
+	})
+
+	// LinkCountLimit drops the link entirely, so copying its attributes
+	// before s.links.add would only be discarded.
+	t.Run("linkCountLimitDropsLink", func(t *testing.T) {
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: -1,
+			LinkCountLimit:             0,
+		}))
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+		}); allocs != 0 {
+			t.Errorf("allocations per AddLink = %v, want 0 when LinkCountLimit drops the link", allocs)
+		}
+	})
+
+	// LinkCountLimit drops the link, so its attributes must not be normalized
+	// either: normalization allocates, and nothing would read the result.
+	t.Run("linkCountLimitSkipsNormalization", func(t *testing.T) {
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: -1,
+			LinkCountLimit:             0,
+		}))
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: normalized})
+		}); allocs != 0 {
+			t.Errorf(
+				"allocations per AddLink = %v, want 0 when LinkCountLimit drops the link before normalization",
+				allocs,
+			)
+		}
+	})
+
+	t.Run("normalizationReplacedSlice", func(t *testing.T) {
+		// Normalization already allocates its own slice, so AddLink must not
+		// allocate more than KeyValuesDedupLimitDepth does on its own.
+		baseline := testing.AllocsPerRun(100, func() {
+			_, _, _ = attrnorm.KeyValuesDedupLimitDepth(normalized, -1)
+		})
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: -1,
+			LinkCountLimit:             1,
+		}))
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: normalized})
+		}); allocs != baseline {
+			t.Errorf(
+				"allocations per AddLink = %v, want the %v normalization allocates without the extra copy",
+				allocs, baseline,
+			)
+		}
+	})
+
+	t.Run("callerSliceIsCopied", func(t *testing.T) {
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributePerLinkCountLimit: -1,
+			LinkCountLimit:             1,
+		}))
+		_, span := tp.Tracer("test").Start(t.Context(), "test")
+		if allocs := testing.AllocsPerRun(100, func() {
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+		}); allocs != 1 {
+			t.Errorf("allocations per AddLink = %v, want 1 for copying the caller's slice", allocs)
+		}
+	})
 }
