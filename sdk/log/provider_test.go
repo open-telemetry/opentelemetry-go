@@ -6,8 +6,11 @@ package log
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +18,7 @@ import (
 	"weak"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
@@ -25,8 +29,12 @@ import (
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/noop"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 const envVarResourceAttributes = "OTEL_RESOURCE_ATTRIBUTES"
@@ -727,6 +735,255 @@ func TestLoggerProviderReleasesLoggers(t *testing.T) {
 	live.Emit(t.Context(), log.Record{})
 	require.Len(t, proc.records, 1)
 	require.Equal(t, "scope", proc.records[0].InstrumentationScope().Name)
+}
+
+func TestLoggerProviderMeterHandoffAfterGC(t *testing.T) {
+	const childEnv = "OTEL_GO_TEST_LOGGER_METER_HANDOFF"
+	if os.Getenv(childEnv) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoggerProviderMeterHandoffAfterGC$")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+		return
+	}
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	p := NewLoggerProvider()
+	discarded := weak.Make(p.Logger("diagnostics").(*logger))
+	for range 5 {
+		runtime.GC()
+		if discarded.Value() == nil {
+			break
+		}
+	}
+	require.Nil(t, discarded.Value(), "diagnostics logger is still reachable")
+
+	var called bool
+	global.SetLogger(funcr.New(func(_, msg string) {
+		if strings.Contains(msg, "Meter created") {
+			called = true
+			p.Logger("diagnostics")
+		}
+	}, funcr.Options{Verbosity: 4}))
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+	require.True(t, called, "meter handoff did not invoke the logger")
+}
+
+func TestLoggerProviderConstructionDoesNotCreateMeter(t *testing.T) {
+	const childEnv = "OTEL_GO_TEST_LOGGER_CONSTRUCTION_METER"
+	if mode := os.Getenv(childEnv); mode != "" {
+		t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+		if mode == "handoff" {
+			otel.GetMeterProvider().Meter("boot")
+		} else {
+			otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+		}
+
+		var called int
+		global.SetLogger(funcr.New(func(_, msg string) {
+			if strings.Contains(msg, "Meter created") {
+				called++
+				if called < 4 {
+					_ = NewLoggerProvider()
+				}
+			}
+		}, funcr.Options{Verbosity: 4}))
+		if mode == "handoff" {
+			otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+			require.Equal(t, 1, called, "handoff callback should not create another meter")
+		} else {
+			_ = NewLoggerProvider()
+			require.Zero(t, called, "provider construction should not create a meter")
+		}
+		return
+	}
+
+	for _, mode := range []string{"handoff", "installed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLoggerProviderConstructionDoesNotCreateMeter$")
+			cmd.Env = append(os.Environ(), childEnv+"="+mode)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(output))
+		})
+	}
+}
+
+func TestLoggerProviderObservabilityFlagAtFirstLogger(t *testing.T) {
+	original := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	reader := sdkmetric.NewManualReader()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+
+	disabled := NewLoggerProvider()
+	disabled.Logger("before").Emit(t.Context(), log.Record{})
+	pending := NewLoggerProvider()
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	disabled.Logger("still-disabled").Emit(t.Context(), log.Record{})
+	pending.Logger("enabled").Emit(t.Context(), log.Record{})
+	new(LoggerProvider).Logger("zero").Emit(t.Context(), log.Record{})
+
+	require.Equal(t, int64(2), collectLogCreatedCount(t, reader))
+}
+
+func TestLoggerProviderObservabilityMeterBinding(t *testing.T) {
+	original := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	firstReader := sdkmetric.NewManualReader()
+	secondReader := sdkmetric.NewManualReader()
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(firstReader)))
+	p := NewLoggerProvider()
+	p.Logger("first")
+
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(secondReader)))
+	p.Logger("second").Emit(t.Context(), log.Record{})
+
+	require.Equal(t, int64(1), collectLogCreatedCount(t, firstReader))
+	require.Zero(t, collectLogCreatedCount(t, secondReader))
+}
+
+func TestLoggerProviderObservabilityRetriesRegistration(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	original := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(original) })
+	invalidView := sdkmetric.NewView(
+		sdkmetric.Instrument{Name: (otelconv.SDKLogCreated{}).Name()},
+		sdkmetric.Stream{Aggregation: sdkmetric.AggregationLastValue{}},
+	)
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(sdkmetric.NewManualReader()),
+		sdkmetric.WithView(invalidView),
+	))
+
+	originalHandler := otel.GetErrorHandler()
+	t.Cleanup(func() { otel.SetErrorHandler(originalHandler) })
+	var registrationErrors []error
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+		registrationErrors = append(registrationErrors, err)
+	}))
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	p := NewLoggerProvider()
+	l := p.Logger("scope")
+	require.Len(t, registrationErrors, 1)
+	require.ErrorContains(t, registrationErrors[0], "failed to create log created metric")
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false") // The initial opt-in still applies.
+	reader := sdkmetric.NewManualReader()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	require.Same(t, l, p.Logger("scope"), "retry registration even on a cache hit")
+	l.Emit(t.Context(), log.Record{})
+
+	require.Equal(t, int64(1), collectLogCreatedCount(t, reader))
+	require.Len(t, registrationErrors, 1)
+}
+
+func TestLoggerProviderObservabilityRetryConcurrentSafe(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	reader := sdkmetric.NewManualReader()
+	releaseRetry := make(chan struct{})
+	mp := &retryMeterProvider{
+		MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)),
+		retryStarted:  make(chan struct{}),
+		releaseRetry:  releaseRetry,
+	}
+	original, originalHandler := otel.GetMeterProvider(), otel.GetErrorHandler()
+	t.Cleanup(func() {
+		otel.SetMeterProvider(original)
+		otel.SetErrorHandler(originalHandler)
+	})
+	otel.SetMeterProvider(mp.MeterProvider)
+	otel.SetMeterProvider(mp)
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	p := NewLoggerProvider()
+	before := p.Logger("before")
+
+	ctx := t.Context()
+	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	await := func(ch <-chan struct{}, failure string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-deadline.Done():
+			t.Fatal(failure)
+		}
+	}
+
+	var workers sync.WaitGroup
+	release := sync.OnceFunc(func() { close(releaseRetry) })
+	defer func() {
+		release()
+		workers.Wait()
+	}()
+	workers.Go(func() { p.Logger("retry") })
+	await(mp.retryStarted, "counter registration retry did not start")
+
+	var during log.Logger
+	callsReturned := make(chan struct{})
+	workers.Go(func() {
+		during = p.Logger("during")
+		before.Emit(ctx, log.Record{})
+		close(callsReturned)
+
+		// The same signal releases registration, leaving this read unordered
+		// with counter publication under the race detector.
+		<-releaseRetry
+		before.Emit(ctx, log.Record{})
+	})
+	await(callsReturned, "Logger or Emit blocked during counter registration retry")
+	require.Equal(t, int64(2), mp.attempts.Load(), "a concurrent call started another registration")
+	require.Zero(t, collectLogCreatedCount(t, reader))
+	release()
+	workers.Wait()
+
+	count := collectLogCreatedCount(t, reader)
+	before.Emit(ctx, log.Record{})
+	during.Emit(ctx, log.Record{})
+	require.Equal(t, count+2, collectLogCreatedCount(t, reader))
+}
+
+type retryMeterProvider struct {
+	metric.MeterProvider
+	attempts     atomic.Int64
+	retryStarted chan struct{}
+	releaseRetry <-chan struct{}
+}
+
+func (p *retryMeterProvider) Meter(name string, opts ...metric.MeterOption) metric.Meter {
+	switch p.attempts.Add(1) {
+	case 1:
+		return &errMeter{err: assert.AnError}
+	case 2:
+		close(p.retryStarted)
+		<-p.releaseRetry
+	}
+	return p.MeterProvider.Meter(name, opts...)
+}
+
+func collectLogCreatedCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
+	t.Helper()
+	var data metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &data))
+	var count int64
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name == (otelconv.SDKLogCreated{}).Name() {
+				for _, point := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					count += point.Value
+				}
+			}
+		}
+	}
+	return count
 }
 
 func TestLoggerProviderSweepRebuildsBelowQuarterOccupancy(t *testing.T) {

@@ -25,6 +25,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- Prevent deadlocks when `go.opentelemetry.io/otel/sdk/log` recreates a collected logger during `SetMeterProvider`. The logger provider reuses a successfully registered SDK log counter and can retry registration after an error. (#9797)
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
 - Record a copy of the attributes attached to a span link, so a caller that reuses or modifies the `trace.Link` attribute slice after `AddLink` or `trace.WithLinks` no longer changes the recorded span in `go.opentelemetry.io/otel/sdk/trace`. (#9623)

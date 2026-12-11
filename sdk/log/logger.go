@@ -39,24 +39,13 @@ type logger struct {
 
 	provider             *LoggerProvider
 	instrumentationScope instrumentation.Scope
-
-	// recCntIncr increments the count of log records created. It will be nil
-	// if observability is disabled.
-	recCntIncr func(context.Context)
 }
 
 func newLogger(p *LoggerProvider, scope instrumentation.Scope) *logger {
-	l := &logger{
+	return &logger{
 		provider:             p,
 		instrumentationScope: scope,
 	}
-
-	var err error
-	l.recCntIncr, err = newRecordCounterIncr()
-	if err != nil {
-		otel.Handle(err)
-	}
-	return l
 }
 
 func (l *logger) Emit(ctx context.Context, r log.Record) {
@@ -67,7 +56,7 @@ func (l *logger) Emit(ctx context.Context, r log.Record) {
 		}
 		// Emit remains observable without processors, but no lifecycle
 		// admission or SDK record construction is needed.
-		l.recordCreated(ctx)
+		l.provider.inst.Load().recordCreated(ctx)
 		return
 	}
 
@@ -82,7 +71,7 @@ func (l *logger) emit(ctx context.Context, r log.Record, processors []Processor)
 	}
 	defer l.provider.endProcessorOperation()
 
-	l.recordCreated(ctx)
+	l.provider.inst.Load().recordCreated(ctx)
 	newRecord := l.newRecord(ctx, r)
 	var errs []error
 	for _, processor := range processors {
@@ -91,12 +80,6 @@ func (l *logger) emit(ctx context.Context, r log.Record, processors []Processor)
 		}
 	}
 	return errs
-}
-
-func (l *logger) recordCreated(ctx context.Context) {
-	if l.recCntIncr != nil {
-		l.recCntIncr(ctx)
-	}
 }
 
 // Enabled returns true if at least one Processor held by the LoggerProvider
