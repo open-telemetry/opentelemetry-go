@@ -52,6 +52,133 @@ func TestAtomicSumAddIntConcurrentSafe(t *testing.T) {
 	assert.Equal(t, int64(15), aSum.load())
 }
 
+func TestCumulativeCounterLoadConcurrentSnapshot(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("requires concurrent execution")
+	}
+
+	var counter cumulativeCounter[float64]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 1_000_000 {
+			counter.add(0.5)
+			counter.add(1)
+		}
+	}()
+
+	for {
+		select {
+		case <-done:
+			return
+		default:
+			got := int64(counter.load() * 2)
+			// Valid prefixes of the .5, 1 sequence are congruent to 0 or 1
+			// modulo 3. A remainder of 2 is a mixed snapshot.
+			if got%3 == 2 {
+				t.Fatalf("observed impossible cumulative sum: %v", float64(got)/2)
+			}
+		}
+	}
+}
+
+func TestCumulativeCounterLoadConcurrentUpDownSnapshot(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("requires concurrent execution")
+	}
+
+	// A single writer repeats +1, +0.5, -0.5, -1, so the only totals that
+	// are ever recorded are 0, 1, and 1.5. Mixing the whole and fractional
+	// words of different moments can yield 0.5 or 2 even when each word
+	// individually returns to an earlier value.
+	var counter cumulativeCounter[float64]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 500_000 {
+			counter.add(1)
+			counter.add(0.5)
+			counter.add(-0.5)
+			counter.add(-1)
+		}
+	}()
+
+	for {
+		select {
+		case <-done:
+			assert.InDelta(t, 0.0, counter.load(), 0)
+			return
+		default:
+			switch got := counter.load(); got {
+			case 0, 1, 1.5:
+			default:
+				t.Fatalf("observed impossible cumulative sum: %v", got)
+			}
+		}
+	}
+}
+
+func TestCumulativeCounterLoadMultipleFractionalWriters(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("requires concurrent execution")
+	}
+
+	// Several writers keep recording fractional values while a reader loads
+	// repeatedly. The reader must keep making progress, and the final value
+	// must account for every add.
+	const (
+		writers = 4
+		adds    = 100_000
+	)
+	var counter cumulativeCounter[float64]
+	// Writers keep recording until the reader loop has completed at least
+	// one load, so loads overlap in-flight writers no matter how the
+	// goroutines are scheduled.
+	var loads, recorded atomic.Int64
+	var wg sync.WaitGroup
+	for range writers {
+		wg.Go(func() {
+			var i int64
+			for ; i < adds || loads.Load() == 0; i++ {
+				counter.add(0.5)
+			}
+			recorded.Add(i)
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	for {
+		select {
+		case <-done:
+			assert.Positive(t, loads.Load())
+			assert.InDelta(t, float64(recorded.Load())*0.5, counter.load(), 0)
+			return
+		default:
+			counter.load()
+			loads.Add(1)
+		}
+	}
+}
+
+func TestCumulativeCounterInt64(t *testing.T) {
+	var counter cumulativeCounter[int64]
+	counter.add(2)
+	counter.add(-5)
+	assert.Equal(t, int64(-3), counter.load())
+}
+
+func TestCumulativeCounterFloat64(t *testing.T) {
+	var counter cumulativeCounter[float64]
+	counter.add(1)
+	counter.add(0.25)
+	counter.add(-0.5)
+	assert.InDelta(t, 0.75, counter.load(), 0)
+}
+
 func TestAtomicCounterInt64Precision(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -132,6 +259,92 @@ func benchmarkAtomicCounter[N int64 | float64](b *testing.B) {
 			}
 		})
 		assert.Equal(b, N(2), v)
+	})
+}
+
+func BenchmarkCumulativeCounter(b *testing.B) {
+	b.Run("Int64", benchmarkCumulativeCounter[int64])
+	b.Run("Float64", benchmarkCumulativeCounter[float64])
+}
+
+func benchmarkCumulativeCounter[N int64 | float64](b *testing.B) {
+	b.Run("add", func(b *testing.B) {
+		var a cumulativeCounter[N]
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				a.add(2)
+			}
+		})
+	})
+	b.Run("load", func(b *testing.B) {
+		var a cumulativeCounter[N]
+		a.add(2)
+		b.RunParallel(func(pb *testing.PB) {
+			// Each worker keeps its own result so workers do not race on a
+			// shared variable. A worker can get no iterations at all.
+			v, ran := N(0), false
+			for pb.Next() {
+				v, ran = a.load(), true
+			}
+			if ran {
+				assert.Equal(b, N(2), v)
+			}
+		})
+	})
+	b.Run("add/load", func(b *testing.B) {
+		var a cumulativeCounter[N]
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					a.load()
+				}
+			}
+		})
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				a.add(2)
+			}
+		})
+		close(stop)
+		wg.Wait()
+	})
+}
+
+func BenchmarkCumulativeCounterFloat64Fractional(b *testing.B) {
+	b.Run("add", func(b *testing.B) {
+		var a cumulativeCounter[float64]
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				a.add(2.5)
+			}
+		})
+	})
+	b.Run("add/load", func(b *testing.B) {
+		var a cumulativeCounter[float64]
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					a.load()
+				}
+			}
+		})
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				a.add(2.5)
+			}
+		})
+		close(stop)
+		wg.Wait()
 	})
 }
 
