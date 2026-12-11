@@ -506,11 +506,12 @@ func TestConfig(t *testing.T) {
 			}
 		}
 		// Drop the results the priming requests did not use.
-		for drained := false; !drained; {
+	drain:
+		for {
 			select {
 			case <-rCh:
 			default:
-				drained = true
+				break drain
 			}
 		}
 		for range queued {
@@ -549,7 +550,7 @@ func TestConfig(t *testing.T) {
 		assert.Positive(t, boundedRequests(), "collector received no requests")
 
 		time.Sleep(50 * time.Millisecond)
-		boundedRequests() // Discard requests still in flight when Export returned.
+		_ = boundedRequests() // Discard requests still in flight when Export returned.
 		time.Sleep(50 * time.Millisecond)
 		assert.Zero(t, boundedRequests(), "requests continued after the export timeout")
 	})
