@@ -76,11 +76,15 @@ func TestLogLoggerConcurrentSafe(t *testing.T) {
 type testLoggerProvider struct {
 	embedded.LoggerProvider
 
-	loggers map[string]*testLogger
-	loggerN int
+	loggers  map[string]*testLogger
+	loggerN  int
+	onLogger func(string)
 }
 
 func (p *testLoggerProvider) Logger(name string, _ ...log.LoggerOption) log.Logger {
+	if p.onLogger != nil {
+		p.onLogger(name)
+	}
 	if p.loggers == nil {
 		l := &testLogger{}
 		p.loggers = map[string]*testLogger{name: l}
@@ -96,6 +100,45 @@ func (p *testLoggerProvider) Logger(name string, _ ...log.LoggerOption) log.Logg
 	l := &testLogger{}
 	p.loggers[name] = l
 	return l
+}
+
+func TestLoggerProviderReentrantDelegateInstallation(t *testing.T) {
+	p := new(loggerProvider)
+	boot := p.Logger("boot").(*logger)
+	var called bool
+	delegate := &testLoggerProvider{onLogger: func(name string) {
+		if name != "boot" {
+			return
+		}
+		called = true
+		if assert.True(t, p.mu.TryLock(), "forwarding mutex held during delegate installation") {
+			p.mu.Unlock()
+			assert.IsType(t, &testLogger{}, p.Logger("diagnostics"))
+		}
+	}}
+
+	p.setDelegate(delegate)
+	assert.True(t, called)
+	assert.IsType(t, &testLogger{}, boot.delegate.Load())
+}
+
+func TestLoggerProviderReentrantDelegatedLookup(t *testing.T) {
+	p := new(loggerProvider)
+	var called bool
+	delegate := &testLoggerProvider{onLogger: func(name string) {
+		if name != "boot" {
+			return
+		}
+		called = true
+		if assert.True(t, p.mu.TryLock(), "forwarding mutex held during delegate lookup") {
+			p.mu.Unlock()
+			assert.IsType(t, &testLogger{}, p.Logger("diagnostics"))
+		}
+	}}
+	p.setDelegate(delegate)
+
+	assert.IsType(t, &testLogger{}, p.Logger("boot"))
+	assert.True(t, called)
 }
 
 type testLogger struct {
