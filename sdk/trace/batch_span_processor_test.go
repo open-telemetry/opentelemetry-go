@@ -265,6 +265,139 @@ func TestNewBatchSpanProcessorInvalidEnvSizes(t *testing.T) {
 	}
 }
 
+func TestNewBatchSpanProcessorInvalidOptions(t *testing.T) {
+	defaultTimeout := DefaultScheduleDelay * time.Millisecond
+	for _, test := range []struct {
+		name        string
+		envs        map[string]string
+		options     []BatchSpanProcessorOption
+		wantQueue   int
+		wantBatch   int
+		wantTimeout time.Duration
+	}{
+		{
+			name: "invalid options keep positive environment values",
+			envs: map[string]string{
+				env.BatchSpanProcessorMaxQueueSizeKey:       "50",
+				env.BatchSpanProcessorMaxExportBatchSizeKey: "20",
+				env.BatchSpanProcessorScheduleDelayKey:      "250",
+			},
+			options: []BatchSpanProcessorOption{
+				WithMaxQueueSize(-1),
+				WithMaxExportBatchSize(-1),
+				WithBatchTimeout(0),
+			},
+			wantQueue:   50,
+			wantBatch:   20,
+			wantTimeout: 250 * time.Millisecond,
+		},
+		{
+			name:        "non-positive environment delay uses the default",
+			envs:        map[string]string{env.BatchSpanProcessorScheduleDelayKey: "0"},
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name:        "negative environment delay uses the default",
+			envs:        map[string]string{env.BatchSpanProcessorScheduleDelayKey: "-1"},
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(-time.Second)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name:        "overflowing negative environment delay uses the default",
+			envs:        map[string]string{env.BatchSpanProcessorScheduleDelayKey: "-211750175222111943"},
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name:        "overflowing positive environment delay uses the default",
+			envs:        map[string]string{env.BatchSpanProcessorScheduleDelayKey: "9223372036854775807"},
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name:        "negative queue",
+			options:     []BatchSpanProcessorOption{WithMaxQueueSize(-1)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name:        "negative batch",
+			options:     []BatchSpanProcessorOption{WithMaxExportBatchSize(-1)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name:        "zero timeout",
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name:        "negative timeout",
+			options:     []BatchSpanProcessorOption{WithBatchTimeout(-time.Second)},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+		{
+			name: "valid options are kept",
+			options: []BatchSpanProcessorOption{
+				WithMaxQueueSize(7),
+				WithMaxExportBatchSize(3),
+				WithBatchTimeout(time.Second),
+			},
+			wantQueue:   7,
+			wantBatch:   3,
+			wantTimeout: time.Second,
+		},
+		{
+			name: "invalid option overrides an earlier valid one",
+			options: []BatchSpanProcessorOption{
+				WithMaxQueueSize(7),
+				WithMaxQueueSize(-1),
+				WithBatchTimeout(time.Second),
+				WithBatchTimeout(0),
+			},
+			wantQueue:   DefaultMaxQueueSize,
+			wantBatch:   DefaultMaxExportBatchSize,
+			wantTimeout: defaultTimeout,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(env.BatchSpanProcessorMaxQueueSizeKey, "")
+			t.Setenv(env.BatchSpanProcessorMaxExportBatchSizeKey, "")
+			t.Setenv(env.BatchSpanProcessorScheduleDelayKey, "")
+			for k, v := range test.envs {
+				t.Setenv(k, v)
+			}
+			var processor SpanProcessor
+			require.NotPanics(t, func() {
+				processor = NewBatchSpanProcessor(&testBatchExporter{}, test.options...)
+			})
+			t.Cleanup(func() {
+				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+				assert.NoError(t, processor.Shutdown(context.Background()))
+			})
+			bsp := processor.(*batchSpanProcessor)
+			assert.Equal(t, test.wantQueue, bsp.o.MaxQueueSize)
+			assert.Equal(t, test.wantBatch, bsp.o.MaxExportBatchSize)
+			assert.Equal(t, test.wantTimeout, bsp.o.BatchTimeout)
+		})
+	}
+}
+
 func TestNewBatchSpanProcessorWithEnvOptions(t *testing.T) {
 	options := []testOption{
 		{

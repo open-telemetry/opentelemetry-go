@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,14 +97,34 @@ func NewBatchSpanProcessor(exporter SpanExporter, options ...BatchSpanProcessorO
 		maxExportBatchSize = min(DefaultMaxExportBatchSize, maxQueueSize)
 	}
 
+	// Check the raw millisecond value so a huge value cannot overflow when
+	// converted to a duration and end up positive.
+	delayMillis := env.BatchSpanProcessorScheduleDelay(DefaultScheduleDelay)
+	if delayMillis <= 0 || int64(delayMillis) > math.MaxInt64/int64(time.Millisecond) {
+		delayMillis = DefaultScheduleDelay
+	}
+	batchTimeout := time.Duration(delayMillis) * time.Millisecond
+
 	o := BatchSpanProcessorOptions{
-		BatchTimeout:       time.Duration(env.BatchSpanProcessorScheduleDelay(DefaultScheduleDelay)) * time.Millisecond,
+		BatchTimeout:       batchTimeout,
 		ExportTimeout:      time.Duration(env.BatchSpanProcessorExportTimeout(DefaultExportTimeout)) * time.Millisecond,
 		MaxQueueSize:       maxQueueSize,
 		MaxExportBatchSize: maxExportBatchSize,
 	}
 	for _, opt := range options {
 		opt(&o)
+	}
+	// A negative capacity makes the channel and slice allocations below panic
+	// and a batch timeout that is not positive makes the processor export in a
+	// busy loop. Use the environment or default value instead.
+	if o.MaxQueueSize < 0 {
+		o.MaxQueueSize = maxQueueSize
+	}
+	if o.MaxExportBatchSize < 0 {
+		o.MaxExportBatchSize = maxExportBatchSize
+	}
+	if o.BatchTimeout <= 0 {
+		o.BatchTimeout = batchTimeout
 	}
 	bsp := &batchSpanProcessor{
 		e:      exporter,
@@ -241,6 +262,9 @@ func (bsp *batchSpanProcessor) ForceFlush(ctx context.Context) error {
 
 // WithMaxQueueSize returns a BatchSpanProcessorOption that configures the
 // maximum queue size allowed for a BatchSpanProcessor.
+//
+// If size is negative, the value of the OTEL_BSP_MAX_QUEUE_SIZE environment
+// variable or the default is used instead.
 func WithMaxQueueSize(size int) BatchSpanProcessorOption {
 	return func(o *BatchSpanProcessorOptions) {
 		o.MaxQueueSize = size
@@ -249,6 +273,9 @@ func WithMaxQueueSize(size int) BatchSpanProcessorOption {
 
 // WithMaxExportBatchSize returns a BatchSpanProcessorOption that configures
 // the maximum export batch size allowed for a BatchSpanProcessor.
+//
+// If size is negative, the value of the OTEL_BSP_MAX_EXPORT_BATCH_SIZE
+// environment variable or the default is used instead.
 func WithMaxExportBatchSize(size int) BatchSpanProcessorOption {
 	return func(o *BatchSpanProcessorOptions) {
 		o.MaxExportBatchSize = size
@@ -258,6 +285,9 @@ func WithMaxExportBatchSize(size int) BatchSpanProcessorOption {
 // WithBatchTimeout returns a BatchSpanProcessorOption that configures the
 // maximum delay allowed for a BatchSpanProcessor before it will export any
 // held span (whether the queue is full or not).
+//
+// If delay is zero or negative, the value of the OTEL_BSP_SCHEDULE_DELAY
+// environment variable or the default is used instead.
 func WithBatchTimeout(delay time.Duration) BatchSpanProcessorOption {
 	return func(o *BatchSpanProcessorOptions) {
 		o.BatchTimeout = delay
