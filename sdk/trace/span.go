@@ -398,8 +398,8 @@ func normAttr(attr attribute.KeyValue, depthLimit, lengthLimit int) attribute.Ke
 //
 // The only supported SpanEndOptions are [trace.WithTimestamp] and [trace.WithStackTrace].
 // If this method is called while panicking and panic recording is not disabled
-// on the TracerProvider, an error event is added to the Span before ending it
-// and the panic is continued.
+// on the TracerProvider, an error event is recorded for the panic as the span
+// ends and the panic is continued.
 func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 	// Do not start by checking if the span is being recorded which requires
 	// acquiring a lock. Make a minimal check that the span is not nil.

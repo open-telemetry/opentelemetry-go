@@ -2017,16 +2017,16 @@ func TestSpanCapturesReentrantPanic(t *testing.T) {
 		panic(reentrantPanic{span})
 	}()
 
-	const endDeadline = 5 * time.Second
 	select {
 	case isOriginal := <-rePanickedWithOriginal:
 		assert.True(t, isOriginal, "End did not re-panic with the original value")
-	case <-time.After(endDeadline):
+	case <-time.After(5 * time.Second):
 		t.Fatal("span.End deadlocked while recording the panic")
 	}
 
 	spans := te.Spans()
 	require.Len(t, spans, 1)
+	// The AddEvent from Error() is dropped: the span has already ended.
 	require.Len(t, spans[0].Events(), 1)
 	assert.Equal(t, semconv.ExceptionEventName, spans[0].Events()[0].Name)
 	assert.Equal(t, []attribute.KeyValue{
