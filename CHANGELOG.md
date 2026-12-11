@@ -39,6 +39,7 @@ with further details in the [versioning policy](VERSIONING.md).
   A hex ID with a prefix or a suffix is now detected only if it is 64 characters long.
 - Count valid U+FFFD replacement characters toward attribute value length limits, and truncate string attribute values to empty strings when the configured limit is zero, in `go.opentelemetry.io/otel/auto/sdk`. (#9735)
 - Fall back to the next location when `/etc/machine-id`, `/var/lib/dbus/machine-id`, `/etc/hostid` or the `kenv` output is empty in `go.opentelemetry.io/otel/sdk/resource`, instead of reporting an empty `host.id`. Return an error when `IOPlatformUUID` on macOS or `MachineGuid` on Windows is empty. (#9687)
+- Fix `End` of spans from `go.opentelemetry.io/otel/sdk/trace` deadlocking when the recovered panic value's `Error` or `String` method calls a method of the same span, and exporting the span twice when `End` is called concurrently while `runtime/trace` is enabled. Span methods called while the panic value is being formatted are ignored, as the span has already ended. (#9763)
 - Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)
