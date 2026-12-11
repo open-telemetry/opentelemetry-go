@@ -23,6 +23,10 @@ with further details in the [versioning policy](VERSIONING.md).
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
   Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
 
+### Changed
+
+- Reduce the stack space used by `NewSet`, `NewSetWithFiltered`, `NewSetWithSortable`, `NewSetWithSortableFiltered`, and `Set.Filter` in `go.opentelemetry.io/otel/attribute` by about 3.5 KiB.
+
 ### Fixed
 
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
