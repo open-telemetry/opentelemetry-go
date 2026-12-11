@@ -164,7 +164,6 @@ no-op."
 As a result, an application can use the same code on all platforms.
 
 On these platforms, `NewPublisher` does not check for an active `Publisher`.
-Refer to [Open questions](#open-questions).
 
 ## SDK configuration
 
