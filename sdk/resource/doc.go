@@ -20,7 +20,8 @@
 // a comma-separated list of key=value pairs added as string resource attributes.
 // Example value: "key1=value1,key2=value2".
 // Keys and values are trimmed of surrounding whitespace, and values are percent-decoded.
-// Pairs without "=" are dropped and reported as an error wrapping [ErrPartialResource].
+// Pairs with empty keys or without "=" are dropped and reported as an error
+// wrapping [ErrPartialResource].
 //
 // OTEL_SERVICE_NAME (default: none) -
 // the value of the "service.name" resource attribute.

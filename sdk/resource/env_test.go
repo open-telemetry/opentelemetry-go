@@ -78,7 +78,7 @@ func TestNoResourceAttributesSet(t *testing.T) {
 	))
 }
 
-func TestMissingKeyError(t *testing.T) {
+func TestMissingValueError(t *testing.T) {
 	t.Setenv(resourceAttrKey, "key=value,key")
 	detector := &fromEnv{}
 	res, err := detector.Detect(t.Context())
@@ -87,6 +87,54 @@ func TestMissingKeyError(t *testing.T) {
 	assert.Equal(t, res, NewSchemaless(
 		attribute.String("key", "value"),
 	))
+}
+
+func TestDetectEmptyKeyError(t *testing.T) {
+	tests := []struct {
+		name string
+		env  string
+		want []attribute.KeyValue
+	}{
+		{
+			name: "empty key",
+			env:  "=dropped",
+		},
+		{
+			name: "whitespace-only key",
+			env:  "   =dropped",
+		},
+		{
+			name: "empty key preserves valid attributes",
+			env:  "valid=1,=dropped,other=2",
+			want: []attribute.KeyValue{
+				attribute.String("valid", "1"),
+				attribute.String("other", "2"),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(resourceAttrKey, tt.env)
+			t.Setenv(svcNameKey, "")
+
+			res, err := (&fromEnv{}).Detect(t.Context())
+			require.ErrorIs(t, err, ErrPartialResource)
+			require.ErrorIs(t, err, errMissingKey)
+			assert.NotErrorIs(t, err, errMissingValue)
+			assert.Equal(t, NewSchemaless(tt.want...), res)
+		})
+	}
+}
+
+func TestNewWithFromEnvEmptyKey(t *testing.T) {
+	t.Setenv(resourceAttrKey, "a=1,=x")
+	t.Setenv(svcNameKey, "")
+
+	res, err := New(t.Context(), WithFromEnv())
+	require.ErrorIs(t, err, ErrPartialResource)
+	require.ErrorIs(t, err, errMissingKey)
+	assert.Equal(t, NewSchemaless(attribute.String("a", "1")), res)
 }
 
 func TestInvalidPercentDecoding(t *testing.T) {
