@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -284,6 +285,14 @@ func TestTracestateIsPassed(t *testing.T) {
 			"traceIDRatioSampler",
 			TraceIDRatioBased(.5),
 		},
+		{
+			"alwaysRecordDrop",
+			AlwaysRecord(NeverSample()),
+		},
+		{
+			"alwaysRecordSample",
+			AlwaysRecord(AlwaysSample()),
+		},
 	}
 
 	for _, tc := range testCases {
@@ -368,6 +377,96 @@ func TestAlwaysRecordDefaultDescription(t *testing.T) {
 			sampler.Description(),
 		)
 	}
+}
+
+type staticResultSampler struct {
+	result SamplingResult
+}
+
+func (s staticResultSampler) ShouldSample(SamplingParameters) SamplingResult {
+	return s.result
+}
+
+func (staticResultSampler) Description() string {
+	return "staticResultSampler"
+}
+
+func TestAlwaysRecordPreservesRootResultOnDrop(t *testing.T) {
+	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+	require.NoError(t, err)
+	spanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
+	require.NoError(t, err)
+
+	parentState, err := trace.ParseTraceState("parent=1")
+	require.NoError(t, err)
+	updatedState, err := trace.ParseTraceState("vendor=updated")
+	require.NoError(t, err)
+
+	parentCtx := trace.ContextWithSpanContext(
+		t.Context(),
+		trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    traceID,
+			SpanID:     spanID,
+			TraceState: parentState,
+		}),
+	)
+	wantAttrs := []attribute.KeyValue{attribute.String("sample.rule", "drop")}
+
+	t.Run("preserves attributes and modified tracestate", func(t *testing.T) {
+		root := staticResultSampler{
+			result: SamplingResult{
+				Decision:   Drop,
+				Attributes: wantAttrs,
+				Tracestate: updatedState,
+			},
+		}
+
+		got := AlwaysRecord(root).ShouldSample(SamplingParameters{ParentContext: parentCtx})
+		assert.Equal(t, RecordOnly, got.Decision)
+		assert.Equal(t, wantAttrs, got.Attributes)
+		assert.Equal(t, updatedState, got.Tracestate)
+	})
+
+	t.Run("preserves cleared tracestate", func(t *testing.T) {
+		root := staticResultSampler{
+			result: SamplingResult{
+				Decision:   Drop,
+				Attributes: wantAttrs,
+				Tracestate: trace.TraceState{},
+			},
+		}
+
+		got := AlwaysRecord(root).ShouldSample(SamplingParameters{ParentContext: parentCtx})
+		assert.Equal(t, RecordOnly, got.Decision)
+		assert.Equal(t, wantAttrs, got.Attributes)
+		assert.Equal(t, trace.TraceState{}, got.Tracestate)
+	})
+
+	t.Run("recorded span receives root attributes and tracestate", func(t *testing.T) {
+		root := staticResultSampler{
+			result: SamplingResult{
+				Decision:   Drop,
+				Attributes: wantAttrs,
+				Tracestate: updatedState,
+			},
+		}
+
+		tp := NewTracerProvider(WithSampler(AlwaysRecord(root)))
+		t.Cleanup(func() {
+			assert.NoError(t, tp.Shutdown(t.Context()))
+		})
+
+		_, span := tp.Tracer("test").Start(parentCtx, "op")
+		defer span.End()
+
+		assert.True(t, span.IsRecording())
+		assert.False(t, span.SpanContext().IsSampled())
+		assert.Equal(t, updatedState, span.SpanContext().TraceState())
+
+		ro, ok := span.(ReadOnlySpan)
+		require.True(t, ok)
+		assert.Equal(t, wantAttrs, ro.Attributes())
+	})
 }
 
 func TestDescriptions(t *testing.T) {

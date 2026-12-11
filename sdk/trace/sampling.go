@@ -358,10 +358,7 @@ type alwaysRecord struct {
 func (ar alwaysRecord) ShouldSample(p SamplingParameters) SamplingResult {
 	rootSamplerSamplingResult := ar.root.ShouldSample(p)
 	if rootSamplerSamplingResult.Decision == Drop {
-		return SamplingResult{
-			Decision:   RecordOnly,
-			Tracestate: trace.SpanContextFromContext(p.ParentContext).TraceState(),
-		}
+		rootSamplerSamplingResult.Decision = RecordOnly
 	}
 	return rootSamplerSamplingResult
 }
