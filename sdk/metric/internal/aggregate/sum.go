@@ -44,7 +44,6 @@ func newDeltaSum[N int64 | float64](
 			res:           res,
 			attrs:         attr,
 			dropExemplars: isDrop,
-			// delta aggregators ignore val.startTime, so we leave it zero to save a clock fetch.
 		}
 	}
 	resetFunc := func(v *sumValue[N]) {

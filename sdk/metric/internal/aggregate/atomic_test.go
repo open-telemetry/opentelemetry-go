@@ -131,20 +131,18 @@ func TestCumulativeCounterLoadMultipleFractionalWriters(t *testing.T) {
 		adds    = 100_000
 	)
 	var counter cumulativeCounter[float64]
-	// Every writer records once and then waits until the reader has loaded,
-	// so at least one load overlaps in-flight writers no matter how the
+	// Writers keep recording until the reader loop has completed at least
+	// one load, so loads overlap in-flight writers no matter how the
 	// goroutines are scheduled.
-	var started, wg sync.WaitGroup
-	started.Add(writers)
-	loaded := make(chan struct{})
+	var loads, recorded atomic.Int64
+	var wg sync.WaitGroup
 	for range writers {
 		wg.Go(func() {
-			counter.add(0.5)
-			started.Done()
-			<-loaded
-			for range adds - 1 {
+			var i int64
+			for ; i < adds || loads.Load() == 0; i++ {
 				counter.add(0.5)
 			}
+			recorded.Add(i)
 		})
 	}
 	done := make(chan struct{})
@@ -153,19 +151,15 @@ func TestCumulativeCounterLoadMultipleFractionalWriters(t *testing.T) {
 		close(done)
 	}()
 
-	started.Wait()
-	counter.load()
-	loads := 1
-	close(loaded)
 	for {
 		select {
 		case <-done:
-			assert.Positive(t, loads)
-			assert.InDelta(t, float64(writers*adds)*0.5, counter.load(), 0)
+			assert.Positive(t, loads.Load())
+			assert.InDelta(t, float64(recorded.Load())*0.5, counter.load(), 0)
 			return
 		default:
 			counter.load()
-			loads++
+			loads.Add(1)
 		}
 	}
 }
@@ -175,8 +169,6 @@ func TestCumulativeCounterInt64(t *testing.T) {
 	counter.add(2)
 	counter.add(-5)
 	assert.Equal(t, int64(-3), counter.load())
-	counter.reset()
-	assert.Equal(t, int64(0), counter.load())
 }
 
 func TestCumulativeCounterFloat64(t *testing.T) {
@@ -185,8 +177,6 @@ func TestCumulativeCounterFloat64(t *testing.T) {
 	counter.add(0.25)
 	counter.add(-0.5)
 	assert.InDelta(t, 0.75, counter.load(), 0)
-	counter.reset()
-	assert.InDelta(t, 0.0, counter.load(), 0)
 }
 
 func TestAtomicCounterInt64Precision(t *testing.T) {

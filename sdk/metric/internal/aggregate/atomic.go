@@ -73,17 +73,18 @@ func (n *atomicCounter[N]) reset() {
 // The integer and fractional portions of a float64 value live in separate
 // words, so reading them independently while writers are active could pair
 // portions that were never in place together and report a total that was never
-// recorded. To prevent that, fractional adds and loads share a mutex: while a
-// load holds it, the fractional portion cannot change, so the integer portion
-// read in the same critical section pairs with it. Whole-number adds never take
-// the mutex, and are a single atomic add.
+// recorded. To prevent that, fractional adds hold a read lock while they update
+// the fractional portion, and load holds the write lock. While a load holds it,
+// the fractional portion cannot change, so the integer portion read in the same
+// critical section pairs with it. Fractional adds share the read lock, so they
+// do not serialize on each other, and a pending load blocks new fractional adds
+// instead of waiting behind them. Whole-number adds never take the lock, and
+// are a single atomic add.
 type cumulativeCounter[N int64 | float64] struct {
 	// nInt contains only the integer portion of the counter.
 	nInt atomic.Int64
-	// mu guards nFrac.
-	mu sync.Mutex
-	// nFrac contains only the non-integer portion of the counter.
-	nFrac float64
+	// frac contains only the non-integer portion of the counter.
+	frac fracCounter
 }
 
 // load returns the current value. It is safe to call concurrently with add.
@@ -92,13 +93,13 @@ func (n *cumulativeCounter[N]) load() (value N) {
 	case int64:
 		value = N(n.nInt.Load())
 	case float64:
-		n.mu.Lock()
-		frac := n.nFrac
+		n.frac.mu.Lock()
+		fval := math.Float64frombits(n.frac.bits.Load())
 		// Fractional adds are excluded while mu is held, so this integer
-		// portion was in place together with frac.
+		// portion was in place together with fval.
 		ival := n.nInt.Load()
-		n.mu.Unlock()
-		value = N(frac + float64(ival))
+		n.frac.mu.Unlock()
+		value = N(fval + float64(ival))
 	default:
 		panic("unsupported type")
 	}
@@ -106,23 +107,35 @@ func (n *cumulativeCounter[N]) load() (value N) {
 }
 
 func (n *cumulativeCounter[N]) add(value N) {
-	ival := int64(value)
-	// This case is where the value is an int, or if it is a whole-numbered float.
-	if float64(ival) == float64(value) {
-		n.nInt.Add(ival)
-		return
+	// This case is where the value is an int, or if it is a whole-numbered
+	// float. The conversion is repeated instead of kept in a local so that add
+	// stays within the inlining budget.
+	if N(int64(value)) == value {
+		n.nInt.Add(int64(value))
+	} else {
+		n.frac.add(float64(value))
 	}
-
-	// Value must be a float below.
-	n.mu.Lock()
-	n.nFrac += float64(value)
-	n.mu.Unlock()
 }
 
-// reset resets the internal state, and is not safe to call concurrently.
-func (n *cumulativeCounter[N]) reset() {
-	n.nFrac = 0
-	n.nInt.Store(0)
+// fracCounter holds the non-integer portion of a cumulativeCounter. Its add
+// is kept out of cumulativeCounter.add, and is not generic, so that
+// cumulativeCounter.add stays within the inlining budget.
+type fracCounter struct {
+	bits atomic.Uint64
+	// mu is read locked by add and write locked by cumulativeCounter.load.
+	mu sync.RWMutex
+}
+
+func (f *fracCounter) add(value float64) {
+	f.mu.RLock()
+	for {
+		oldBits := f.bits.Load()
+		newBits := math.Float64bits(math.Float64frombits(oldBits) + value)
+		if f.bits.CompareAndSwap(oldBits, newBits) {
+			break
+		}
+	}
+	f.mu.RUnlock()
 }
 
 // atomicN is a generic atomic number value.
