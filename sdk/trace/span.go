@@ -438,7 +438,7 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 			// or String method may call methods of this span.
 			opts := []trace.EventOption{
 				trace.WithAttributes(
-					semconv.ExceptionType(typeStr(recovered)),
+					semconv.ExceptionType(typeStr(reflect.TypeOf(recovered))),
 					semconv.ExceptionMessage(fmt.Sprint(recovered)),
 				),
 			}
@@ -503,10 +503,16 @@ func (s *recordingSpan) RecordError(err error, opts ...trace.EventOption) {
 		return
 	}
 
-	opts = append(opts, trace.WithAttributes(
-		semconv.ExceptionType(typeStr(err)),
-		semconv.ExceptionMessage(err.Error()),
-	))
+	v := reflect.ValueOf(err)
+	msg, ok := errorMessage(err, v)
+	attrs := []attribute.KeyValue{
+		semconv.ExceptionType(typeStr(v.Type())),
+		semconv.ExceptionMessage(msg),
+	}
+	if !ok {
+		attrs = attrs[:1]
+	}
+	opts = append(opts, trace.WithAttributes(attrs...))
 
 	c := trace.NewEventConfig(opts...)
 	if c.StackTrace() {
@@ -518,8 +524,22 @@ func (s *recordingSpan) RecordError(err error, opts ...trace.EventOption) {
 	s.AddEvent(semconv.ExceptionEventName, opts...)
 }
 
-func typeStr(i any) string {
-	t := reflect.TypeOf(i)
+// errorMessage returns the result of err.Error(). v must be
+// reflect.ValueOf(err). Only when err is a typed nil pointer is a panic from
+// Error recovered, and then ok is false. Other panics are propagated.
+func errorMessage(err error, v reflect.Value) (msg string, ok bool) {
+	if v.Kind() != reflect.Pointer || !v.IsNil() {
+		return err.Error(), true
+	}
+	defer func() {
+		if recover() != nil {
+			msg, ok = "", false
+		}
+	}()
+	return err.Error(), true
+}
+
+func typeStr(t reflect.Type) string {
 	if t.PkgPath() == "" && t.Name() == "" {
 		// Likely a builtin type.
 		return t.String()
@@ -737,21 +757,42 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 		return
 	}
 
+	// A link dropped by LinkCountLimit never needs its attributes normalized:
+	// the queue counts it and logs the drop without reading the value.
+	if s.tracer.provider.spanLimits.LinkCountLimit == 0 {
+		s.links.drop()
+		return
+	}
+
+	// Apply the per-link attribute count limit before normalizing, so that
+	// normalization only looks at the attributes that will be kept and the
+	// recorded slice does not retain a larger backing array.
+	attributes := link.Attributes
+	limit := s.tracer.provider.spanLimits.AttributePerLinkCountLimit
+	dropped := 0
+	switch {
+	case limit == 0:
+		dropped = len(attributes)
+		attributes = nil
+	case limit > 0 && len(attributes) > limit:
+		dropped = len(attributes) - limit
+		attributes = attributes[:limit]
+	}
+
+	// KeyValuesDedupLimitDepth returns the caller's slice when nothing needs
+	// normalizing, and a fresh slice when something does.
 	attrs, _, _ := attrnorm.KeyValuesDedupLimitDepth(
-		link.Attributes,
+		attributes,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
 	)
-	l := Link{SpanContext: link.SpanContext, Attributes: attrs}
+	l := Link{SpanContext: link.SpanContext, Attributes: attrs, DroppedAttributeCount: dropped}
 
-	// Discard attributes over limit.
-	limit := s.tracer.provider.spanLimits.AttributePerLinkCountLimit
-	if limit == 0 {
-		// Drop all attributes.
-		l.DroppedAttributeCount = len(l.Attributes)
-		l.Attributes = nil
-	} else if limit > 0 && len(l.Attributes) > limit {
-		l.DroppedAttributeCount = len(l.Attributes) - limit
-		l.Attributes = l.Attributes[:limit]
+	// The caller owns link.Attributes and is free to reuse or modify it after
+	// this call, so record a copy of what was kept. The copy is only needed
+	// when the kept attributes are still the caller's slice: when
+	// normalization replaced the slice there is nothing to copy.
+	if len(attrs) > 0 && &attrs[0] == &attributes[0] {
+		l.Attributes = slices.Clone(attrs)
 	}
 
 	s.links.add(l)
