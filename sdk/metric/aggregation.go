@@ -6,6 +6,7 @@ package metric
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 )
 
@@ -113,17 +114,11 @@ var errHist = fmt.Errorf("%w: explicit bucket histogram", errAgg)
 
 // err returns an error for any misconfiguration.
 func (h AggregationExplicitBucketHistogram) err() error {
-	if len(h.Boundaries) <= 1 {
-		return nil
-	}
-
-	// Check boundaries are monotonic.
-	i := h.Boundaries[0]
-	for _, j := range h.Boundaries[1:] {
-		if i >= j {
+	for i, b := range h.Boundaries {
+		// NaN compares false to everything, so it must be rejected explicitly.
+		if math.IsNaN(b) || (i > 0 && h.Boundaries[i-1] >= b) {
 			return fmt.Errorf("%w: non-monotonic boundaries: %v", errHist, h.Boundaries)
 		}
-		i = j
 	}
 
 	return nil
