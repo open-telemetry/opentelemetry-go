@@ -9,10 +9,15 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
@@ -22,6 +27,10 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/sdk/instrumentation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -963,22 +972,369 @@ func TestTracerProviderReturnsSameTracer(t *testing.T) {
 	assert.Same(t, t2, t5)
 }
 
+func TestTracerProviderCollectsUnusedTracers(t *testing.T) {
+	p := NewTracerProvider()
+	live := p.Tracer("live")
+	discardedScope := instrumentation.Scope{Name: "discarded"}
+	discarded := weak.Make(p.Tracer(discardedScope.Name).(*tracer))
+
+	// Weak pointers may take more than one GC cycle to clear.
+	for range 5 {
+		runtime.GC()
+		if discarded.Value() == nil {
+			break
+		}
+	}
+	require.Nil(t, discarded.Value(), "discarded tracer is still reachable")
+	require.Contains(t, p.tracers.entries, discardedScope)
+
+	for i, misses := 0, p.tracers.missesUntilSweep; i < misses || p.tracers.remaining > 0; i++ {
+		p.Tracer(fmt.Sprintf("sweep-%d", i))
+	}
+	require.NotContains(t, p.tracers.entries, discardedScope)
+	require.Same(t, live, p.Tracer("live"))
+
+	tr := p.Tracer(discardedScope.Name).(*tracer)
+	require.Equal(t, discardedScope, tr.instrumentationScope)
+	require.Same(t, tr, p.Tracer(discardedScope.Name))
+}
+
+func TestTracerCacheBoundsSweepAndRebuildWork(t *testing.T) {
+	for _, peak := range []int{minTracerCacheSweepInterval + 1, 4*minTracerCacheSweepInterval + 1} {
+		t.Run(fmt.Sprint(peak), func(t *testing.T) {
+			cache := tracerCache{
+				entries:          make(map[instrumentation.Scope]weak.Pointer[tracer]),
+				scopes:           new(tracerScopeQueue),
+				missesUntilSweep: 1,
+				peakSize:         peak,
+			}
+			live := make([]*tracer, 3*tracerCacheSweepBatchSize)
+			for i := range peak - len(live) {
+				scope := instrumentation.Scope{Name: fmt.Sprintf("discarded-%d", i)}
+				cache.entries[scope] = weak.Pointer[tracer]{}
+				cache.scopes.push(scope)
+			}
+			for i := range live {
+				scope := instrumentation.Scope{Name: fmt.Sprintf("live-%d", i)}
+				live[i] = &tracer{instrumentationScope: scope}
+				cache.entries[scope] = weak.Make(live[i])
+				cache.scopes.push(scope)
+			}
+
+			cache.maintain()
+			require.Len(t, cache.entries, peak-tracerCacheSweepBatchSize)
+			for cache.remaining > 0 && cache.previousEntries == nil {
+				cache.maintain()
+			}
+
+			if peak > 4*minTracerCacheSweepInterval {
+				require.Len(t, cache.previousEntries, len(live))
+				require.Empty(t, cache.entries)
+				require.Same(t, live[0], cache.lookup(live[0].instrumentationScope).Value())
+
+				last := len(live) - 1
+				staleScope := live[last].instrumentationScope
+				cache.previousEntries[staleScope] = weak.Pointer[tracer]{}
+				live[last] = &tracer{instrumentationScope: staleScope}
+				cache.store(staleScope, live[last])
+				require.Len(t, cache.previousEntries, len(live)-tracerCacheSweepBatchSize)
+				require.Len(t, cache.entries, tracerCacheSweepBatchSize)
+				require.Same(t, live[last], cache.lookup(staleScope).Value())
+
+				scope := instrumentation.Scope{Name: "during-rebuild"}
+				added := &tracer{instrumentationScope: scope}
+				cache.store(scope, added)
+				require.Len(t, cache.previousEntries, len(live)-2*tracerCacheSweepBatchSize)
+				require.Len(t, cache.entries, 2*tracerCacheSweepBatchSize+1)
+				require.Same(t, added, cache.lookup(scope).Value())
+				for cache.remaining > 0 {
+					cache.maintain()
+				}
+				require.Same(t, added, cache.lookup(scope).Value())
+				require.Len(t, cache.entries, len(live)+1)
+			} else {
+				require.Len(t, cache.entries, len(live))
+			}
+			require.Nil(t, cache.previousEntries)
+			for _, liveTracer := range live {
+				require.Same(t, liveTracer, cache.lookup(liveTracer.instrumentationScope).Value())
+			}
+		})
+	}
+}
+
+func TestTracerCacheScopeQueueChurn(t *testing.T) {
+	var cache tracerCache
+	var live [256]*tracer
+	var scopes [len(live)]instrumentation.Scope
+	for i := range scopes {
+		scopes[i] = instrumentation.Scope{Name: fmt.Sprintf("scope-%d", i)}
+	}
+
+	rng := rand.New(rand.NewPCG(1, 2))
+	for i := range 5000 {
+		index := rng.IntN(len(scopes))
+		scope := scopes[index]
+		if live[index] != nil && rng.IntN(4) == 0 {
+			if _, ok := cache.entries[scope]; ok {
+				cache.entries[scope] = weak.Pointer[tracer]{}
+			} else {
+				require.Contains(t, cache.previousEntries, scope)
+				cache.previousEntries[scope] = weak.Pointer[tracer]{}
+			}
+			live[index] = nil
+		}
+		if live[index] == nil {
+			live[index] = &tracer{instrumentationScope: scope}
+			cache.store(scope, live[index])
+		}
+		require.Same(t, live[index], cache.lookup(scope).Value())
+
+		// Transient scopes keep the sweep active while held tracers are replaced.
+		transient := instrumentation.Scope{Name: fmt.Sprintf("transient-%d", i)}
+		cache.store(transient, &tracer{instrumentationScope: transient})
+		cache.entries[transient] = weak.Pointer[tracer]{}
+
+		if i%100 != 0 {
+			continue
+		}
+		keys := make(map[instrumentation.Scope]bool)
+		for key := range cache.entries {
+			keys[key] = true
+		}
+		for key := range cache.previousEntries {
+			require.False(t, keys[key], "scope is present in both maps")
+			keys[key] = true
+		}
+		if cache.scopes != nil {
+			for block := cache.scopes.first; block != nil; block = block.next {
+				start := 0
+				if block == cache.scopes.first {
+					start = cache.scopes.read
+				}
+				for _, queued := range block.scopes[start:block.count] {
+					require.True(t, keys[queued], "queued scope has no map entry")
+					delete(keys, queued)
+				}
+			}
+			require.Empty(t, keys, "map entries are missing from the queue")
+		}
+		for index, held := range live {
+			if held != nil {
+				require.Same(t, held, cache.lookup(scopes[index]).Value())
+			}
+		}
+	}
+	runtime.KeepAlive(live)
+}
+
+func BenchmarkTracerProviderTracer(b *testing.B) {
+	const batchSize = 4096
+	var names [batchSize]string
+	for i := range names {
+		names[i] = fmt.Sprintf("tracer-%d", i)
+	}
+
+	p := NewTracerProvider()
+	var tracers [batchSize]trace.Tracer
+	i := 0
+	b.ReportAllocs()
+	for b.Loop() {
+		// Bound cache growth while measuring one Tracer call per iteration.
+		if i == batchSize {
+			runtime.KeepAlive(&tracers)
+			clear(tracers[:])
+			p = NewTracerProvider()
+			i = 0
+		}
+		tracers[i] = p.Tracer(names[i])
+		i++
+	}
+	runtime.KeepAlive(&tracers)
+}
+
+func BenchmarkTracerProviderCachedTracer(b *testing.B) {
+	p := NewTracerProvider()
+	tr := p.Tracer("scope")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		p.Tracer("scope")
+	}
+	runtime.KeepAlive(tr)
+}
+
+func BenchmarkTracerCacheSweepBatch(b *testing.B) {
+	for _, size := range []int{4096, 32768} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			var cache tracerCache
+			tracers := make([]*tracer, size)
+			for i := range tracers {
+				scope := instrumentation.Scope{Name: fmt.Sprintf("tracer-%d", i)}
+				tracers[i] = &tracer{instrumentationScope: scope}
+				cache.store(scope, tracers[i])
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if cache.remaining == 0 {
+					cache.missesUntilSweep = 1
+				}
+				cache.maintain()
+			}
+			runtime.KeepAlive(tracers)
+		})
+	}
+}
+
 func TestTracerProviderObservability(t *testing.T) {
 	handler.Reset()
-	p := NewTracerProvider()
-
-	// Enable observability
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	p := NewTracerProvider()
 
 	tr := p.Tracer("test-tracer")
 	require.IsType(t, &tracer{}, tr)
 
-	tStruct := tr.(*tracer)
-	assert.True(t, tStruct.inst.Enabled(), "observability should be enabled")
+	assert.NotNil(t, p.inst, "observability should be enabled")
 
 	// Verify errors are passed to the otel handler
 	handlerErrs := handler.errs
 	assert.Empty(t, handlerErrs, "No errors should occur during instrument creation")
+}
+
+func TestTracerProviderObservabilityReentrantLogging(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	origMP := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(origMP) })
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+
+	p := NewTracerProvider()
+	discarded := weak.Make(p.Tracer("discarded").(*tracer))
+	live := p.Tracer("diagnostics")
+
+	origLogger := global.GetLogger()
+	t.Cleanup(func() { global.SetLogger(origLogger) })
+	var logged bool
+	global.SetLogger(funcr.New(func(_, msg string) {
+		if strings.Contains(msg, "Tracer created") {
+			require.Same(t, live, p.Tracer("diagnostics"))
+			logged = true
+		}
+	}, funcr.Options{Verbosity: 4}))
+
+	for range 5 {
+		runtime.GC()
+		if discarded.Value() == nil {
+			break
+		}
+	}
+	require.Nil(t, discarded.Value(), "discarded tracer is still reachable")
+
+	p.Tracer("discarded")
+	require.True(t, logged, "tracer creation should emit a diagnostic")
+}
+
+func TestTracerProviderMeterHandoffAfterGC(t *testing.T) {
+	const childEnv = "OTEL_GO_TEST_METER_HANDOFF"
+	if os.Getenv(childEnv) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTracerProviderMeterHandoffAfterGC$")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+		return
+	}
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	p := NewTracerProvider()
+	discarded := weak.Make(p.Tracer("diagnostics").(*tracer))
+	for range 5 {
+		runtime.GC()
+		if discarded.Value() == nil {
+			break
+		}
+	}
+	require.Nil(t, discarded.Value(), "diagnostics tracer is still reachable")
+
+	var called bool
+	global.SetLogger(funcr.New(func(_, msg string) {
+		if strings.Contains(msg, "Meter created") {
+			called = true
+			p.Tracer("diagnostics")
+		}
+	}, funcr.Options{Verbosity: 4}))
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider())
+	require.True(t, called, "meter handoff did not invoke the logger")
+}
+
+func TestTracerProviderObservabilityReentrantSameScope(t *testing.T) {
+	for _, name := range []string{"FirstLookup", "AfterGC"} {
+		t.Run(name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			origMP := otel.GetMeterProvider()
+			t.Cleanup(func() { otel.SetMeterProvider(origMP) })
+			otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+			t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
+			const scope = "diagnostics"
+			p := NewTracerProvider()
+			if name == "AfterGC" {
+				discarded := weak.Make(p.Tracer(scope).(*tracer))
+				for range 5 {
+					runtime.GC()
+					if discarded.Value() == nil {
+						break
+					}
+				}
+				require.Nil(t, discarded.Value(), "diagnostics tracer is still reachable")
+			}
+
+			origLogger := global.GetLogger()
+			t.Cleanup(func() { global.SetLogger(origLogger) })
+			var called int
+			var loggedTracer trace.Tracer
+			var loggedSpan trace.Span
+			global.SetLogger(funcr.New(func(_, msg string) {
+				if strings.Contains(msg, "Tracer created") {
+					called++
+					require.Equal(t, 1, called, "same-scope lookup emitted a duplicate diagnostic")
+					loggedTracer = p.Tracer(scope)
+					_, loggedSpan = loggedTracer.Start(t.Context(), "diagnostic")
+				}
+			}, funcr.Options{Verbosity: 4}))
+
+			tr := p.Tracer(scope)
+			require.Equal(t, 1, called)
+			require.Same(t, tr, loggedTracer)
+
+			_, span := tr.Start(t.Context(), "after initialization")
+			defer span.End()
+			loggedSpan.End()
+
+			// Both spans are recorded, including the one started by the logger.
+			var data metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(t.Context(), &data))
+			var foundLive, foundStarted bool
+			for _, scopeMetrics := range data.ScopeMetrics {
+				for _, m := range scopeMetrics.Metrics {
+					if m.Name == (otelconv.SDKSpanLive{}).Name() {
+						foundLive = true
+						points := m.Data.(metricdata.Sum[int64]).DataPoints
+						require.Len(t, points, 1)
+						require.Equal(t, int64(1), points[0].Value)
+					}
+					if m.Name == (otelconv.SDKSpanStarted{}).Name() {
+						foundStarted = true
+						points := m.Data.(metricdata.Sum[int64]).DataPoints
+						require.Len(t, points, 1)
+						require.Equal(t, int64(2), points[0].Value)
+					}
+				}
+			}
+			require.True(t, foundLive, "live span metric was not recorded")
+			require.True(t, foundStarted, "started span metric was not recorded")
+		})
+	}
 }
 
 func TestTracerProviderObservabilityErrorsHandled(t *testing.T) {
@@ -988,14 +1344,9 @@ func TestTracerProviderObservabilityErrorsHandled(t *testing.T) {
 	t.Cleanup(func() { otel.SetMeterProvider(orig) })
 	otel.SetMeterProvider(&errMeterProvider{err: assert.AnError})
 
-	p := NewTracerProvider()
-
-	// Enable observability
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
-	// Create a tracer to trigger instrument creation.
-	tr := p.Tracer("test-tracer")
-	_ = tr
+	p := NewTracerProvider()
+	_ = p.Tracer("test-tracer")
 
 	require.Len(t, handler.errs, 1)
 	assert.ErrorIs(t, handler.errs[0], assert.AnError)

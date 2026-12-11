@@ -72,8 +72,9 @@ func (cfg tracerProviderConfig) MarshalLog() any {
 type TracerProvider struct {
 	embedded.TracerProvider
 
-	mu             sync.Mutex
-	namedTracer    map[instrumentation.Scope]*tracer
+	mu      sync.Mutex
+	tracers tracerCache
+
 	spanProcessors atomic.Pointer[spanProcessorStates]
 	// unregistering maps processors removed from spanProcessors, whose
 	// UnregisterSpanProcessor call has not finished cleaning them up yet, to
@@ -91,6 +92,7 @@ type TracerProvider struct {
 	spanLimits             SpanLimits
 	resource               *resource.Resource
 	panicRecordingDisabled bool
+	inst                   *observ.Tracer
 }
 
 var _ trace.TracerProvider = &TracerProvider{}
@@ -109,6 +111,7 @@ type experimentalOption interface {
 //
 // The passed opts are used to override these default values and configure the
 // returned TracerProvider appropriately.
+// The SDK observability feature flag is read during provider construction.
 func NewTracerProvider(opts ...TracerProviderOption) *TracerProvider {
 	o := tracerProviderConfig{
 		spanLimits: NewSpanLimits(),
@@ -125,7 +128,6 @@ func NewTracerProvider(opts ...TracerProviderOption) *TracerProvider {
 	o = ensureValidTracerProviderConfig(o)
 
 	tp := &TracerProvider{
-		namedTracer:            make(map[instrumentation.Scope]*tracer),
 		sampler:                o.sampler,
 		idGenerator:            o.idGenerator,
 		spanLimits:             o.spanLimits,
@@ -139,13 +141,20 @@ func NewTracerProvider(opts ...TracerProviderOption) *TracerProvider {
 		spss = append(spss, newSpanProcessorState(sp))
 	}
 	tp.spanProcessors.Store(&spss)
+	inst, err := observ.NewTracer()
+	if inst.Enabled() {
+		tp.inst = &inst
+	}
+	if err != nil {
+		otel.Handle(err)
+	}
 
 	return tp
 }
 
-// Tracer returns a Tracer with the given name and options. If a Tracer for
-// the given name and options does not exist it is created, otherwise the
-// existing Tracer is returned.
+// Tracer returns a Tracer with the given name and options. The provider reuses
+// an existing Tracer with the same name and options while it remains reachable.
+// Unused Tracers can be garbage collected.
 //
 // If name is empty, DefaultTracerName is used instead.
 //
@@ -170,49 +179,40 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		Attributes: attrs,
 	}
 
-	t, ok := func() (trace.Tracer, bool) {
+	t, created := func() (*tracer, bool) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		// Must check the flag after acquiring the mutex to avoid returning a valid tracer if Shutdown() ran
-		// after the first check above but before we acquired the mutex.
 		if p.isShutdown.Load() {
-			return noop.NewTracerProvider().Tracer(name, opts...), true
+			return nil, false
 		}
-		t, ok := p.namedTracer[is]
-		if !ok {
-			t = &tracer{
-				provider:             p,
-				instrumentationScope: is,
-			}
-
-			var err error
-			t.inst, err = observ.NewTracer()
-			if err != nil {
-				otel.Handle(err)
-			}
-
-			p.namedTracer[is] = t
+		if t := p.tracers.lookup(is).Value(); t != nil {
+			return t, false
 		}
-		return t, ok
+		t := &tracer{
+			provider:             p,
+			instrumentationScope: is,
+		}
+		p.tracers.store(is, t)
+		return t, true
 	}()
-	if !ok {
-		// This code is outside the mutex to not hold the lock while calling third party logging code:
-		// - That code may do slow things like I/O, which would prolong the duration the lock is held,
-		//   slowing down all tracing consumers.
-		// - Logging code may be instrumented with tracing and deadlock because it could try
-		//   acquiring the same non-reentrant mutex.
-		global.Info(
-			"Tracer created",
-			"name",
-			name,
-			"version",
-			is.Version,
-			"schemaURL",
-			is.SchemaURL,
-			"attributes",
-			is.Attributes,
-		)
+	if t == nil {
+		return noop.NewTracerProvider().Tracer(name, opts...)
 	}
+	if !created {
+		return t
+	}
+	// Logging can also call back into Tracer, so do it outside the lock.
+	global.Info(
+		"Tracer created",
+		"name",
+		name,
+		"version",
+		is.Version,
+		"schemaURL",
+		is.SchemaURL,
+		"attributes",
+		is.Attributes,
+	)
 	return t
 }
 
