@@ -25,7 +25,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Changed
 
-- Reduce the stack space used by `NewSet`, `NewSetWithFiltered`, `NewSetWithSortable`, `NewSetWithSortableFiltered`, and `Set.Filter` in `go.opentelemetry.io/otel/attribute` by about 3.5 KiB.
+- Reduce the stack space used by `NewSet`, `NewSetWithFiltered`, `NewSetWithSortable`, `NewSetWithSortableFiltered`, and `Set.Filter` in `go.opentelemetry.io/otel/attribute` by about 3.5 KiB. (#9826)
 
 ### Fixed
 
