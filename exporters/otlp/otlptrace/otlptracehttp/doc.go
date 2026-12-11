@@ -69,7 +69,8 @@ The configuration can be overridden by [WithTLSClientConfig] option.
 OTEL_EXPORTER_OTLP_PROTOCOL, OTEL_EXPORTER_OTLP_TRACES_PROTOCOL (default: "http/protobuf") -
 the transport protocol the exporter uses. For OTLP/HTTP exporters, it indicates the encoding format of the payloads sent to the collector.
 Supported values: "http/protobuf" and "http/json" (case-insensitive).
-Invalid values are warned about and ignored.
+If set to "grpc", a warning is logged and "http/protobuf" is used.
+Other invalid values are warned about and ignored.
 OTEL_EXPORTER_OTLP_TRACES_PROTOCOL takes precedence over OTEL_EXPORTER_OTLP_PROTOCOL.
 The configuration can be overridden by [WithEncoding] option.
 

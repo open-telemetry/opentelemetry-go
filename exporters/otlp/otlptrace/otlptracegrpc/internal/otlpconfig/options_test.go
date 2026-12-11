@@ -1166,7 +1166,7 @@ func TestWithEnvProtocolInvalidValue(t *testing.T) {
 	assert.False(t, called, "invalid values must not override existing configuration")
 	assert.Contains(t, output.String(), "OTEL_EXPORTER_OTLP_PROTOCOL")
 	assert.NotContains(t, output.String(), "BoGuS")
-	assert.Contains(t, output.String(), "Supported values:")
-	assert.Contains(t, output.String(), "http/protobuf")
-	assert.Contains(t, output.String(), "http/json")
+	assert.Contains(t, output.String(), "always uses")
+	assert.Contains(t, output.String(), "grpc")
+	assert.NotContains(t, output.String(), "http/")
 }

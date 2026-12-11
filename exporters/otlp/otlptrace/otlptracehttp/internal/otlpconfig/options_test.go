@@ -1125,4 +1125,5 @@ func TestWithEnvProtocolInvalidValue(t *testing.T) {
 	assert.Contains(t, output.String(), "Supported values:")
 	assert.Contains(t, output.String(), "http/protobuf")
 	assert.Contains(t, output.String(), "http/json")
+	assert.NotContains(t, output.String(), "grpc")
 }

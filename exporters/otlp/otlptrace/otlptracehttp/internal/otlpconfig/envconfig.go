@@ -198,7 +198,7 @@ func WithEnvProtocol(n string, fn func(Protocol)) func(e *envconfig.EnvOptionsRe
 				protocol = ProtocolHTTPJSON
 			default:
 				global.Warn(
-					e.Namespace + "_" + n + " is set to an invalid value, ignoring. Supported values: \"grpc\", \"http/protobuf\", \"http/json\".",
+					e.Namespace + "_" + n + " is set to an invalid value, ignoring. Supported values: \"http/protobuf\", \"http/json\".",
 				)
 				return
 			}
