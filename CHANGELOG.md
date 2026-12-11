@@ -41,6 +41,8 @@ with further details in the [versioning policy](VERSIONING.md).
 - Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)
+- Use the general `OTEL_ATTRIBUTE_COUNT_LIMIT` and `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` environment variables in `go.opentelemetry.io/otel/sdk/log` when `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` or `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT` is not set, as the specification requires. (#9785)
+  If you set only `OTEL_ATTRIBUTE_COUNT_LIMIT` or `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`, log record attributes are now dropped or truncated by that limit.
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->

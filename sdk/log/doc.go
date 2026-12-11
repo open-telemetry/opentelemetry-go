@@ -62,13 +62,15 @@ values are ignored, and the default is used instead.
 The configuration can be overridden by the [WithExportMaxBatchSize] option.
 
 OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT (default: "128") - the maximum allowed
-log record attribute count. Invalid values are ignored, and the default is
-used instead.
+log record attribute count. If it is not set or its value is invalid,
+OTEL_ATTRIBUTE_COUNT_LIMIT is used. The default is used only when neither
+variable holds a valid value.
 The configuration can be overridden by the [WithAttributeCountLimit] option.
 
 OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT (default: no limit) - the maximum
-allowed attribute value length. Invalid values are ignored, and the default
-is used instead.
+allowed attribute value length. If it is not set or its value is invalid,
+OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT is used. The default is used only when
+neither variable holds a valid value.
 The configuration can be overridden by the [WithAttributeValueLengthLimit] option.
 */
 package log

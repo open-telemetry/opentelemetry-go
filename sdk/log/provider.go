@@ -31,6 +31,9 @@ const (
 
 	envarAttrCntLim    = "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT"
 	envarAttrValLenLim = "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT"
+
+	envarGeneralAttrCntLim    = "OTEL_ATTRIBUTE_COUNT_LIMIT"
+	envarGeneralAttrValLenLim = "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"
 )
 
 type providerConfig struct {
@@ -61,11 +64,13 @@ func newProviderConfig(opts []LoggerProviderOption) providerConfig {
 
 	c.attrCntLim = c.attrCntLim.Resolve(
 		getenv[int](envarAttrCntLim),
+		getenv[int](envarGeneralAttrCntLim),
 		fallback[int](defaultAttrCntLim),
 	)
 
 	c.attrValLenLim = c.attrValLenLim.Resolve(
 		getenv[int](envarAttrValLenLim),
+		getenv[int](envarGeneralAttrValLenLim),
 		fallback[int](defaultAttrValLenLim),
 	)
 
@@ -374,8 +379,10 @@ func WithProcessor(processor Processor) LoggerProviderOption {
 //
 // If the OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT environment variable is set and
 // this option is not passed, the value of that variable will be used.
+// Otherwise, if the OTEL_ATTRIBUTE_COUNT_LIMIT environment variable is set,
+// its value will be used.
 //
-// By default, if the environment variable is not set and this option is not
+// By default, if neither environment variable is set and this option is not
 // passed, 128 will be used.
 func WithAttributeCountLimit(limit int) LoggerProviderOption {
 	return loggerProviderOptionFunc(func(cfg providerConfig) providerConfig {
@@ -393,8 +400,10 @@ func WithAttributeCountLimit(limit int) LoggerProviderOption {
 //
 // If the OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT environment variable is
 // set and this option is not passed, the value of that variable will be used.
+// Otherwise, if the OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT environment variable is
+// set, its value will be used.
 //
-// By default, if the environment variable is not set and this option is not
+// By default, if neither environment variable is set and this option is not
 // passed, no limit (-1) will be used.
 func WithAttributeValueLengthLimit(limit int) LoggerProviderOption {
 	return loggerProviderOptionFunc(func(cfg providerConfig) providerConfig {
