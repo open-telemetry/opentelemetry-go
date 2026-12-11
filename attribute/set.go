@@ -371,27 +371,31 @@ func newSet(kvs []KeyValue) Set {
 // computeDataFixed computes a Set data for small slices. It returns nil if the
 // input is too large for this code path.
 func computeDataFixed(kvs []KeyValue) any {
+	// Convert through an array pointer so that each array is copied straight
+	// from kvs into the returned interface value. With the direct conversion
+	// [N]KeyValue(kvs) the compiler reserves a separate stack temporary for
+	// every case, which made the frame of newSet about 3.5 KiB.
 	switch len(kvs) {
 	case 1:
-		return [1]KeyValue(kvs)
+		return *(*[1]KeyValue)(kvs)
 	case 2:
-		return [2]KeyValue(kvs)
+		return *(*[2]KeyValue)(kvs)
 	case 3:
-		return [3]KeyValue(kvs)
+		return *(*[3]KeyValue)(kvs)
 	case 4:
-		return [4]KeyValue(kvs)
+		return *(*[4]KeyValue)(kvs)
 	case 5:
-		return [5]KeyValue(kvs)
+		return *(*[5]KeyValue)(kvs)
 	case 6:
-		return [6]KeyValue(kvs)
+		return *(*[6]KeyValue)(kvs)
 	case 7:
-		return [7]KeyValue(kvs)
+		return *(*[7]KeyValue)(kvs)
 	case 8:
-		return [8]KeyValue(kvs)
+		return *(*[8]KeyValue)(kvs)
 	case 9:
-		return [9]KeyValue(kvs)
+		return *(*[9]KeyValue)(kvs)
 	case 10:
-		return [10]KeyValue(kvs)
+		return *(*[10]KeyValue)(kvs)
 	default:
 		return nil
 	}
