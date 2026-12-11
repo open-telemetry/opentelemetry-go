@@ -157,6 +157,7 @@ See our [versioning policy](VERSIONING.md) for more information about these stab
 - Combine multiple `tracestate` header values via `ValuesGetter` in `TraceContext.Extract` in `go.opentelemetry.io/otel/propagation`. (#9581)
 - Ignore optional whitespace-only list-members when parsing `tracestate` headers in `ParseTraceState` in `go.opentelemetry.io/otel/trace`. (#9582)
 - Percent-encoded whitespace in `OTEL_EXPORTER_OTLP_*_HEADERS` environment values is now preserved by the `convHeaders` functions in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. (#9253)
+- Truncated string attribute values in `go.opentelemetry.io/otel/sdk` and `go.opentelemetry.io/otel/sdk/log` no longer keep the memory of the original, untruncated string alive. (#9607)
 - Record `otel.sdk.processor.log.processed` with `error.type="queue_full"` synchronously when `BatchProcessor.OnEmit` drops a log record due to a full queue in `go.opentelemetry.io/otel/sdk/log`. (#9524)
 - Fix `Set.Equivalent` and `Hasher.Distinct` in `go.opentelemetry.io/otel/attribute` returning the same `Distinct` for different attributes when adjacent strings or nested slices and maps share a boundary, such as `[]string{"ab", "c"}` and `[]string{"a", "bc"}`.
   This prevented those attribute sets from being kept as separate metric streams in `go.opentelemetry.io/otel/sdk/metric`. (#9508)
