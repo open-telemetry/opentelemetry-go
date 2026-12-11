@@ -25,6 +25,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- `PeriodicReader.Shutdown` in `go.opentelemetry.io/otel/sdk/metric` no longer cancels a collect and export that is already in flight, which dropped its data with delta temporality. It waits for that export, bounded by the export timeout and the `Shutdown` context. (#9808)
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
 - Record a copy of the attributes attached to a span link, so a caller that reuses or modifies the `trace.Link` attribute slice after `AddLink` or `trace.WithLinks` no longer changes the recorded span in `go.opentelemetry.io/otel/sdk/trace`. (#9623)

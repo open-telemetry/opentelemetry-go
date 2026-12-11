@@ -401,6 +401,118 @@ func TestPeriodicReaderRun(t *testing.T) {
 	})
 }
 
+func TestPeriodicReaderShutdownLetsInFlightExportFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var (
+			calls       atomic.Int64
+			firstCancel atomic.Bool
+		)
+		exp := &fnExporter{
+			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				if calls.Add(1) != 1 {
+					return nil
+				}
+				// The periodic export that Shutdown has to wait for.
+				close(started)
+				<-release
+				firstCancel.Store(ctx.Err() != nil)
+				return nil
+			},
+		}
+
+		r := NewPeriodicReader(exp, WithProducer(testExternalProducer{}))
+		r.register(testSDKProducer{})
+		<-started
+
+		done := make(chan error, 1)
+		go func() { done <- r.Shutdown(t.Context()) }()
+
+		// Shutdown must not cancel the export that is in flight.
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("Shutdown returned before the in-flight export finished: %v", err)
+		default:
+		}
+
+		close(release)
+		require.NoError(t, <-done)
+		assert.False(t, firstCancel.Load(), "in-flight export was canceled")
+		assert.Equal(t, int64(2), calls.Load(), "periodic export and the final flush")
+	})
+}
+
+func TestPeriodicReaderShutdownSkipsPendingTick(t *testing.T) {
+	// A tick that became ready while an export was in flight must not start
+	// another export once Shutdown has asked the run loop to stop. The select
+	// is random between ready cases, so repeat to make a miss certain.
+	for range 10 {
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var calls atomic.Int64
+			exp := &fnExporter{
+				exportFunc: func(context.Context, *metricdata.ResourceMetrics) error {
+					if calls.Add(1) == 1 {
+						close(started)
+						<-release
+					}
+					return nil
+				},
+			}
+
+			r := NewPeriodicReader(exp, WithProducer(testExternalProducer{}), WithInterval(time.Second))
+			r.register(testSDKProducer{})
+			<-started
+			// Let several intervals pass so a tick is waiting.
+			time.Sleep(3 * time.Second)
+
+			done := make(chan error, 1)
+			go func() { done <- r.Shutdown(t.Context()) }()
+			synctest.Wait()
+			close(release)
+			require.NoError(t, <-done)
+			assert.Equal(t, int64(2), calls.Load(), "periodic export and the final flush only")
+		})
+	}
+}
+
+func TestPeriodicReaderShutdownCancelsInFlightExportOnTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		var (
+			calls    atomic.Int64
+			canceled atomic.Bool
+		)
+		exp := &fnExporter{
+			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				if calls.Add(1) == 1 {
+					close(started)
+					<-ctx.Done()
+					canceled.Store(true)
+					return ctx.Err()
+				}
+				return nil
+			},
+		}
+
+		r := NewPeriodicReader(exp, WithProducer(testExternalProducer{}))
+		r.register(testSDKProducer{})
+		<-started
+
+		// The export never finishes on its own, so the Shutdown deadline has
+		// to cancel it instead of blocking forever.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		_ = r.Shutdown(ctx)
+		assert.Equal(t, time.Second, time.Since(start), "Shutdown returns at the caller's deadline")
+		assert.True(t, canceled.Load(), "the in-flight export is canceled when ctx is done")
+	})
+}
+
 func TestPeriodicReaderBatching(t *testing.T) {
 	var exported []metricdata.ResourceMetrics
 	exp := &fnExporter{

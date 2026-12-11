@@ -140,6 +140,7 @@ func NewPeriodicReader(exporter Exporter, options ...PeriodicReaderOption) *Peri
 		exporter:                 exporter,
 		flushCh:                  make(chan chan error),
 		cancel:                   cancel,
+		stop:                     make(chan struct{}),
 		done:                     make(chan struct{}),
 		cardinalityLimitSelector: conf.cardinalityLimitSelector,
 		rmPool: sync.Pool{
@@ -190,6 +191,9 @@ type PeriodicReader struct {
 	exporter Exporter
 	flushCh  chan chan error
 
+	// stop is closed by Shutdown to ask run to return once any export in
+	// flight has finished. cancel aborts that export instead.
+	stop         chan struct{}
 	done         chan struct{}
 	cancel       context.CancelFunc
 	shutdownOnce sync.Once
@@ -211,6 +215,14 @@ func (r *PeriodicReader) run(ctx context.Context, interval time.Duration) {
 	defer ticker.Stop()
 
 	for {
+		// Prefer stop over a ready ticker or flush so that Shutdown is not
+		// followed by another export after one that was in flight finishes.
+		select {
+		case <-r.stop:
+			return
+		default:
+		}
+
 		select {
 		case <-ticker.C:
 			err := r.collectAndExport(ctx)
@@ -220,6 +232,8 @@ func (r *PeriodicReader) run(ctx context.Context, interval time.Duration) {
 		case errCh := <-r.flushCh:
 			errCh <- r.collectAndExport(ctx)
 			ticker.Reset(interval)
+		case <-r.stop:
+			return
 		case <-ctx.Done():
 			return
 		}
@@ -412,7 +426,15 @@ func (r *PeriodicReader) Shutdown(ctx context.Context) error {
 			defer cancel()
 		}
 
-		// Stop the run loop.
+		// Stop the run loop. Let a collect and export already in flight finish:
+		// with delta temporality its data has been removed from the SDK and
+		// would be lost if the export were canceled. It is still bounded by the
+		// export timeout and by ctx, after which it is canceled.
+		close(r.stop)
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+		}
 		r.cancel()
 		<-r.done
 
