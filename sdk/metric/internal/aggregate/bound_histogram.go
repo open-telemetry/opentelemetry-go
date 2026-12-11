@@ -1,0 +1,430 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package aggregate
+
+import (
+	"context"
+	"slices"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/internal/x"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+)
+
+// BoundExplicitBucketHistogram contains the operations of a bound-aware
+// explicit bucket Histogram aggregation.
+//
+// Measurements recorded via Measure (unbound) and Bind (bound) for the same
+// attribute set are aggregated into a single data point on collection and count
+// as a single series toward the configured AggregationLimit.
+type BoundExplicitBucketHistogram[N int64 | float64] struct {
+	Measure            Measure[N]
+	ComputeAggregation ComputeAggregation
+	Bind               Binder[N]
+}
+
+type boundDeltaHistogram[N int64 | float64] struct {
+	vals boundHotColdMap[histogramPoint[N]]
+
+	start    time.Time
+	noMinMax bool
+	noSum    bool
+	bounds   []float64
+	newRes   func(attribute.Set) FilteredExemplarReservoir[N]
+}
+
+func newBoundDeltaHistogram[N int64 | float64](
+	boundaries []float64,
+	noMinMax, noSum bool,
+	limit int,
+	r func(attribute.Set) FilteredExemplarReservoir[N],
+) *boundDeltaHistogram[N] {
+	// Keep our own sorted copy of boundaries so caller mutations cannot
+	// desynchronize bucket counts from bounds.
+	b := slices.Clone(boundaries)
+	slices.Sort(b)
+
+	h := &boundDeltaHistogram[N]{
+		start:    now(),
+		noMinMax: noMinMax,
+		noSum:    noSum,
+		bounds:   b,
+		newRes:   r,
+	}
+	h.vals.init(limit)
+	return h
+}
+
+func (s *boundDeltaHistogram[N]) initValue(v *histogramPoint[N], attr attribute.Set) {
+	r := s.newRes(attr)
+	_, isDrop := r.(*dropRes[N])
+	v.res = r
+	v.attrs = attr
+	v.dropExemplars = isDrop
+	// N+1 buckets: (-inf, b[0]], (b[0], b[1]], ..., (b[N-1], +inf).
+	v.counts = make([]atomic.Uint64, len(s.bounds)+1)
+}
+
+func (s *boundDeltaHistogram[N]) recordCounters(c *histogramPointCounters[N], idx int, value N) {
+	c.counts[idx].Add(1)
+	if !s.noMinMax {
+		c.minMax.Update(value)
+	}
+	if !s.noSum {
+		c.total.add(value)
+	}
+}
+
+func (s *boundDeltaHistogram[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
+	idx := sort.SearchFloat64s(s.bounds, float64(value))
+
+	hotIdx := s.vals.start()
+	defer s.vals.done(hotIdx)
+
+	e := s.vals.hot(hotIdx).LoadOrStoreAttr(lazy, s.initValue)
+	s.recordCounters(&e.val.histogramPointCounters, idx, value)
+	if !e.measured.Load() {
+		e.measured.Store(true)
+	}
+	if !e.val.dropExemplars {
+		e.val.res.Offer(ctx, value, lazy)
+	}
+}
+
+func (s *boundDeltaHistogram[N]) bind(lazy lazyFilteredAttributes) BoundMeasure[N] {
+	entries := s.vals.pin(lazy, s.initValue)
+	if entries[0].val.dropExemplars && entries[1].val.dropExemplars {
+		return func(_ context.Context, val N) {
+			idx := sort.SearchFloat64s(s.bounds, float64(val))
+			hotIdx := s.vals.start()
+			e := entries[hotIdx]
+			s.recordCounters(&e.val.histogramPointCounters, idx, val)
+			if !e.measured.Load() {
+				e.measured.Store(true)
+			}
+			// Direct done call: nothing above invokes external code or can panic,
+			// avoiding deferwrap overhead on this hot path.
+			s.vals.done(hotIdx)
+		}
+	}
+	return func(ctx context.Context, val N) {
+		idx := sort.SearchFloat64s(s.bounds, float64(val))
+		hotIdx := s.vals.start()
+		defer s.vals.done(hotIdx)
+		e := entries[hotIdx]
+		s.recordCounters(&e.val.histogramPointCounters, idx, val)
+		if !e.measured.Load() {
+			e.measured.Store(true)
+		}
+		if !e.val.dropExemplars {
+			e.val.res.Offer(ctx, val, lazy)
+		}
+	}
+}
+
+func (s *boundDeltaHistogram[N]) collect(
+	dest *metricdata.Aggregation, //nolint:gocritic // The pointer is needed for the ComputeAggregation interface
+) int {
+	t := now()
+
+	// If *dest is not a metricdata.Histogram, memory reuse is missed. In that
+	// case, use the zero-value h and hope for better alignment next cycle.
+	h, _ := (*dest).(metricdata.Histogram[N])
+	h.Temporality = metricdata.DeltaTemporality
+
+	s.vals.pinMux.Lock()
+	defer s.vals.pinMux.Unlock()
+
+	readIdx := s.vals.swapHotAndWait()
+	cold := &s.vals.hotColdValMap[readIdx]
+	cold.lenMux.Lock()
+	defer cold.lenMux.Unlock()
+
+	// Do not allow modification of our copy of bounds.
+	var bounds []float64
+	n := cold.len
+	hDPts := reset(h.DataPoints, n, n)
+
+	var i int
+	cold.Range(func(key, value any) bool {
+		e := value.(*boundEntry[histogramPoint[N]])
+		if e.measured.Load() {
+			if bounds == nil {
+				bounds = slices.Clone(s.bounds)
+			}
+			dp := &hDPts[i]
+			count := e.val.loadCountsInto(&dp.BucketCounts)
+			dp.Attributes = e.val.attrs
+			dp.StartTime = s.start
+			dp.Time = t
+			dp.Count = count
+			dp.Bounds = bounds
+
+			if !s.noSum {
+				dp.Sum = e.val.total.load()
+			} else {
+				dp.Sum = 0
+			}
+
+			if !s.noMinMax && e.val.minMax.set.Load() {
+				dp.Min = metricdata.NewExtrema(e.val.minMax.minimum.Load())
+				dp.Max = metricdata.NewExtrema(e.val.minMax.maximum.Load())
+			} else {
+				dp.Min = metricdata.Extrema[N]{}
+				dp.Max = metricdata.Extrema[N]{}
+			}
+
+			collectExemplarsAfter[N](&dp.Exemplars, s.start, e.val.res.Collect)
+
+			i++
+			if e.bound {
+				e.val.reset()
+				e.measured.Store(false)
+			}
+		}
+		if !e.bound {
+			cold.Delete(key)
+			cold.len--
+		}
+		return true
+	})
+	cold.hasOverflowEntry = cold.boundOverflow
+	cold.overflow.Store(cold.boundOverflow && cold.atLimitLocked())
+
+	// The delta collection cycle resets.
+	s.start = t
+
+	h.DataPoints = hDPts[:i]
+	*dest = h
+
+	return i
+}
+
+type boundCumulativeHistogramPoint[N int64 | float64] struct {
+	hotColdHistogramPoint[N]
+	once sync.Once
+}
+
+type boundCumulativeHistogram[N int64 | float64] struct {
+	values boundLimitedSyncMap[boundCumulativeHistogramPoint[N]]
+
+	start    time.Time
+	noMinMax bool
+	noSum    bool
+	bounds   []float64
+	newRes   func(attribute.Set) FilteredExemplarReservoir[N]
+}
+
+func newBoundCumulativeHistogram[N int64 | float64](
+	boundaries []float64,
+	noMinMax, noSum bool,
+	limit int,
+	r func(attribute.Set) FilteredExemplarReservoir[N],
+) *boundCumulativeHistogram[N] {
+	// Keep our own sorted copy of boundaries so caller mutations cannot
+	// desynchronize bucket counts from bounds.
+	b := slices.Clone(boundaries)
+	slices.Sort(b)
+	return &boundCumulativeHistogram[N]{
+		start:    now(),
+		noMinMax: noMinMax,
+		noSum:    noSum,
+		bounds:   b,
+		newRes:   r,
+		values: boundLimitedSyncMap[boundCumulativeHistogramPoint[N]]{
+			limitedSyncMap: limitedSyncMap[*boundEntry[boundCumulativeHistogramPoint[N]]]{aggLimit: limit},
+		},
+	}
+}
+
+func (s *boundCumulativeHistogram[N]) initValue(v *boundCumulativeHistogramPoint[N], attr attribute.Set) {
+	r := s.newRes(attr)
+	_, isDrop := r.(*dropRes[N])
+	v.res = r
+	v.attrs = attr
+	v.dropExemplars = isDrop
+	// N+1 buckets for both hot and cold counter sets.
+	v.hotColdPoint[0].counts = make([]atomic.Uint64, len(s.bounds)+1)
+	v.hotColdPoint[1].counts = make([]atomic.Uint64, len(s.bounds)+1)
+}
+
+func (s *boundCumulativeHistogram[N]) recordCounters(c *histogramPointCounters[N], idx int, value N) {
+	c.counts[idx].Add(1)
+	if !s.noMinMax {
+		c.minMax.Update(value)
+	}
+	if !s.noSum {
+		c.total.add(value)
+	}
+}
+
+func markCumulativeHistogramMeasured[N int64 | float64](e *boundEntry[boundCumulativeHistogramPoint[N]]) {
+	e.val.once.Do(func() {
+		e.val.startTime = now()
+		e.measured.Store(true)
+	})
+}
+
+func (s *boundCumulativeHistogram[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
+	e := s.values.LoadOrStoreAttr(lazy, s.initValue)
+	idx := sort.SearchFloat64s(s.bounds, float64(value))
+
+	hotIdx := e.val.hcwg.start()
+	defer e.val.hcwg.done(hotIdx)
+
+	s.recordCounters(&e.val.hotColdPoint[hotIdx], idx, value)
+	if !e.measured.Load() {
+		markCumulativeHistogramMeasured(e)
+	}
+	if !e.val.dropExemplars {
+		e.val.res.Offer(ctx, value, lazy)
+	}
+}
+
+func (s *boundCumulativeHistogram[N]) bind(lazy lazyFilteredAttributes) BoundMeasure[N] {
+	e := s.values.pin(lazy, s.initValue)
+	if e.val.dropExemplars {
+		return func(_ context.Context, val N) {
+			idx := sort.SearchFloat64s(s.bounds, float64(val))
+			hotIdx := e.val.hcwg.start()
+			s.recordCounters(&e.val.hotColdPoint[hotIdx], idx, val)
+			if !e.measured.Load() {
+				markCumulativeHistogramMeasured(e)
+			}
+			// Direct done call: nothing above invokes external code or can panic,
+			// avoiding deferwrap overhead on this hot path.
+			e.val.hcwg.done(hotIdx)
+		}
+	}
+	return func(ctx context.Context, val N) {
+		idx := sort.SearchFloat64s(s.bounds, float64(val))
+		hotIdx := e.val.hcwg.start()
+		defer e.val.hcwg.done(hotIdx)
+		s.recordCounters(&e.val.hotColdPoint[hotIdx], idx, val)
+		if !e.measured.Load() {
+			markCumulativeHistogramMeasured(e)
+		}
+		e.val.res.Offer(ctx, val, lazy)
+	}
+}
+
+func (s *boundCumulativeHistogram[N]) collect(
+	dest *metricdata.Aggregation, //nolint:gocritic // The pointer is needed for the ComputeAggregation interface
+) int {
+	t := now()
+
+	// If *dest is not a metricdata.Histogram, memory reuse is missed. In that
+	// case, use the zero-value h and hope for better alignment next cycle.
+	h, _ := (*dest).(metricdata.Histogram[N])
+	h.Temporality = metricdata.CumulativeTemporality
+
+	// Do not allow modification of our copy of bounds.
+	var bounds []float64
+
+	// Pre-size hDPts so per-series destination slots are addressable by index.
+	// This lets loadCountsInto and collectExemplars reuse each slot's existing
+	// BucketCounts/Exemplars slices from the previous cycle. Concurrent
+	// measurers may add more series between Len() and Range; those extra slots
+	// are appended on demand inside the loop.
+	n := s.values.Len()
+	hDPts := reset(h.DataPoints, n, n)
+
+	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
+
+	var i int
+	s.values.Range(func(_, value any) bool {
+		e := value.(*boundEntry[boundCumulativeHistogramPoint[N]])
+		if !e.measured.Load() {
+			return true
+		}
+
+		val := &e.val.hotColdHistogramPoint
+		startTime := s.start
+		if perSeriesStartTimeEnabled {
+			startTime = val.startTime
+			if startTime.After(t) {
+				// Defer series whose first measurement occurred after this
+				// collection sampled t so StartTime never exceeds Time.
+				return true
+			}
+		}
+
+		if bounds == nil {
+			bounds = slices.Clone(s.bounds)
+		}
+
+		// Swap, observe, and clear the point.
+		readIdx := val.hcwg.swapHotAndWait()
+
+		// Concurrent writers can grow s.values between Len() and Range.
+		// Cold-path grow.
+		if i >= len(hDPts) {
+			hDPts = append(hDPts, metricdata.HistogramDataPoint[N]{})
+		}
+		dp := &hDPts[i]
+
+		count := val.hotColdPoint[readIdx].loadCountsInto(&dp.BucketCounts)
+		dp.Attributes = val.attrs
+		dp.StartTime = startTime
+		dp.Time = t
+		dp.Count = count
+		dp.Bounds = bounds
+		if !s.noSum {
+			dp.Sum = val.hotColdPoint[readIdx].total.load()
+		} else {
+			// Slot may be reused; clear stale Sum from previous series.
+			dp.Sum = 0
+		}
+		if !s.noMinMax && val.hotColdPoint[readIdx].minMax.set.Load() {
+			dp.Min = metricdata.NewExtrema(val.hotColdPoint[readIdx].minMax.minimum.Load())
+			dp.Max = metricdata.NewExtrema(val.hotColdPoint[readIdx].minMax.maximum.Load())
+		} else {
+			// Slot may be reused; clear stale Min/Max from previous series.
+			dp.Min = metricdata.Extrema[N]{}
+			dp.Max = metricdata.Extrema[N]{}
+		}
+		// Once we've read the point, merge it back into the hot histogram
+		// point since it is cumulative.
+		hotIdx := hotIdx((readIdx + 1) % 2)
+		val.hotColdPoint[readIdx].mergeIntoAndReset(&val.hotColdPoint[hotIdx], s.noMinMax, s.noSum)
+
+		collectExemplars(&dp.Exemplars, val.res.Collect)
+
+		i++
+		return true
+	})
+
+	h.DataPoints = hDPts[:i]
+	*dest = h
+
+	return i
+}
+
+// BoundExplicitBucketHistogram returns an explicit bucket Histogram
+// aggregation with bound-instrument support.
+func (b Builder[N]) BoundExplicitBucketHistogram(
+	boundaries []float64,
+	noMinMax, noSum bool,
+) BoundExplicitBucketHistogram[N] {
+	switch b.Temporality {
+	case metricdata.DeltaTemporality:
+		h := newBoundDeltaHistogram[N](boundaries, noMinMax, noSum, b.AggregationLimit, b.resFunc())
+		return BoundExplicitBucketHistogram[N]{
+			Measure:            b.filter(h.measure),
+			ComputeAggregation: h.collect,
+			Bind:               b.bind(h.bind),
+		}
+	default:
+		h := newBoundCumulativeHistogram[N](boundaries, noMinMax, noSum, b.AggregationLimit, b.resFunc())
+		return BoundExplicitBucketHistogram[N]{
+			Measure:            b.filter(h.measure),
+			ComputeAggregation: h.collect,
+			Bind:               b.bind(h.bind),
+		}
+	}
+}
