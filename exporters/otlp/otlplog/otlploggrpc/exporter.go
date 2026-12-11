@@ -113,14 +113,22 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 		return nil
 	}
 
+	// Try to acquire the semaphore before looking at ctx: if both are ready, a
+	// single select picks at random and could cancel an export needlessly.
 	select {
 	case e.clientSem <- struct{}{}:
-	case <-ctx.Done():
-		// Only the first Shutdown call gets here, so stop is closed once.
-		close(e.stop)
-		// The client cannot be released until the canceled export returns
-		// and gives up the semaphore.
-		e.clientSem <- struct{}{}
+	default:
+		// An export is in flight. Wait for it, but cancel it if ctx is done
+		// first.
+		select {
+		case e.clientSem <- struct{}{}:
+		case <-ctx.Done():
+			// Only the first Shutdown call gets here, so stop is closed once.
+			close(e.stop)
+			// The client cannot be released until the canceled export returns
+			// and gives up the semaphore.
+			e.clientSem <- struct{}{}
+		}
 	}
 	defer func() { <-e.clientSem }()
 

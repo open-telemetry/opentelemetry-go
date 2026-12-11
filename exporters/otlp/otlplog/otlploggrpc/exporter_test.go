@@ -137,6 +137,22 @@ func TestExporterExportConcurrentShutdown(t *testing.T) {
 	assert.Zero(t, c.uploads, "client UploadLogs calls")
 }
 
+// Shutdown with a done context and no export in flight must take the free
+// semaphore instead of closing stop. With a single select it chose at random.
+func TestExporterShutdownIdleKeepsStopOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 100 {
+		e := newExporter(&mockClient{})
+		_ = e.Shutdown(ctx)
+		select {
+		case <-e.stop:
+			t.Fatal("Shutdown closed stop with no export in flight")
+		default:
+		}
+	}
+}
+
 func TestExporterShutdownCancelsInFlightExport(t *testing.T) {
 	testCases := []struct {
 		name     string
