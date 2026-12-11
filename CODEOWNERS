@@ -13,5 +13,6 @@
 #
 
 * @MrAlias @XSAM @dashpole @pellared @dmathieu @ps-mir
+sdk/processcontext/     @florianl
 
 CODEOWNERS @MrAlias @pellared @dashpole @XSAM @dmathieu
