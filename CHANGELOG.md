@@ -49,6 +49,8 @@ with further details in the [versioning policy](VERSIONING.md).
   The value of `OTEL_BSP_MAX_QUEUE_SIZE` or `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, or the default, is used instead. (#9758)
 - Warn about and ignore an unsupported `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` value in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, and interpret these variables case-insensitively in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9769)
   Previously, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp` used `http/protobuf` for an unsupported value, so a misspelled `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` overrode a valid `OTEL_EXPORTER_OTLP_PROTOCOL`.
+- Quote the endpoint-supplied partial-success message, and the response body of a failed export, in the errors reported by `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc`, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc`, `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`, `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc`, and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`.
+  Control characters in a response can no longer inject line breaks or terminal escape sequences into the diagnostic log.
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->

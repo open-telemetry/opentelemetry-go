@@ -30,13 +30,24 @@ func requireErrorString(t *testing.T, expect string, err error) {
 
 func TestPartialSuccessFormat(t *testing.T) {
 	requireErrorString(t, "empty message (0 metric data points rejected)", MetricPartialSuccessError(0, ""))
-	requireErrorString(t, "help help (0 metric data points rejected)", MetricPartialSuccessError(0, "help help"))
+	requireErrorString(t, `"help help" (0 metric data points rejected)`, MetricPartialSuccessError(0, "help help"))
 	requireErrorString(
 		t,
-		"what happened (10 metric data points rejected)",
+		`"what happened" (10 metric data points rejected)`,
 		MetricPartialSuccessError(10, "what happened"),
 	)
-	requireErrorString(t, "what happened (15 spans rejected)", TracePartialSuccessError(15, "what happened"))
+	requireErrorString(t, `"what happened" (15 spans rejected)`, TracePartialSuccessError(15, "what happened"))
+}
+
+func TestPartialSuccessQuotesControlCharacters(t *testing.T) {
+	err := MetricPartialSuccessError(1, "rejected\nERROR forged log record\x1b[2J")
+	requireErrorString(
+		t,
+		`"rejected\nERROR forged log record\x1b[2J" (1 metric data points rejected)`,
+		err,
+	)
+	assert.NotContains(t, err.Error(), "\n")
+	assert.NotContains(t, err.Error(), "\x1b")
 }
 
 func TestPartialSuccessErrorType(t *testing.T) {
