@@ -59,12 +59,19 @@ type BoundExponentialBucketHistogram[N int64 | float64] struct {
 	Bind               Binder[N]
 }
 
+type deltaExpoExemplarTask[N int64 | float64] struct {
+	idx int
+	res FilteredExemplarReservoir[N]
+}
+
 type boundDeltaExpoHistogram[N int64 | float64] struct {
 	expoHistogramConfig
 
-	start  time.Time
-	vals   boundHotColdMap[expoHistogramDataPoint[N]]
-	newRes func(attribute.Set) FilteredExemplarReservoir[N]
+	collectMux    sync.Mutex
+	exemplarTasks []deltaExpoExemplarTask[N]
+	start         time.Time
+	vals          boundHotColdMap[expoHistogramDataPoint[N]]
+	newRes        func(attribute.Set) FilteredExemplarReservoir[N]
 }
 
 func newBoundDeltaExpoHistogram[N int64 | float64](
@@ -148,30 +155,61 @@ func (e *boundDeltaExpoHistogram[N]) bind(lazy lazyFilteredAttributes) BoundMeas
 func (e *boundDeltaExpoHistogram[N]) collect(
 	dest *metricdata.Aggregation, //nolint:gocritic // The pointer is needed for the ComputeAggregation interface
 ) int {
+	e.collectMux.Lock()
+	defer e.collectMux.Unlock()
+
 	// If *dest is not a metricdata.ExponentialHistogram, memory reuse is missed.
 	// In that case, use the zero-value h and hope for better alignment next cycle.
 	h, _ := (*dest).(metricdata.ExponentialHistogram[N])
 	h.Temporality = metricdata.DeltaTemporality
 
 	e.vals.pinMux.Lock()
+	t := now()
+	readIdx, startedCount := e.vals.startDrainLocked()
+	e.vals.pinMux.Unlock()
+
+	e.vals.waitCold(readIdx, startedCount)
+
+	hDPts, i, prevStart := e.collectCold(readIdx, t, h.DataPoints)
+	defer func() {
+		clear(e.exemplarTasks)
+		e.exemplarTasks = e.exemplarTasks[:0]
+	}()
+	for _, task := range e.exemplarTasks {
+		collectExemplarsAfter[N](&hDPts[task.idx].Exemplars, prevStart, task.res.Collect)
+	}
+
+	h.DataPoints = hDPts[:i]
+	*dest = h
+	return i
+}
+
+func (e *boundDeltaExpoHistogram[N]) collectCold(
+	readIdx coldIdx,
+	t time.Time,
+	existing []metricdata.ExponentialHistogramDataPoint[N],
+) ([]metricdata.ExponentialHistogramDataPoint[N], int, time.Time) {
+	e.vals.pinMux.Lock()
 	defer e.vals.pinMux.Unlock()
 
-	t := now()
-	readIdx := e.vals.swapHotAndWait()
 	cold := &e.vals.hotColdValMap[readIdx]
 	cold.lenMux.Lock()
 	defer cold.lenMux.Unlock()
 
 	n := cold.len
-	hDPts := reset(h.DataPoints, n, n)
+	hDPts := reset(existing, n, n)
 
+	prevStart := e.start
 	var i int
 	cold.Range(func(key, value any) bool {
 		ent := value.(*boundEntry[expoHistogramDataPoint[N]])
 		if ent.measured.Load() {
-			ent.val.uploadTo(&hDPts[i], e.start, t)
+			ent.val.uploadTo(&hDPts[i], prevStart, t)
 			if !ent.val.dropExemplars {
-				collectExemplarsAfter[N](&hDPts[i].Exemplars, e.start, ent.val.res.Collect)
+				e.exemplarTasks = append(e.exemplarTasks, deltaExpoExemplarTask[N]{
+					idx: i,
+					res: ent.val.res,
+				})
 			} else {
 				clear(hDPts[i].Exemplars)
 				hDPts[i].Exemplars = hDPts[i].Exemplars[:0]
@@ -188,14 +226,10 @@ func (e *boundDeltaExpoHistogram[N]) collect(
 		}
 		return true
 	})
-	cold.hasOverflowEntry = cold.boundOverflow
-	cold.overflow.Store(cold.boundOverflow && cold.atLimitLocked())
+	e.vals.finishDrainLocked(cold)
 
 	e.start = t
-
-	h.DataPoints = hDPts[:i]
-	*dest = h
-	return i
+	return hDPts, i, prevStart
 }
 
 func newBoundCumulativeExpoHistogram[N int64 | float64](

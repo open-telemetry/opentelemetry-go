@@ -900,6 +900,271 @@ func testBoundDeltaExpoHistTimestampAfterBlockedBind[N int64 | float64](t *testi
 	}
 }
 
+type callbackFilteredReservoir[N int64 | float64] struct {
+	base      FilteredExemplarReservoir[N]
+	onOffer   func(ctx context.Context, val N, lazy lazyFilteredAttributes)
+	onCollect func(dest *[]exemplar.Exemplar)
+}
+
+func (r *callbackFilteredReservoir[N]) Offer(ctx context.Context, val N, lazy lazyFilteredAttributes) {
+	if r.onOffer != nil {
+		r.onOffer(ctx, val, lazy)
+	}
+	if r.base != nil {
+		r.base.Offer(ctx, val, lazy)
+	}
+}
+
+func (r *callbackFilteredReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
+	if r.onCollect != nil {
+		r.onCollect(dest)
+	}
+	if r.base != nil {
+		r.base.Collect(dest)
+	}
+}
+
+func TestBoundDeltaExponentialBucketHistogramExemplarCallbacksCanBind(t *testing.T) {
+	collectWithTimeout := func(t *testing.T, out ComputeAggregation) metricdata.ExponentialHistogram[int64] {
+		t.Helper()
+		done := make(chan metricdata.Aggregation, 1)
+		go func() {
+			var dest metricdata.Aggregation
+			out(&dest)
+			done <- dest
+		}()
+		select {
+		case dest := <-done:
+			eh, ok := dest.(metricdata.ExponentialHistogram[int64])
+			require.True(t, ok)
+			return eh
+		case <-time.After(5 * time.Second):
+			t.Fatal("ComputeAggregation deadlocked while exemplar callback called Bind")
+			return metricdata.ExponentialHistogram[int64]{}
+		}
+	}
+
+	t.Run("CollectCallsBind", func(t *testing.T) {
+		ctx := t.Context()
+		var agg BoundExponentialBucketHistogram[int64]
+		var bmBob BoundMeasure[int64]
+		var bindOnce sync.Once
+
+		agg = Builder[int64]{
+			Temporality: metricdata.DeltaTemporality,
+			Filter:      attrFltr,
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				return &callbackFilteredReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onCollect: func(*[]exemplar.Exemplar) {
+						bindOnce.Do(func() {
+							// Re-bind existing series and bind + record a new series during Collect.
+							_ = agg.Bind(alice)
+							bmBob = agg.Bind(bob)
+							bmBob(ctx, 7)
+						})
+					},
+				}
+			},
+		}.BoundExponentialBucketHistogram(4, 20, false, false)
+
+		bmAlice := agg.Bind(alice)
+		bmAlice(t.Context(), 3)
+
+		eh := collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, eh.DataPoints, 1)
+		assert.Equal(t, fltrAlice, eh.DataPoints[0].Attributes)
+		assert.Equal(t, int64(3), eh.DataPoints[0].Sum)
+		require.Len(t, eh.DataPoints[0].Exemplars, 1)
+		assert.Equal(t, int64(3), eh.DataPoints[0].Exemplars[0].Value)
+
+		// Measurement recorded during Collect appears on the next cycle.
+		eh = collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, eh.DataPoints, 1)
+		assert.Equal(t, fltrBob, eh.DataPoints[0].Attributes)
+		assert.Equal(t, int64(7), eh.DataPoints[0].Sum)
+
+		// Subsequent cycle exercises the second buffer for bmBob.
+		require.NotNil(t, bmBob)
+		bmBob(t.Context(), 11)
+		eh = collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, eh.DataPoints, 1)
+		assert.Equal(t, fltrBob, eh.DataPoints[0].Attributes)
+		assert.Equal(t, int64(11), eh.DataPoints[0].Sum)
+	})
+
+	t.Run("OfferCallsBindSameUnboundSeriesPreservesPendingMeasurement", func(t *testing.T) {
+		origNow := now
+		t.Cleanup(func() { now = origNow })
+
+		var nowCalls atomic.Int32
+		collectSwapping := make(chan struct{})
+		now = func() time.Time {
+			if nowCalls.Add(1) == 2 {
+				close(collectSwapping)
+			}
+			return origNow()
+		}
+
+		var agg BoundExponentialBucketHistogram[int64]
+		var bmAlice BoundMeasure[int64]
+		offerEntered := make(chan struct{})
+		var offerTriggered atomic.Bool
+
+		agg = Builder[int64]{
+			Temporality: metricdata.DeltaTemporality,
+			Filter:      attrFltr,
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				return &callbackFilteredReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onOffer: func(ctx context.Context, _ int64, _ lazyFilteredAttributes) {
+						if offerTriggered.CompareAndSwap(false, true) {
+							close(offerEntered)
+							<-collectSwapping
+							bmAlice = agg.Bind(alice)
+							_ = agg.Bind(alice)
+							bmAlice(ctx, 20)
+						}
+					},
+				}
+			},
+		}.BoundExponentialBucketHistogram(4, 20, false, false)
+
+		measureDone := make(chan struct{})
+		go func() {
+			defer close(measureDone)
+			agg.Measure(t.Context(), 10, alice)
+		}()
+		<-offerEntered
+
+		// Cycle 1 must not deadlock and must preserve the draining unbound measurement.
+		eh := collectWithTimeout(t, agg.ComputeAggregation)
+		<-measureDone
+		require.Len(t, eh.DataPoints, 1)
+		assert.Equal(t, fltrAlice, eh.DataPoints[0].Attributes)
+		assert.Equal(t, uint64(1), eh.DataPoints[0].Count)
+		assert.Equal(t, int64(10), eh.DataPoints[0].Sum)
+		require.Len(t, eh.DataPoints[0].Exemplars, 1)
+		assert.Equal(t, int64(10), eh.DataPoints[0].Exemplars[0].Value)
+
+		// Cycle 2 reports the bound measurement recorded into the new hot buffer during drain.
+		eh = collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, eh.DataPoints, 1)
+		assert.Equal(t, fltrAlice, eh.DataPoints[0].Attributes)
+		assert.Equal(t, uint64(1), eh.DataPoints[0].Count)
+		assert.Equal(t, int64(20), eh.DataPoints[0].Sum)
+
+		// Cycle 3 exercises the deferred cold entry flushed into buffer 0.
+		require.NotNil(t, bmAlice)
+		bmAlice(t.Context(), 30)
+		eh = collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, eh.DataPoints, 1)
+		assert.Equal(t, fltrAlice, eh.DataPoints[0].Attributes)
+		assert.Equal(t, uint64(1), eh.DataPoints[0].Count)
+		assert.Equal(t, int64(30), eh.DataPoints[0].Sum)
+	})
+
+	t.Run("OfferCallsBindOverflowWhileDrainingPreservesPendingOverflow", func(t *testing.T) {
+		origNow := now
+		t.Cleanup(func() { now = origNow })
+
+		var nowCalls atomic.Int32
+		collectSwapping := make(chan struct{})
+		now = func() time.Time {
+			if nowCalls.Add(1) == 2 {
+				close(collectSwapping)
+			}
+			return origNow()
+		}
+
+		var agg BoundExponentialBucketHistogram[int64]
+		var bmDave BoundMeasure[int64]
+		offerEntered := make(chan struct{})
+		var offerTriggered atomic.Bool
+
+		agg = Builder[int64]{
+			Temporality:      metricdata.DeltaTemporality,
+			Filter:           attrFltr,
+			AggregationLimit: 2, // 1 concrete + 1 overflow
+			ReservoirFunc: func(attrs attribute.Set) FilteredExemplarReservoir[int64] {
+				if !attrs.Equals(&overflowSet) {
+					return &dropRes[int64]{}
+				}
+				return &callbackFilteredReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onOffer: func(ctx context.Context, _ int64, _ lazyFilteredAttributes) {
+						if offerTriggered.CompareAndSwap(false, true) {
+							close(offerEntered)
+							<-collectSwapping
+							// Fill concrete slot in new hot buffer, then bind dave to overflow.
+							agg.Measure(ctx, 3, carol)
+							bmDave = agg.Bind(dave)
+							bmDave(ctx, 4)
+						}
+					},
+				}
+			},
+		}.BoundExponentialBucketHistogram(4, 20, false, false)
+
+		agg.Measure(t.Context(), 1, alice)
+		measureDone := make(chan struct{})
+		go func() {
+			defer close(measureDone)
+			agg.Measure(t.Context(), 2, bob)
+		}()
+		<-offerEntered
+
+		// Cycle 1 preserves both concrete alice and draining unbound overflow bob.
+		eh := collectWithTimeout(t, agg.ComputeAggregation)
+		<-measureDone
+		require.Len(t, eh.DataPoints, 2)
+		gotSums := map[attribute.Set]int64{}
+		for _, dp := range eh.DataPoints {
+			gotSums[dp.Attributes] = dp.Sum
+		}
+		assert.Equal(t, map[attribute.Set]int64{
+			fltrAlice:   1,
+			overflowSet: 2,
+		}, gotSums)
+
+		// Cycle 2 reports carol (concrete) and bmDave (bound overflow) from buffer 1.
+		eh = collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, eh.DataPoints, 2)
+		gotSums = map[attribute.Set]int64{}
+		for _, dp := range eh.DataPoints {
+			gotSums[dp.Attributes] = dp.Sum
+		}
+		assert.Equal(t, map[attribute.Set]int64{
+			attribute.NewSet(userCarol): 3,
+			overflowSet:                 4,
+		}, gotSums)
+
+		// Cycle 3 exercises flushed bound overflow in buffer 0 alongside a free concrete slot.
+		require.NotNil(t, bmDave)
+		bmDave(t.Context(), 5)
+		agg.Measure(t.Context(), 6, alice)
+		eh = collectWithTimeout(t, agg.ComputeAggregation)
+		require.Len(t, eh.DataPoints, 2)
+		gotSums = map[attribute.Set]int64{}
+		for _, dp := range eh.DataPoints {
+			gotSums[dp.Attributes] = dp.Sum
+		}
+		assert.Equal(t, map[attribute.Set]int64{
+			fltrAlice:   6,
+			overflowSet: 5,
+		}, gotSums)
+	})
+}
+
 func TestBoundExponentialBucketHistogramOfferPanicDoesNotHangCollect(t *testing.T) {
 	collectWithTimeout := func(t *testing.T, out ComputeAggregation) metricdata.ExponentialHistogram[int64] {
 		t.Helper()
