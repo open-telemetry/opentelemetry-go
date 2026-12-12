@@ -20,8 +20,11 @@ import (
 // explicit bucket Histogram aggregation.
 //
 // Measurements recorded via Measure (unbound) and Bind (bound) for the same
-// attribute set are aggregated into a single data point on collection and count
-// as a single series toward the configured AggregationLimit.
+// attribute set share a data point and cardinality slot when they resolve to
+// the same series. A bound handle retains the series routing chosen at Bind:
+// a delta handle bound while concrete slots are full stays routed to the
+// overflow series even if a later collection frees a concrete slot for
+// subsequent unbound Measure calls with the same attributes.
 type BoundExplicitBucketHistogram[N int64 | float64] struct {
 	Measure            Measure[N]
 	ComputeAggregation ComputeAggregation
