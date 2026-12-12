@@ -27,9 +27,11 @@ func initBoundLastValuePoint[N int64 | float64](
 
 // BoundLastValue contains the operations of a bound-aware LastValue aggregation.
 //
-// Measurements recorded via Measure (unbound) and Bind (bound) for the same
-// attribute set are aggregated into a single data point on collection and count
-// as a single series toward the configured AggregationLimit.
+// A bound handle's destination series (concrete or overflow) is fixed at Bind
+// time and does not change across collection cycles. Measurements recorded via
+// Measure (unbound) and Bind (bound) that resolve to the same series are
+// aggregated into a single data point on collection and count as a single
+// series toward the configured AggregationLimit.
 type BoundLastValue[N int64 | float64] struct {
 	Measure            Measure[N]
 	ComputeAggregation ComputeAggregation
