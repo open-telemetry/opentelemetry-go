@@ -14,18 +14,49 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
+const (
+	boundEntryMeasured uint32 = 1 << iota
+	boundEntryActive
+)
+
 // boundEntry holds a series value stored in [boundLimitedSyncMap] and tracks
-// whether it is bound (survives Clear) and whether it has recorded at least
-// one measurement in the current collection cycle.
+// whether it is bound (survives Clear), whether it is currently active in the
+// cardinality budget (always true for bound entries; false for cached inactive
+// unbound entries kept for one cycle of reuse), and whether it has recorded at
+// least one measurement in the current collection cycle.
 type boundEntry[V any] struct {
-	val      V
-	measured atomic.Bool
-	bound    bool
+	val   V
+	state atomic.Uint32
+	bound bool
+}
+
+func (e *boundEntry[V]) isMeasured() bool {
+	return e.state.Load()&boundEntryMeasured != 0
+}
+
+func (e *boundEntry[V]) markMeasured() {
+	e.state.Or(boundEntryMeasured)
+}
+
+func (e *boundEntry[V]) clearMeasured() {
+	e.state.And(^boundEntryMeasured)
+}
+
+func (e *boundEntry[V]) isActive() bool {
+	return e.state.Load()&boundEntryActive != 0
+}
+
+func (e *boundEntry[V]) setActive() {
+	e.state.Or(boundEntryActive)
+}
+
+func (e *boundEntry[V]) deactivate() {
+	e.state.And(^boundEntryActive)
 }
 
 // boundLimitedSyncMap extends [limitedSyncMap] so bound series remain resident
 // in the underlying [sync.Map] across [boundLimitedSyncMap.Clear] while unbound
-// series are deleted.
+// series are kept inactive for one cycle of reuse before eviction.
 type boundLimitedSyncMap[V any] struct {
 	limitedSyncMap[*boundEntry[V]]
 	boundOverflow    bool
@@ -49,49 +80,72 @@ func (m *boundLimitedSyncMap[V]) LoadOrStoreAttr(
 ) *boundEntry[V] {
 	distinct := lazy.Distinct()
 	if actual, loaded := m.Load(distinct); loaded {
-		return actual.(*boundEntry[V])
+		e := actual.(*boundEntry[V])
+		if e.isActive() {
+			return e
+		}
 	}
 	if m.aggLimit > 0 && m.overflow.Load() {
 		if actual, loaded := m.Load(overflowSet.Equivalent()); loaded {
-			return actual.(*boundEntry[V])
+			e := actual.(*boundEntry[V])
+			if e.isActive() {
+				return e
+			}
 		}
 	}
 
 	m.lenMux.Lock()
 	defer m.lenMux.Unlock()
 
+	var stale *boundEntry[V]
 	if actual, loaded := m.Load(distinct); loaded {
-		return actual.(*boundEntry[V])
+		e := actual.(*boundEntry[V])
+		if e.isActive() {
+			return e
+		}
+		stale = e
+	}
+
+	overflow := m.atLimitLocked()
+	if !overflow && stale != nil {
+		stale.setActive()
+		m.len++
+		return stale
 	}
 
 	var fltrAttr attribute.Set
-	overflow := m.atLimitLocked()
 	if overflow {
 		fltrAttr = overflowSet
 		distinct = overflowSet.Equivalent()
 		if actual, loaded := m.Load(distinct); loaded {
+			e := actual.(*boundEntry[V])
+			if !e.isActive() {
+				e.setActive()
+				m.len++
+				m.hasOverflowEntry = true
+			}
 			m.overflow.Store(true)
-			return actual.(*boundEntry[V])
+			return e
 		}
 	} else {
 		fltrAttr = lazy.Set()
 	}
 
 	e := &boundEntry[V]{}
+	e.setActive()
 	initValue(&e.val, fltrAttr)
-	actual, loaded := m.LoadOrStore(distinct, e)
-	if !loaded {
-		m.len++
-	}
+	m.Store(distinct, e)
+	m.len++
 	if overflow {
 		m.hasOverflowEntry = true
 		m.overflow.Store(true)
 	}
-	return actual.(*boundEntry[V])
+	return e
 }
 
 type pinPlan[V any] struct {
 	existing        *boundEntry[V]
+	wasActive       bool
 	d               attribute.Distinct
 	attrs           attribute.Set
 	overflow        bool
@@ -102,16 +156,20 @@ func (m *boundLimitedSyncMap[V]) preparePinLocked(lazy lazyFilteredAttributes) p
 	d := lazy.Distinct()
 	if actual, loaded := m.Load(d); loaded {
 		e := actual.(*boundEntry[V])
-		overflow := m.hasOverflowEntry && d == overflowSet.Equivalent()
-		attrs := overflowSet
-		if !overflow {
-			attrs = lazy.Set()
-		}
-		return pinPlan[V]{
-			existing: e,
-			d:        d,
-			attrs:    attrs,
-			overflow: overflow,
+		active := e.isActive()
+		if active || !m.atLimitLocked() {
+			overflow := active && m.hasOverflowEntry && d == overflowSet.Equivalent()
+			attrs := overflowSet
+			if !overflow {
+				attrs = lazy.Set()
+			}
+			return pinPlan[V]{
+				existing:  e,
+				wasActive: active,
+				d:         d,
+				attrs:     attrs,
+				overflow:  overflow,
+			}
 		}
 	}
 	if m.atLimitLocked() {
@@ -120,6 +178,7 @@ func (m *boundLimitedSyncMap[V]) preparePinLocked(lazy lazyFilteredAttributes) p
 			e := actual.(*boundEntry[V])
 			return pinPlan[V]{
 				existing:        e,
+				wasActive:       e.isActive(),
 				d:               d,
 				attrs:           overflowSet,
 				overflow:        m.boundOverflow || !e.bound,
@@ -140,6 +199,13 @@ func (m *boundLimitedSyncMap[V]) preparePinLocked(lazy lazyFilteredAttributes) p
 
 func (m *boundLimitedSyncMap[V]) commitPinLocked(plan pinPlan[V], e *boundEntry[V]) {
 	if plan.existing != nil {
+		if !plan.wasActive {
+			e.setActive()
+			m.len++
+			if plan.overflow {
+				m.hasOverflowEntry = true
+			}
+		}
 		if !e.bound {
 			e.bound = true
 			if plan.overflow {
@@ -170,10 +236,24 @@ func (m *boundLimitedSyncMap[V]) pin(
 	e := plan.existing
 	if e == nil {
 		e = &boundEntry[V]{bound: true}
+		e.setActive()
 		initValue(&e.val, plan.attrs)
 	}
 	m.commitPinLocked(plan, e)
 	return e
+}
+
+// deactivateOrDeleteUnboundLocked transitions an unbound entry during cold
+// buffer collection: active entries become inactive for one cycle of reuse
+// without counting toward the cardinality limit, while entries already inactive
+// for a full cycle are evicted.
+func (m *boundLimitedSyncMap[V]) deactivateOrDeleteUnboundLocked(key any, e *boundEntry[V]) {
+	if e.isActive() {
+		e.deactivate()
+		m.len--
+		return
+	}
+	m.Delete(key)
 }
 
 func (m *boundLimitedSyncMap[V]) Clear() {
@@ -181,13 +261,11 @@ func (m *boundLimitedSyncMap[V]) Clear() {
 	defer m.lenMux.Unlock()
 	m.Range(func(key, value any) bool {
 		e := value.(*boundEntry[V])
-		if e.bound {
-			if e.measured.Load() {
-				e.measured.Store(false)
-			}
-		} else {
-			m.Delete(key)
-			m.len--
+		if e.isMeasured() {
+			e.clearMeasured()
+		}
+		if !e.bound {
+			m.deactivateOrDeleteUnboundLocked(key, e)
 		}
 		return true
 	})
@@ -240,9 +318,12 @@ func (m *boundHotColdMap[V]) pin(
 
 	planHot := hot.preparePinLocked(lazy)
 	var eColdExisting *boundEntry[V]
+	var coldWasActive bool
 	coldActual, coldLoaded := cold.Load(planHot.d)
 	if coldLoaded {
-		if e := coldActual.(*boundEntry[V]); e.bound {
+		e := coldActual.(*boundEntry[V])
+		coldWasActive = e.isActive()
+		if e.bound {
 			eColdExisting = e
 		}
 	}
@@ -253,11 +334,13 @@ func (m *boundHotColdMap[V]) pin(
 	eHot := planHot.existing
 	if eHot == nil {
 		eHot = &boundEntry[V]{bound: true}
+		eHot.setActive()
 		initValue(&eHot.val, planHot.attrs)
 	}
 	eCold := eColdExisting
 	if eCold == nil {
 		eCold = &boundEntry[V]{bound: true}
+		eCold.setActive()
 		initValue(&eCold.val, planHot.attrs)
 	}
 
@@ -265,7 +348,7 @@ func (m *boundHotColdMap[V]) pin(
 	hot.commitPinLocked(planHot, eHot)
 	if eColdExisting == nil {
 		cold.Store(planHot.d, eCold)
-		if !coldLoaded {
+		if !coldWasActive {
 			cold.len++
 		}
 	}
@@ -338,8 +421,8 @@ func (s *boundDeltaSum[N]) measure(ctx context.Context, value N, lazy lazyFilter
 
 	e := s.vals.hot(hotIdx).LoadOrStoreAttr(lazy, s.initValue)
 	e.val.n.add(value)
-	if !e.measured.Load() {
-		e.measured.Store(true)
+	if !e.isMeasured() {
+		e.markMeasured()
 	}
 	if !e.val.dropExemplars {
 		e.val.res.Offer(ctx, value, lazy)
@@ -353,8 +436,8 @@ func (s *boundDeltaSum[N]) bind(lazy lazyFilteredAttributes) BoundMeasure[N] {
 			hotIdx := s.vals.start()
 			e := entries[hotIdx]
 			e.val.n.add(val)
-			if !e.measured.Load() {
-				e.measured.Store(true)
+			if !e.isMeasured() {
+				e.markMeasured()
 			}
 			// Direct done call: nothing above invokes external code or can panic,
 			// avoiding deferwrap overhead on this hot path.
@@ -366,8 +449,8 @@ func (s *boundDeltaSum[N]) bind(lazy lazyFilteredAttributes) BoundMeasure[N] {
 		defer s.vals.done(hotIdx)
 		e := entries[hotIdx]
 		e.val.n.add(val)
-		if !e.measured.Load() {
-			e.measured.Store(true)
+		if !e.isMeasured() {
+			e.markMeasured()
 		}
 		if !e.val.dropExemplars {
 			e.val.res.Offer(ctx, val, lazy)
@@ -407,7 +490,7 @@ func (s *boundDeltaSum[N]) collect(
 
 	cold.Range(func(key, value any) bool {
 		e := value.(*boundEntry[sumValue[N]])
-		if e.measured.Load() {
+		if e.isMeasured() {
 			var pt *metricdata.DataPoint[N]
 			dPts, pt = growDataPoints(dPts)
 			collectExemplarsAfter[N](&pt.Exemplars, s.start, e.val.res.Collect)
@@ -415,14 +498,11 @@ func (s *boundDeltaSum[N]) collect(
 			pt.StartTime = s.start
 			pt.Time = t
 			pt.Value = e.val.n.load()
-			if e.bound {
-				e.val.n.reset()
-				e.measured.Store(false)
-			}
+			e.val.n.reset()
+			e.clearMeasured()
 		}
 		if !e.bound {
-			cold.Delete(key)
-			cold.len--
+			cold.deactivateOrDeleteUnboundLocked(key, e)
 		}
 		return true
 	})
@@ -472,14 +552,14 @@ func (s *boundCumulativeSum[N]) initValue(v *boundCumulativeSumValue[N], attr at
 func markCumulativeMeasured[N int64 | float64](e *boundEntry[boundCumulativeSumValue[N]]) {
 	e.val.once.Do(func() {
 		e.val.startTime = now()
-		e.measured.Store(true)
+		e.markMeasured()
 	})
 }
 
 func (s *boundCumulativeSum[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
 	e := s.values.LoadOrStoreAttr(lazy, s.initValue)
 	e.val.n.add(value)
-	if !e.measured.Load() {
+	if !e.isMeasured() {
 		markCumulativeMeasured(e)
 	}
 	if !e.val.dropExemplars {
@@ -492,14 +572,14 @@ func (s *boundCumulativeSum[N]) bind(lazy lazyFilteredAttributes) BoundMeasure[N
 	if e.val.dropExemplars {
 		return func(_ context.Context, val N) {
 			e.val.n.add(val)
-			if !e.measured.Load() {
+			if !e.isMeasured() {
 				markCumulativeMeasured(e)
 			}
 		}
 	}
 	return func(ctx context.Context, val N) {
 		e.val.n.add(val)
-		if !e.measured.Load() {
+		if !e.isMeasured() {
 			markCumulativeMeasured(e)
 		}
 		e.val.res.Offer(ctx, val, lazy)
@@ -521,7 +601,7 @@ func (s *boundCumulativeSum[N]) collect(
 
 	s.values.Range(func(_, value any) bool {
 		e := value.(*boundEntry[boundCumulativeSumValue[N]])
-		if !e.measured.Load() {
+		if !e.isMeasured() {
 			return true
 		}
 

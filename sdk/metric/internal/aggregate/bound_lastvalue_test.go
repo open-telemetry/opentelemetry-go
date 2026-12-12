@@ -921,6 +921,101 @@ func testBoundLastValueCollectOutputSizing[N int64 | float64](
 	assert.Same(t, wantExPtr, &g.DataPoints[0].Exemplars[0])
 }
 
+func TestBoundDeltaLastValueUnboundEntryReuseAndQuota(t *testing.T) {
+	t.Run("Int64", testBoundDeltaLastValueUnboundEntryReuseAndQuota[int64])
+	t.Run("Float64", testBoundDeltaLastValueUnboundEntryReuseAndQuota[float64])
+}
+
+func testBoundDeltaLastValueUnboundEntryReuseAndQuota[N int64 | float64](t *testing.T) {
+	c := new(clock)
+	t.Cleanup(c.Register())
+
+	var resCalls atomic.Int32
+	lv := newBoundDeltaLastValue[N](3, func(attribute.Set) FilteredExemplarReservoir[N] {
+		resCalls.Add(1)
+		return &clockFilteredReservoir[N]{
+			filter:    exemplar.TraceBasedFilter,
+			reservoir: exemplar.NewFixedSizeReservoir(1),
+		}
+	})
+	b := Builder[N]{
+		Temporality:      metricdata.DeltaTemporality,
+		Filter:           attrFltr,
+		AggregationLimit: 3, // 2 concrete + 1 overflow
+	}
+	in := b.filter(lv.measure)
+	bind := b.bind(lv.bind)
+	out := lv.collect
+
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x01, 0x02, 0x03, 0x04},
+		SpanID:     trace.SpanID{0x05, 0x06, 0x07, 0x08},
+		TraceFlags: trace.FlagsSampled,
+	})
+	sampledCtx := trace.ContextWithSpanContext(t.Context(), sc)
+
+	boundAlice := bind(alice) // 2 reservoir calls (hot + cold)
+	require.Equal(t, int32(2), resCalls.Load())
+
+	var got metricdata.Aggregation
+	// Cycles 1 and 2 populate bob in both hot/cold buffers (+2 reservoir calls = 4).
+	boundAlice(t.Context(), 1)
+	in(sampledCtx, 10, bob)
+	require.Equal(t, 2, out(&got))
+
+	boundAlice(t.Context(), 2)
+	in(sampledCtx, 20, bob)
+	require.Equal(t, 2, out(&got))
+	require.Equal(t, int32(4), resCalls.Load())
+
+	// Cycles 3 and 4 reuse bob's cached unbound entries across both buffers without recreating reservoirs,
+	// and must not leak earlier exemplars on unsampled recordings.
+	for _, wantBob := range []N{30, 40} {
+		boundAlice(t.Context(), 3)
+		in(t.Context(), wantBob, bob)
+		require.Equal(t, 2, out(&got))
+		g, ok := got.(metricdata.Gauge[N])
+		require.True(t, ok)
+		var foundBob bool
+		for _, dp := range g.DataPoints {
+			if dp.Attributes.Equals(&fltrBob) {
+				foundBob = true
+				assert.Equal(t, wantBob, dp.Value)
+				assert.Empty(t, dp.Exemplars)
+			}
+		}
+		assert.True(t, foundBob)
+	}
+	assert.Equal(t, int32(4), resCalls.Load(), "recurring unbound series must reuse entries and reservoirs")
+
+	// Cycle 5 (buffer 0): bob is idle, so carol must get the 2nd concrete slot while bob overflows if recorded after.
+	fltrCarol := attribute.NewSet(userCarol)
+	in(t.Context(), 50, carol)
+	in(t.Context(), 60, bob)
+	require.Equal(t, 2, out(&got))
+	g, ok := got.(metricdata.Gauge[N])
+	require.True(t, ok)
+	byAttr := make(map[attribute.Distinct]N, len(g.DataPoints))
+	for _, dp := range g.DataPoints {
+		byAttr[dp.Attributes.Equivalent()] = dp.Value
+	}
+	assert.Equal(t, N(50), byAttr[fltrCarol.Equivalent()])
+	assert.Equal(t, N(60), byAttr[overflowSet.Equivalent()])
+
+	// Two idle collections on each buffer evict unused unbound entries (bob and carol) from both maps.
+	for range 4 {
+		require.Equal(t, 0, out(&got))
+	}
+	for i := range lv.vals.hotColdValMap {
+		_, bobLoaded := lv.vals.hotColdValMap[i].Load(fltrBob.Equivalent())
+		_, carolLoaded := lv.vals.hotColdValMap[i].Load(fltrCarol.Equivalent())
+		_, aliceLoaded := lv.vals.hotColdValMap[i].Load(fltrAlice.Equivalent())
+		assert.False(t, bobLoaded, "idle unbound bob should be evicted from buffer %d", i)
+		assert.False(t, carolLoaded, "idle unbound carol should be evicted from buffer %d", i)
+		assert.True(t, aliceLoaded, "bound alice must remain resident in buffer %d", i)
+	}
+}
+
 func TestBoundLastValueConcurrentSafe(t *testing.T) {
 	t.Run("Int64/DeltaLastValue", testBoundLastValueConcurrentSafe[int64](metricdata.DeltaTemporality))
 	t.Run("Float64/DeltaLastValue", testBoundLastValueConcurrentSafe[float64](metricdata.DeltaTemporality))
@@ -955,10 +1050,11 @@ func testBoundLastValueConcurrentSafe[N int64 | float64](temp metricdata.Tempora
 
 		vals := getConcurrentVals[N]()
 
-		prebound := make([]BoundMeasure[N], concurrentNumGoroutines/2)
-		for i := range prebound {
-			prebound[i] = bind(attrs[i])
-		}
+		// Pre-bind 1 of 2 concrete slots before concurrent writes, bind 1 additional
+		// handle mid-run, and leave remaining goroutines unbound so concrete and overflow
+		// unbound caching, reactivation, promotion, and eviction all run concurrently under -race.
+		prebound := make([]BoundMeasure[N], 1)
+		prebound[0] = bind(attrs[0])
 
 		wg.Add(concurrentNumGoroutines)
 		for i := range concurrentNumGoroutines {
@@ -972,7 +1068,7 @@ func testBoundLastValueConcurrentSafe[N int64 | float64](temp metricdata.Tempora
 
 				for j := range concurrentNumRecords {
 					v := vals[j%len(vals)]
-					if bm == nil && j == len(vals) {
+					if id == 1 && j == concurrentNumRecords/2 {
 						bm = bind(attr)
 					}
 					if bm != nil && j%2 == 0 {
@@ -1048,4 +1144,65 @@ func BenchmarkBoundLastValue(b *testing.B) {
 			return lv.Measure, lv.ComputeAggregation, lv.Bind
 		}),
 	)
+}
+
+func BenchmarkBoundLastValueMixedCycle(b *testing.B) {
+	b.Run(
+		"Int64/Delta",
+		benchmarkBoundMixedCycle(func() (Measure[int64], ComputeAggregation, Binder[int64]) {
+			lv := Builder[int64]{
+				Temporality: metricdata.DeltaTemporality,
+			}.BoundLastValue()
+			return lv.Measure, lv.ComputeAggregation, lv.Bind
+		}),
+	)
+	b.Run(
+		"Float64/Delta",
+		benchmarkBoundMixedCycle(func() (Measure[float64], ComputeAggregation, Binder[float64]) {
+			lv := Builder[float64]{
+				Temporality: metricdata.DeltaTemporality,
+			}.BoundLastValue()
+			return lv.Measure, lv.ComputeAggregation, lv.Bind
+		}),
+	)
+}
+
+func benchmarkBoundMixedCycle[N int64 | float64](
+	factory func() (Measure[N], ComputeAggregation, Binder[N]),
+) func(*testing.B) {
+	return func(b *testing.B) {
+		const (
+			numBound   = 1
+			numUnbound = 99
+		)
+		ctx := b.Context()
+		boundAttr := attribute.NewSet(attribute.Int("value", 0))
+		unboundAttrs := make([]attribute.Set, numUnbound)
+		for i := range unboundAttrs {
+			unboundAttrs[i] = attribute.NewSet(attribute.Int("value", i+numBound))
+		}
+
+		meas, comp, binder := factory()
+		bm := binder(boundAttr)
+		got := &bmarkRes
+
+		// Warm up both hot/cold buffers so steady-state entry reuse is measured.
+		for range 2 {
+			bm(ctx, 1)
+			for _, attr := range unboundAttrs {
+				meas(ctx, 1, attr)
+			}
+			comp(got)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			bm(ctx, 1)
+			for _, attr := range unboundAttrs {
+				meas(ctx, 1, attr)
+			}
+			comp(got)
+		}
+	}
 }

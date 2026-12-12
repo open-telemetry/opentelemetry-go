@@ -72,7 +72,7 @@ func TestBoundLimitedSyncMapPin(t *testing.T) {
 
 		e1 := m.pin(lazy1, initVal)
 		assert.True(t, e1.bound)
-		assert.False(t, e1.measured.Load())
+		assert.False(t, e1.isMeasured())
 		assert.Equal(t, 1, m.Len(), "bound series is resident in map")
 
 		// Duplicate pin returns identical entry.
@@ -81,9 +81,9 @@ func TestBoundLimitedSyncMapPin(t *testing.T) {
 		assert.Equal(t, 1, m.Len())
 
 		// Marking measured and clearing resets measured while keeping entry in map.
-		e1.measured.Store(true)
+		e1.markMeasured()
 		m.Clear()
-		assert.False(t, e1.measured.Load())
+		assert.False(t, e1.isMeasured())
 		assert.Equal(t, 1, m.Len())
 	})
 
@@ -143,10 +143,10 @@ func TestBoundLimitedSyncMapPin(t *testing.T) {
 		assert.Same(t, e1, v1Unbound)
 		assert.Equal(t, 3, m.Len())
 
-		// Clear deletes unbound entries (attr2 and overflowSet),
-		// while keeping attr1's pinned concrete slot resident in the map.
+		// Clear deactivates unbound entries (attr2 and overflowSet) for reuse
+		// while keeping attr1's pinned concrete slot active in the map.
 		m.Clear()
-		assert.False(t, e1.measured.Load())
+		assert.False(t, e1.isMeasured())
 		assert.Equal(t, 1, m.Len())
 
 		// In the next cycle, attr4 should get the 1 available concrete slot, while attr3 overflows.
@@ -214,6 +214,138 @@ func TestBoundLimitedSyncMapPin(t *testing.T) {
 		v3 := m.LoadOrStoreAttr(lazy3, initVal)
 		assert.Equal(t, attr3, v3.val.attrs)
 	})
+
+	t.Run("UnboundReuseAndEvictionAfterIdleCycle", func(t *testing.T) {
+		m := newMap(3)
+		var initCalls int
+		countingInit := func(v *testPinVal, attr attribute.Set) {
+			initCalls++
+			v.attrs = attr
+		}
+		attr1 := attribute.NewSet(attribute.String("k", "1"))
+		lazy1 := newLazyFilteredAttributes(attr1, nil)
+
+		v1 := m.LoadOrStoreAttr(lazy1, countingInit)
+		assert.Equal(t, 1, initCalls)
+		assert.Equal(t, 1, m.Len())
+		assert.True(t, v1.isActive())
+
+		// First Clear deactivates v1 for reuse without charging it to Len().
+		m.Clear()
+		assert.Equal(t, 0, m.Len())
+		assert.False(t, v1.isActive())
+		_, ok := m.Load(lazy1.Distinct())
+		assert.True(t, ok, "recently used unbound entry should remain cached for one cycle")
+
+		// Recording again in the next cycle reuses v1 without re-running initValue.
+		v1Reused := m.LoadOrStoreAttr(lazy1, countingInit)
+		assert.Same(t, v1, v1Reused)
+		assert.Equal(t, 1, initCalls)
+		assert.Equal(t, 1, m.Len())
+		assert.True(t, v1Reused.isActive())
+
+		// Two consecutive Clears without activity evict the entry from the underlying map.
+		m.Clear()
+		assert.Equal(t, 0, m.Len())
+		m.Clear()
+		_, ok = m.Load(lazy1.Distinct())
+		assert.False(t, ok, "unbound entry idle for a full cycle must be evicted")
+	})
+
+	t.Run("InactiveUnboundDoesNotConsumeQuota", func(t *testing.T) {
+		m := newMap(3) // 2 concrete + 1 overflow
+		attr1 := attribute.NewSet(attribute.String("k", "1"))
+		attr2 := attribute.NewSet(attribute.String("k", "2"))
+		attr3 := attribute.NewSet(attribute.String("k", "3"))
+		lazy1 := newLazyFilteredAttributes(attr1, nil)
+		lazy2 := newLazyFilteredAttributes(attr2, nil)
+		lazy3 := newLazyFilteredAttributes(attr3, nil)
+
+		// Pin attr1 (1 concrete) and record unbound attr2 (2nd concrete).
+		_ = m.pin(lazy1, initVal)
+		v2 := m.LoadOrStoreAttr(lazy2, initVal)
+		assert.Equal(t, 2, m.Len())
+
+		// Clear leaves attr1 active (1 concrete) and attr2 cached inactive (0 quota).
+		m.Clear()
+		assert.Equal(t, 1, m.Len())
+
+		// attr3 must receive the 2nd concrete slot.
+		v3 := m.LoadOrStoreAttr(lazy3, initVal)
+		assert.Equal(t, attr3, v3.val.attrs)
+		assert.Equal(t, 2, m.Len())
+
+		// Recording cached-inactive attr2 when concrete slots are full must overflow.
+		v2Overflow := m.LoadOrStoreAttr(lazy2, initVal)
+		assert.NotSame(t, v2, v2Overflow)
+		assert.Equal(t, overflowSet, v2Overflow.val.attrs)
+		assert.Equal(t, 3, m.Len())
+
+		// Pinning cached-inactive attr2 at limit must also route to overflow, not promote v2.
+		e2Overflow := m.pin(lazy2, initVal)
+		assert.Same(t, v2Overflow, e2Overflow)
+		assert.Equal(t, overflowSet, e2Overflow.val.attrs)
+		assert.Equal(t, 3, m.Len())
+	})
+
+	t.Run("PinPromotesCachedInactiveUnbound", func(t *testing.T) {
+		m := newMap(3) // 2 concrete + 1 overflow
+		var initCalls int
+		countingInit := func(v *testPinVal, attr attribute.Set) {
+			initCalls++
+			v.attrs = attr
+		}
+		attr1 := attribute.NewSet(attribute.String("k", "1"))
+		attr2 := attribute.NewSet(attribute.String("k", "2"))
+		attr3 := attribute.NewSet(attribute.String("k", "3"))
+		attr4 := attribute.NewSet(attribute.String("k", "4"))
+		attr5 := attribute.NewSet(attribute.String("k", "5"))
+		lazy1 := newLazyFilteredAttributes(attr1, nil)
+		lazy2 := newLazyFilteredAttributes(attr2, nil)
+		lazy3 := newLazyFilteredAttributes(attr3, nil)
+		lazy4 := newLazyFilteredAttributes(attr4, nil)
+		lazy5 := newLazyFilteredAttributes(attr5, nil)
+
+		// Populate 2 concrete + 1 unbound overflow, then Clear to leave all cached inactive.
+		v1 := m.LoadOrStoreAttr(lazy1, countingInit)
+		_ = m.LoadOrStoreAttr(lazy2, countingInit)
+		vOver := m.LoadOrStoreAttr(lazy3, countingInit)
+		assert.Equal(t, overflowSet, vOver.val.attrs)
+		assert.Equal(t, 3, initCalls)
+		m.Clear()
+		assert.Equal(t, 0, m.Len())
+
+		// Pinning attr1 below limit promotes its cached inactive entry in-place.
+		e1 := m.pin(lazy1, countingInit)
+		assert.Same(t, v1, e1)
+		assert.True(t, e1.bound)
+		assert.True(t, e1.isActive())
+		assert.Equal(t, 1, m.Len())
+		assert.Equal(t, 3, initCalls)
+
+		// Fill the 2nd concrete slot with attr4, then pin attr5 at limit:
+		// must promote the cached inactive overflow entry without re-initializing.
+		_ = m.LoadOrStoreAttr(lazy4, countingInit)
+		assert.Equal(t, 2, m.Len())
+		assert.Equal(t, 4, initCalls)
+
+		e5 := m.pin(lazy5, countingInit)
+		assert.Same(t, vOver, e5)
+		assert.True(t, e5.bound)
+		assert.True(t, e5.isActive())
+		assert.True(t, m.boundOverflow)
+		assert.True(t, m.hasOverflowEntry)
+		assert.Equal(t, 3, m.Len())
+		assert.Equal(t, 4, initCalls)
+
+		// After Clear, attr4 becomes inactive; 1 bound concrete (attr1) + 1 bound overflow remain,
+		// leaving 1 free concrete slot for a new series.
+		m.Clear()
+		assert.Equal(t, 2, m.Len())
+		v2 := m.LoadOrStoreAttr(lazy2, countingInit)
+		assert.Equal(t, attr2, v2.val.attrs)
+		assert.Equal(t, 3, m.Len())
+	})
 }
 
 func TestBoundHotColdMapPin(t *testing.T) {
@@ -234,7 +366,7 @@ func TestBoundHotColdMapPin(t *testing.T) {
 	// Record unbound attr1 and attr2 in the current hot buffer (filling all 2 concrete slots in hot).
 	h := m.start()
 	u1 := m.hot(h).LoadOrStoreAttr(lazy1, initVal)
-	u1.measured.Store(true)
+	u1.markMeasured()
 	_ = m.hot(h).LoadOrStoreAttr(lazy2, initVal)
 	m.done(h)
 
@@ -243,8 +375,8 @@ func TestBoundHotColdMapPin(t *testing.T) {
 	assert.Equal(t, attr1, entries1[0].val.attrs)
 	assert.Same(t, u1, entries1[h])
 	assert.NotSame(t, entries1[0], entries1[1])
-	assert.True(t, entries1[h].measured.Load())
-	assert.False(t, entries1[1-h].measured.Load())
+	assert.True(t, entries1[h].isMeasured())
+	assert.False(t, entries1[1-h].isMeasured())
 
 	// Pinning attr3 while hot has 2 concrete slots occupied must overflow in BOTH buffers.
 	entries3 := m.pin(lazy3, initVal)
@@ -259,6 +391,44 @@ func TestBoundHotColdMapPin(t *testing.T) {
 	entries2 := m.pin(lazy2, initVal)
 	assert.NotSame(t, staleU2, entries2[readIdx], "pin must not alias un-cleared cold buffer entry")
 	m.Clear(readIdx)
+
+	t.Run("PinWithCachedInactiveColdEntryUpdatesColdLen", func(t *testing.T) {
+		var hm boundHotColdMap[testPinVal]
+		hm.init(3) // 2 concrete + 1 overflow
+
+		a1 := attribute.NewSet(attribute.String("k", "1"))
+		a2 := attribute.NewSet(attribute.String("k", "2"))
+		a3 := attribute.NewSet(attribute.String("k", "3"))
+		l1 := newLazyFilteredAttributes(a1, nil)
+		l2 := newLazyFilteredAttributes(a2, nil)
+		l3 := newLazyFilteredAttributes(a3, nil)
+
+		// Record unbound a1 in buf 0, then swap and Clear(0) so a1 is cached inactive in cold buf 0 (Len == 0).
+		hot0 := hm.start()
+		cachedA1 := hm.hot(hot0).LoadOrStoreAttr(l1, initVal)
+		hm.done(hot0)
+		cold0 := hm.swapHotAndWait()
+		hm.Clear(cold0)
+		require.Equal(t, 0, hm.hotColdValMap[cold0].Len())
+		_, ok := hm.hotColdValMap[cold0].Load(l1.Distinct())
+		require.True(t, ok, "a1 must remain cached inactive in cold buf 0")
+
+		// Pin a1 while buf 1 is hot: cold buf 0 must replace cachedA1 and increment cold.len to 1.
+		pinned := hm.pin(l1, initVal)
+		assert.NotSame(t, cachedA1, pinned[cold0])
+		assert.Equal(t, 1, hm.hotColdValMap[cold0].Len())
+
+		// Swap back so buf 0 is hot again and verify cardinality limit (2 concrete + 1 overflow) is enforced.
+		cold1 := hm.swapHotAndWait()
+		hm.Clear(cold1)
+		hotAgain := hm.start()
+		v2 := hm.hot(hotAgain).LoadOrStoreAttr(l2, initVal)
+		v3 := hm.hot(hotAgain).LoadOrStoreAttr(l3, initVal)
+		hm.done(hotAgain)
+		assert.Equal(t, a2, v2.val.attrs)
+		assert.Equal(t, overflowSet, v3.val.attrs)
+		assert.Equal(t, 3, hm.hot(hotAgain).Len())
+	})
 }
 
 func TestBoundSum(t *testing.T) {
@@ -963,13 +1133,13 @@ func TestBoundSumReservoirPanicSafety(t *testing.T) {
 		shouldPanic.Store(true)
 		assert.PanicsWithValue(t, "reservoir panic", func() { agg.Bind(alice) })
 
-		// Collect buf[0]: emits alice (value 5) and must evict it since it stayed unbound.
+		// Collect buf[0]: emits alice (value 5) and deactivates it (releasing its slot) since it stayed unbound.
 		s := collectWithTimeout(t, agg.ComputeAggregation)
 		require.Len(t, s.DataPoints, 1)
 		assert.Equal(t, fltrAlice, s.DataPoints[0].Attributes)
 		assert.Equal(t, int64(5), s.DataPoints[0].Value)
 
-		// Swap back to buf[0] and confirm both concrete slots are available (alice evicted).
+		// Swap back to buf[0] and confirm both concrete slots are available (alice deactivated).
 		assert.Empty(t, collectWithTimeout(t, agg.ComputeAggregation).DataPoints)
 		shouldPanic.Store(false)
 		bmBob := agg.Bind(bob)
@@ -1170,6 +1340,101 @@ func testBoundSumCollectOutputSizing[N int64 | float64](
 	assert.Same(t, wantExPtr, &s.DataPoints[0].Exemplars[0])
 }
 
+func TestBoundDeltaSumUnboundEntryReuseAndQuota(t *testing.T) {
+	t.Run("Int64", testBoundDeltaSumUnboundEntryReuseAndQuota[int64])
+	t.Run("Float64", testBoundDeltaSumUnboundEntryReuseAndQuota[float64])
+}
+
+func testBoundDeltaSumUnboundEntryReuseAndQuota[N int64 | float64](t *testing.T) {
+	c := new(clock)
+	t.Cleanup(c.Register())
+
+	var resCalls atomic.Int32
+	ds := newBoundDeltaSum[N](false, 3, func(attribute.Set) FilteredExemplarReservoir[N] {
+		resCalls.Add(1)
+		return &clockFilteredReservoir[N]{
+			filter:    exemplar.TraceBasedFilter,
+			reservoir: exemplar.NewFixedSizeReservoir(1),
+		}
+	})
+	b := Builder[N]{
+		Temporality:      metricdata.DeltaTemporality,
+		Filter:           attrFltr,
+		AggregationLimit: 3, // 2 concrete + 1 overflow
+	}
+	in := b.filter(ds.measure)
+	bind := b.bind(ds.bind)
+	out := ds.collect
+
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x01, 0x02, 0x03, 0x04},
+		SpanID:     trace.SpanID{0x05, 0x06, 0x07, 0x08},
+		TraceFlags: trace.FlagsSampled,
+	})
+	sampledCtx := trace.ContextWithSpanContext(t.Context(), sc)
+
+	boundAlice := bind(alice) // 2 reservoir calls (hot + cold)
+	require.Equal(t, int32(2), resCalls.Load())
+
+	var got metricdata.Aggregation
+	// Cycles 1 and 2 populate bob in both hot/cold buffers (+2 reservoir calls = 4).
+	boundAlice(t.Context(), 1)
+	in(sampledCtx, 10, bob)
+	require.Equal(t, 2, out(&got))
+
+	boundAlice(t.Context(), 2)
+	in(sampledCtx, 20, bob)
+	require.Equal(t, 2, out(&got))
+	require.Equal(t, int32(4), resCalls.Load())
+
+	// Cycles 3 and 4 reuse bob's cached unbound entries across both buffers without recreating reservoirs,
+	// emit only that cycle's delta (confirming n.reset()), and filter stale exemplars.
+	for _, wantBob := range []N{5, 7} {
+		boundAlice(t.Context(), 3)
+		in(t.Context(), wantBob, bob)
+		require.Equal(t, 2, out(&got))
+		s, ok := got.(metricdata.Sum[N])
+		require.True(t, ok)
+		var foundBob bool
+		for _, dp := range s.DataPoints {
+			if dp.Attributes.Equals(&fltrBob) {
+				foundBob = true
+				assert.Equal(t, wantBob, dp.Value)
+				assert.Empty(t, dp.Exemplars)
+			}
+		}
+		assert.True(t, foundBob)
+	}
+	assert.Equal(t, int32(4), resCalls.Load(), "recurring unbound series must reuse entries and reservoirs")
+
+	// Cycle 5 (buffer 0): bob is idle, so carol gets the 2nd concrete slot while bob overflows if recorded after.
+	fltrCarol := attribute.NewSet(userCarol)
+	in(t.Context(), 50, carol)
+	in(t.Context(), 60, bob)
+	require.Equal(t, 2, out(&got))
+	s, ok := got.(metricdata.Sum[N])
+	require.True(t, ok)
+	byAttr := make(map[attribute.Distinct]N, len(s.DataPoints))
+	for _, dp := range s.DataPoints {
+		byAttr[dp.Attributes.Equivalent()] = dp.Value
+	}
+	assert.Equal(t, N(50), byAttr[fltrCarol.Equivalent()])
+	assert.Equal(t, N(60), byAttr[overflowSet.Equivalent()])
+
+	// Two idle collections on each buffer evict unused unbound entries (bob and carol) from both maps.
+	for range 4 {
+		require.Equal(t, 0, out(&got))
+	}
+	for i := range ds.vals.hotColdValMap {
+		_, bobLoaded := ds.vals.hotColdValMap[i].Load(fltrBob.Equivalent())
+		_, carolLoaded := ds.vals.hotColdValMap[i].Load(fltrCarol.Equivalent())
+		_, aliceLoaded := ds.vals.hotColdValMap[i].Load(fltrAlice.Equivalent())
+		assert.False(t, bobLoaded, "idle unbound bob should be evicted from buffer %d", i)
+		assert.False(t, carolLoaded, "idle unbound carol should be evicted from buffer %d", i)
+		assert.True(t, aliceLoaded, "bound alice must remain resident in buffer %d", i)
+	}
+}
+
 func TestBoundSumConcurrentSafe(t *testing.T) {
 	t.Run("Int64/DeltaSum", testBoundSumConcurrentSafe[int64](metricdata.DeltaTemporality))
 	t.Run("Float64/DeltaSum", testBoundSumConcurrentSafe[float64](metricdata.DeltaTemporality))
@@ -1204,13 +1469,11 @@ func testBoundSumConcurrentSafe[N int64 | float64](temp metricdata.Temporality) 
 
 		vals := getConcurrentVals[N]()
 
-		// Pre-bind half the attribute sets before concurrent writes, and bind the
-		// other half dynamically from inside the worker goroutines while also
-		// mixing bound and unbound measurements.
-		prebound := make([]BoundMeasure[N], concurrentNumGoroutines/2)
-		for i := range prebound {
-			prebound[i] = bind(attrs[i])
-		}
+		// Pre-bind 1 of 2 concrete slots before concurrent writes, bind 1 additional
+		// handle mid-run, and leave remaining goroutines unbound so concrete and overflow
+		// unbound caching, reactivation, promotion, and eviction all run concurrently under -race.
+		prebound := make([]BoundMeasure[N], 1)
+		prebound[0] = bind(attrs[0])
 
 		wg.Add(concurrentNumGoroutines)
 		for i := range concurrentNumGoroutines {
@@ -1224,7 +1487,7 @@ func testBoundSumConcurrentSafe[N int64 | float64](temp metricdata.Temporality) 
 
 				for j := range concurrentNumRecords {
 					v := vals[j%len(vals)]
-					if bm == nil && j == len(vals) {
+					if id == 1 && j == concurrentNumRecords/2 {
 						bm = bind(attr)
 					}
 					if bm != nil && j%2 == 0 {

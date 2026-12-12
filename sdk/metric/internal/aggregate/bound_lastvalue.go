@@ -67,8 +67,8 @@ func (s *boundDeltaLastValue[N]) measure(ctx context.Context, value N, lazy lazy
 
 	e := s.vals.hot(hotIdx).LoadOrStoreAttr(lazy, s.initValue)
 	e.val.value.Store(value)
-	if !e.measured.Load() {
-		e.measured.Store(true)
+	if !e.isMeasured() {
+		e.markMeasured()
 	}
 	if !e.val.dropExemplars {
 		e.val.res.Offer(ctx, value, lazy)
@@ -82,8 +82,8 @@ func (s *boundDeltaLastValue[N]) bind(lazy lazyFilteredAttributes) BoundMeasure[
 			hotIdx := s.vals.start()
 			e := entries[hotIdx]
 			e.val.value.Store(val)
-			if !e.measured.Load() {
-				e.measured.Store(true)
+			if !e.isMeasured() {
+				e.markMeasured()
 			}
 			// Direct done call: nothing above invokes external code or can panic,
 			// avoiding deferwrap overhead on this hot path.
@@ -95,8 +95,8 @@ func (s *boundDeltaLastValue[N]) bind(lazy lazyFilteredAttributes) BoundMeasure[
 		defer s.vals.done(hotIdx)
 		e := entries[hotIdx]
 		e.val.value.Store(val)
-		if !e.measured.Load() {
-			e.measured.Store(true)
+		if !e.isMeasured() {
+			e.markMeasured()
 		}
 		if !e.val.dropExemplars {
 			e.val.res.Offer(ctx, val, lazy)
@@ -123,7 +123,7 @@ func (s *boundDeltaLastValue[N]) collect(
 
 	cold.Range(func(key, value any) bool {
 		e := value.(*boundEntry[lastValuePoint[N]])
-		if e.measured.Load() {
+		if e.isMeasured() {
 			var pt *metricdata.DataPoint[N]
 			dPts, pt = growDataPoints(dPts)
 			collectExemplarsAfter[N](&pt.Exemplars, s.start, e.val.res.Collect)
@@ -131,14 +131,11 @@ func (s *boundDeltaLastValue[N]) collect(
 			pt.StartTime = s.start
 			pt.Time = t
 			pt.Value = e.val.value.Load()
-			if e.bound {
-				e.val.value.Store(0)
-				e.measured.Store(false)
-			}
+			e.val.value.Store(0)
+			e.clearMeasured()
 		}
 		if !e.bound {
-			cold.Delete(key)
-			cold.len--
+			cold.deactivateOrDeleteUnboundLocked(key, e)
 		}
 		return true
 	})
@@ -185,14 +182,14 @@ func (s *boundCumulativeLastValue[N]) initValue(v *boundCumulativeLastValuePoint
 func markCumulativeLastValueMeasured[N int64 | float64](e *boundEntry[boundCumulativeLastValuePoint[N]]) {
 	e.val.once.Do(func() {
 		e.val.startTime = now()
-		e.measured.Store(true)
+		e.markMeasured()
 	})
 }
 
 func (s *boundCumulativeLastValue[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
 	e := s.values.LoadOrStoreAttr(lazy, s.initValue)
 	e.val.value.Store(value)
-	if !e.measured.Load() {
+	if !e.isMeasured() {
 		markCumulativeLastValueMeasured(e)
 	}
 	if !e.val.dropExemplars {
@@ -205,14 +202,14 @@ func (s *boundCumulativeLastValue[N]) bind(lazy lazyFilteredAttributes) BoundMea
 	if e.val.dropExemplars {
 		return func(_ context.Context, val N) {
 			e.val.value.Store(val)
-			if !e.measured.Load() {
+			if !e.isMeasured() {
 				markCumulativeLastValueMeasured(e)
 			}
 		}
 	}
 	return func(ctx context.Context, val N) {
 		e.val.value.Store(val)
-		if !e.measured.Load() {
+		if !e.isMeasured() {
 			markCumulativeLastValueMeasured(e)
 		}
 		e.val.res.Offer(ctx, val, lazy)
@@ -232,7 +229,7 @@ func (s *boundCumulativeLastValue[N]) collect(
 
 	s.values.Range(func(_, value any) bool {
 		e := value.(*boundEntry[boundCumulativeLastValuePoint[N]])
-		if !e.measured.Load() {
+		if !e.isMeasured() {
 			return true
 		}
 
