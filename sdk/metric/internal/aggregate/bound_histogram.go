@@ -150,8 +150,9 @@ func (s *boundDeltaHistogram[N]) collect(
 
 	// Do not allow modification of our copy of bounds.
 	var bounds []float64
-	n := cold.len
-	hDPts := reset(h.DataPoints, n, n)
+	// Reuse existing destination slots up to cap without pre-allocating for
+	// idle pinned handles; grow on demand only when emitting measured points.
+	hDPts := h.DataPoints[:cap(h.DataPoints)]
 
 	var i int
 	cold.Range(func(key, value any) bool {
@@ -159,6 +160,9 @@ func (s *boundDeltaHistogram[N]) collect(
 		if e.measured.Load() {
 			if bounds == nil {
 				bounds = slices.Clone(s.bounds)
+			}
+			if i >= len(hDPts) {
+				hDPts = append(hDPts, metricdata.HistogramDataPoint[N]{})
 			}
 			dp := &hDPts[i]
 			count := e.val.loadCountsInto(&dp.BucketCounts)
@@ -329,13 +333,11 @@ func (s *boundCumulativeHistogram[N]) collect(
 	// Do not allow modification of our copy of bounds.
 	var bounds []float64
 
-	// Pre-size hDPts so per-series destination slots are addressable by index.
-	// This lets loadCountsInto and collectExemplars reuse each slot's existing
-	// BucketCounts/Exemplars slices from the previous cycle. Concurrent
-	// measurers may add more series between Len() and Range; those extra slots
-	// are appended on demand inside the loop.
-	n := s.values.Len()
-	hDPts := reset(h.DataPoints, n, n)
+	// Reuse existing destination slots up to cap so loadCountsInto and
+	// collectExemplars can reuse BucketCounts/Exemplars slices from the
+	// previous cycle without pre-allocating slots for idle bound handles.
+	// Extra slots are appended on demand only when emitting measured points.
+	hDPts := h.DataPoints[:cap(h.DataPoints)]
 
 	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
 
@@ -364,8 +366,7 @@ func (s *boundCumulativeHistogram[N]) collect(
 		// Swap, observe, and clear the point.
 		readIdx := val.hcwg.swapHotAndWait()
 
-		// Concurrent writers can grow s.values between Len() and Range.
-		// Cold-path grow.
+		// Grow on demand when emitting more measured points than existing capacity.
 		if i >= len(hDPts) {
 			hDPts = append(hDPts, metricdata.HistogramDataPoint[N]{})
 		}

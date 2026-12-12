@@ -1049,11 +1049,16 @@ func TestBoundCumulativeHistogramDelayedFirstMeasurement(t *testing.T) {
 
 func TestBoundCumulativeHistogramConcurrentGrow(t *testing.T) {
 	t.Run("DeterministicGrow", func(t *testing.T) {
-		// Deterministically simulate a concurrent insert between s.values.Len()
-		// and s.values.Range() by storing a measured entry directly in Map without
-		// incrementing len, forcing collect() to grow hDPts via append.
+		// Verify collect() grows an already-allocated DataPoints slice on demand
+		// and emits all measured entries in Range() without relying on s.values.Len().
 		h := newBoundCumulativeHistogram[int64](bounds, false, false, 0, dropExemplars[int64])
 		h.measure(t.Context(), 2, newLazyFilteredAttributes(alice, nil))
+
+		// Prime dest with 1 collected point (cap(DataPoints) == 1) before inserting
+		// an extra measured entry without incrementing s.values.Len().
+		var dest metricdata.Aggregation
+		require.Equal(t, 1, h.collect(&dest))
+		require.Equal(t, 1, cap(dest.(metricdata.Histogram[int64]).DataPoints))
 
 		extra := &boundEntry[boundCumulativeHistogramPoint[int64]]{}
 		h.initValue(&extra.val, bob)
@@ -1062,7 +1067,6 @@ func TestBoundCumulativeHistogramConcurrentGrow(t *testing.T) {
 		h.values.Store(bob.Equivalent(), extra)
 		require.Equal(t, 1, h.values.Len())
 
-		var dest metricdata.Aggregation
 		require.Equal(t, 2, h.collect(&dest))
 		hist, ok := dest.(metricdata.Histogram[int64])
 		require.True(t, ok)
@@ -1287,6 +1291,83 @@ func testBoundCumulativeHistogramDefersStartTimeAfterCollect[N int64 | float64](
 	assert.Equal(t, y2kPlus(3), h.DataPoints[0].Time)
 	assert.Equal(t, uint64(1), h.DataPoints[0].Count)
 	assert.Equal(t, N(5), h.DataPoints[0].Sum)
+}
+
+func TestBoundExplicitBucketHistogramIdleHandlesDoNotAllocateSlots(t *testing.T) {
+	for _, temp := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		t.Run(temp.String(), func(t *testing.T) {
+			ctx := t.Context()
+			agg := Builder[int64]{
+				Temporality: temp,
+			}.BoundExplicitBucketHistogram(bounds, false, false)
+
+			const numHandles = 2000
+			handles := make([]BoundMeasure[int64], numHandles)
+			for i := range handles {
+				handles[i] = agg.Bind(attribute.NewSet(attribute.Int("k", i)))
+			}
+
+			// All handles idle: collecting into a fresh destination must not
+			// allocate DataPoints capacity for the unmeasured bound handles.
+			var dest metricdata.Aggregation
+			require.Equal(t, 0, agg.ComputeAggregation(&dest))
+			h, ok := dest.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			assert.Empty(t, h.DataPoints)
+			assert.Equal(t, 0, cap(h.DataPoints))
+
+			// Measure only 2 of the 2,000 handles: DataPoints capacity grows
+			// only for measured points, not for all pinned handles.
+			handles[0](ctx, 2)
+			handles[1](ctx, 10)
+			var dest2 metricdata.Aggregation
+			require.Equal(t, 2, agg.ComputeAggregation(&dest2))
+			h, ok = dest2.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			require.Len(t, h.DataPoints, 2)
+			assert.Less(t, cap(h.DataPoints), 16)
+
+			// Subsequent collection reusing dest2 keeps existing BucketCounts
+			// backing slices and emits updated measurements without growing.
+			prevCap := cap(h.DataPoints)
+			prevBuckets0 := &h.DataPoints[0].BucketCounts[0]
+			prevBuckets1 := &h.DataPoints[1].BucketCounts[0]
+			handles[0](ctx, 1)
+			handles[1](ctx, 3)
+			require.Equal(t, 2, agg.ComputeAggregation(&dest2))
+			h = dest2.(metricdata.Histogram[int64])
+			require.Len(t, h.DataPoints, 2)
+			assert.Equal(t, prevCap, cap(h.DataPoints))
+			assert.Same(t, prevBuckets0, &h.DataPoints[0].BucketCounts[0])
+			assert.Same(t, prevBuckets1, &h.DataPoints[1].BucketCounts[0])
+		})
+	}
+}
+
+func BenchmarkBoundExplicitBucketHistogramIdleCollect(b *testing.B) {
+	for _, temp := range []metricdata.Temporality{
+		metricdata.CumulativeTemporality,
+		metricdata.DeltaTemporality,
+	} {
+		b.Run("Int64/"+temp.String(), func(b *testing.B) {
+			agg := Builder[int64]{
+				Temporality: temp,
+			}.BoundExplicitBucketHistogram(bounds, noMinMax, false)
+			for i := range 2000 {
+				agg.Bind(attribute.NewSet(attribute.Int("k", i)))
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				// Simulate SDK pipeline discarding empty results each cycle.
+				var dest metricdata.Aggregation
+				agg.ComputeAggregation(&dest)
+			}
+		})
+	}
 }
 
 func BenchmarkBoundExplicitBucketHistogram(b *testing.B) {
