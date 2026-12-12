@@ -784,6 +784,69 @@ func TestBoundCumulativeLastValueDelayedFirstMeasurement(t *testing.T) {
 	}
 }
 
+func TestBoundCumulativeLastValueDeferSeriesStartedAfterCollect(t *testing.T) {
+	t.Run("Int64", testBoundCumulativeLastValueDeferSeriesStartedAfterCollect[int64])
+	t.Run("Float64", testBoundCumulativeLastValueDeferSeriesStartedAfterCollect[float64])
+}
+
+func testBoundCumulativeLastValueDeferSeriesStartedAfterCollect[N int64 | float64](t *testing.T) {
+	t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", "true")
+
+	c := new(clock)
+	origNow := now
+	t.Cleanup(func() { now = origNow })
+
+	var onCollectNow func()
+	now = func() time.Time {
+		ts := c.Now()
+		if fn := onCollectNow; fn != nil {
+			onCollectNow = nil
+			fn()
+		}
+		return ts
+	}
+
+	agg := Builder[N]{
+		Temporality: metricdata.CumulativeTemporality,
+		Filter:      attrFltr,
+		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[N] {
+			return NewFilteredExemplarReservoir[N](
+				exemplar.AlwaysOnFilter,
+				exemplar.NewFixedSizeReservoir(1),
+			)
+		},
+	}.BoundLastValue()
+
+	// Bind alice while idle (no start timestamp yet).
+	boundAlice := agg.Bind(alice)
+
+	// Simulate alice recording for the first time after collect captures t (tick 1)
+	// but before collect visits the entry; alice gets StartTime at tick 2 (> tick 1).
+	onCollectNow = func() {
+		boundAlice(t.Context(), 42)
+	}
+
+	var got metricdata.Aggregation
+	require.Equal(t, 0, agg.ComputeAggregation(&got))
+	metricdatatest.AssertAggregationsEqual(t, metricdata.Gauge[N]{
+		DataPoints: []metricdata.DataPoint[N]{},
+	}, got)
+
+	// The next collection (tick 3 >= tick 2) must emit alice with its original StartTime, value, and exemplar.
+	require.Equal(t, 1, agg.ComputeAggregation(&got))
+	g, ok := got.(metricdata.Gauge[N])
+	require.True(t, ok)
+	require.Len(t, g.DataPoints, 1)
+	dp := g.DataPoints[0]
+	assert.Equal(t, fltrAlice, dp.Attributes)
+	assert.Equal(t, y2kPlus(2), dp.StartTime)
+	assert.Equal(t, y2kPlus(3), dp.Time)
+	assert.False(t, dp.StartTime.After(dp.Time))
+	assert.Equal(t, N(42), dp.Value)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, N(42), dp.Exemplars[0].Value)
+}
+
 func TestBoundLastValueConcurrentSafe(t *testing.T) {
 	t.Run("Int64/DeltaLastValue", testBoundLastValueConcurrentSafe[int64](metricdata.DeltaTemporality))
 	t.Run("Float64/DeltaLastValue", testBoundLastValueConcurrentSafe[float64](metricdata.DeltaTemporality))
@@ -868,6 +931,7 @@ func testBoundLastValueConcurrentSafe[N int64 | float64](temp metricdata.Tempora
 			require.True(t, ok)
 			for _, dp := range g.DataPoints {
 				assert.False(t, dp.StartTime.IsZero(), "collected data point must have non-zero StartTime")
+				assert.False(t, dp.StartTime.After(dp.Time), "collected data point must not have StartTime after Time")
 			}
 		}
 	}

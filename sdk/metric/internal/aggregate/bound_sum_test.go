@@ -1031,11 +1031,84 @@ func TestBoundCumulativeSumDelayedFirstMeasurement(t *testing.T) {
 	}
 }
 
+func TestBoundCumulativeSumDeferSeriesStartedAfterCollect(t *testing.T) {
+	t.Run("Int64", testBoundCumulativeSumDeferSeriesStartedAfterCollect[int64])
+	t.Run("Float64", testBoundCumulativeSumDeferSeriesStartedAfterCollect[float64])
+}
+
+func testBoundCumulativeSumDeferSeriesStartedAfterCollect[N int64 | float64](t *testing.T) {
+	t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", "true")
+
+	c := new(clock)
+	origNow := now
+	t.Cleanup(func() { now = origNow })
+
+	var onCollectNow func()
+	now = func() time.Time {
+		ts := c.Now()
+		if fn := onCollectNow; fn != nil {
+			onCollectNow = nil
+			fn()
+		}
+		return ts
+	}
+
+	agg := Builder[N]{
+		Temporality: metricdata.CumulativeTemporality,
+		Filter:      attrFltr,
+		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[N] {
+			return NewFilteredExemplarReservoir[N](
+				exemplar.AlwaysOnFilter,
+				exemplar.NewFixedSizeReservoir(1),
+			)
+		},
+	}.BoundSum(true)
+
+	// Bind alice while idle (no start timestamp yet).
+	boundAlice := agg.Bind(alice)
+
+	// Simulate alice recording for the first time after collect captures t (tick 1)
+	// but before collect visits the entry; alice gets StartTime at tick 2 (> tick 1).
+	onCollectNow = func() {
+		boundAlice(t.Context(), 42)
+	}
+
+	var got metricdata.Aggregation
+	require.Equal(t, 0, agg.ComputeAggregation(&got))
+	metricdatatest.AssertAggregationsEqual(t, metricdata.Sum[N]{
+		Temporality: metricdata.CumulativeTemporality,
+		IsMonotonic: true,
+		DataPoints:  []metricdata.DataPoint[N]{},
+	}, got)
+
+	// The next collection (tick 3 >= tick 2) must emit alice with its original StartTime, value, and exemplar.
+	require.Equal(t, 1, agg.ComputeAggregation(&got))
+	s, ok := got.(metricdata.Sum[N])
+	require.True(t, ok)
+	require.Len(t, s.DataPoints, 1)
+	dp := s.DataPoints[0]
+	assert.Equal(t, fltrAlice, dp.Attributes)
+	assert.Equal(t, y2kPlus(2), dp.StartTime)
+	assert.Equal(t, y2kPlus(3), dp.Time)
+	assert.False(t, dp.StartTime.After(dp.Time))
+	assert.Equal(t, N(42), dp.Value)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, N(42), dp.Exemplars[0].Value)
+}
+
 func TestBoundSumConcurrentSafe(t *testing.T) {
 	t.Run("Int64/DeltaSum", testBoundSumConcurrentSafe[int64](metricdata.DeltaTemporality))
 	t.Run("Float64/DeltaSum", testBoundSumConcurrentSafe[float64](metricdata.DeltaTemporality))
 	t.Run("Int64/CumulativeSum", testBoundSumConcurrentSafe[int64](metricdata.CumulativeTemporality))
+	t.Run("Int64/CumulativeSum/PerSeriesStartTimeEnabled", func(t *testing.T) {
+		t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", "true")
+		testBoundSumConcurrentSafe[int64](metricdata.CumulativeTemporality)(t)
+	})
 	t.Run("Float64/CumulativeSum", testBoundSumConcurrentSafe[float64](metricdata.CumulativeTemporality))
+	t.Run("Float64/CumulativeSum/PerSeriesStartTimeEnabled", func(t *testing.T) {
+		t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", "true")
+		testBoundSumConcurrentSafe[float64](metricdata.CumulativeTemporality)(t)
+	})
 }
 
 func testBoundSumConcurrentSafe[N int64 | float64](temp metricdata.Temporality) func(t *testing.T) {
@@ -1105,6 +1178,14 @@ func testBoundSumConcurrentSafe[N int64 | float64](temp metricdata.Temporality) 
 		results = append(results, *got)
 
 		validateSum[N](false)(t, results)
+		for _, agg := range results {
+			s, ok := agg.(metricdata.Sum[N])
+			require.True(t, ok)
+			for _, dp := range s.DataPoints {
+				assert.False(t, dp.StartTime.IsZero(), "collected data point must have non-zero StartTime")
+				assert.False(t, dp.StartTime.After(dp.Time), "collected data point must not have StartTime after Time")
+			}
+		}
 	}
 }
 

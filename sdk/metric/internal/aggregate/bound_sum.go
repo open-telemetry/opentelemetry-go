@@ -519,6 +519,9 @@ func (s *boundCumulativeSum[N]) collect(
 		startTime := s.start
 		if perSeriesStartTimeEnabled {
 			startTime = e.val.startTime
+			if startTime.After(t) {
+				return true
+			}
 		}
 		newPt := metricdata.DataPoint[N]{
 			Attributes: e.val.attrs,
