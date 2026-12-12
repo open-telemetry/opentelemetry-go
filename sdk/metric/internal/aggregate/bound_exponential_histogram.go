@@ -402,21 +402,22 @@ func (e *boundDoubleBufferedCumulativeExpoHistogram[N]) collect(
 			return true
 		}
 
+		startTime := e.start
+		if perSeriesStartTimeEnabled {
+			startTime = ent.val.cumulative.startTime
+			if !startTime.Before(t) {
+				// Defer series whose first measurement occurred at or after t
+				// so cumulative points never emit StartTime >= Time.
+				return true
+			}
+		}
+
 		if i >= len(hDPts) {
 			hDPts = append(hDPts, metricdata.ExponentialHistogramDataPoint[N]{})
 		}
 		dp := &hDPts[i]
 
-		startTime := e.start
-		endTime := t
-		if perSeriesStartTimeEnabled {
-			startTime = ent.val.cumulative.startTime
-			if startTime.After(endTime) {
-				endTime = startTime
-			}
-		}
-
-		ent.val.collect(dp, endTime, startTime)
+		ent.val.collect(dp, t, startTime)
 		i++
 		return true
 	})
@@ -523,21 +524,22 @@ func (e *boundLockedCumulativeExpoHistogram[N]) collect(
 			return true
 		}
 
+		startTime := e.start
+		if perSeriesStartTimeEnabled {
+			startTime = ent.val.startTime
+			if !startTime.Before(t) {
+				// Defer series whose first measurement occurred at or after t
+				// so cumulative points never emit StartTime >= Time.
+				return true
+			}
+		}
+
 		if i >= len(hDPts) {
 			hDPts = append(hDPts, metricdata.ExponentialHistogramDataPoint[N]{})
 		}
 		dp := &hDPts[i]
 
-		startTime := e.start
-		endTime := t
-		if perSeriesStartTimeEnabled {
-			startTime = ent.val.startTime
-			if startTime.After(endTime) {
-				endTime = startTime
-			}
-		}
-
-		ent.val.uploadTo(dp, startTime, endTime)
+		ent.val.uploadTo(dp, startTime, t)
 
 		if !ent.val.dropExemplars {
 			collectExemplars(&dp.Exemplars, ent.val.res.Collect)

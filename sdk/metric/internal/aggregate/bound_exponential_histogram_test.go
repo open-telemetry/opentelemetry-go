@@ -1485,6 +1485,98 @@ func TestBoundCumulativeExponentialBucketHistogramDelayedFirstMeasurement(t *tes
 	}
 }
 
+func TestBoundCumulativeExponentialBucketHistogramDefersStartTimeAtOrAfterCollect(t *testing.T) {
+	for _, maxSize := range []int32{4, 2} {
+		for _, tc := range []struct {
+			name      string
+			startTick int64
+		}{
+			{name: "AfterCollect", startTick: 2},
+			{name: "EqualCollect", startTick: 1},
+		} {
+			t.Run(fmt.Sprintf("Int64/MaxSize%d/%s", maxSize, tc.name), func(t *testing.T) {
+				testBoundCumulativeExpoHistDefersStartTimeAtOrAfterCollect[int64](t, maxSize, tc.startTick)
+			})
+			t.Run(fmt.Sprintf("Float64/MaxSize%d/%s", maxSize, tc.name), func(t *testing.T) {
+				testBoundCumulativeExpoHistDefersStartTimeAtOrAfterCollect[float64](t, maxSize, tc.startTick)
+			})
+		}
+	}
+}
+
+func testBoundCumulativeExpoHistDefersStartTimeAtOrAfterCollect[N int64 | float64](
+	t *testing.T,
+	maxSize int32,
+	startTick int64,
+) {
+	t.Setenv("OTEL_GO_X_PER_SERIES_START_TIMESTAMPS", "true")
+	require.True(t, x.PerSeriesStartTimestamps.Enabled())
+
+	origNow := now
+	t.Cleanup(func() { now = origNow })
+
+	var calls atomic.Int64
+	var triggerRecord func()
+	var triggered atomic.Bool
+
+	now = func() time.Time {
+		call := calls.Add(1) - 1
+		// Call 0: aggregator construction -> tick 0.
+		// Call 1: first ComputeAggregation samples t -> tick 1, then triggers first measurement.
+		// Call 2: first measurement stamps startTime -> startTick (1 equal, or 2 after).
+		// Call 3: second ComputeAggregation samples t -> tick 3.
+		if call == 1 {
+			if triggerRecord != nil && triggered.CompareAndSwap(false, true) {
+				triggerRecord()
+			}
+			return y2kPlus(1)
+		}
+		if call == 2 {
+			return y2kPlus(startTick)
+		}
+		return y2kPlus(call)
+	}
+
+	agg := Builder[N]{
+		Temporality: metricdata.CumulativeTemporality,
+		Filter:      attrFltr,
+		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[N] {
+			return NewFilteredExemplarReservoir[N](
+				exemplar.AlwaysOnFilter,
+				exemplar.NewFixedSizeReservoir(1),
+			)
+		},
+	}.BoundExponentialBucketHistogram(maxSize, 20, false, false)
+
+	boundAlice := agg.Bind(alice)
+	triggerRecord = func() {
+		boundAlice(t.Context(), 5)
+	}
+
+	// First collection samples t = y2kPlus(1); boundAlice starts at y2kPlus(startTick) >= t
+	// and must be deferred rather than exported with StartTime >= Time.
+	var got metricdata.Aggregation
+	require.Equal(t, 0, agg.ComputeAggregation(&got))
+	eh, ok := got.(metricdata.ExponentialHistogram[N])
+	require.True(t, ok)
+	assert.Empty(t, eh.DataPoints)
+
+	// Next collection samples t = y2kPlus(3) > startTime and exports the deferred point and exemplar.
+	require.Equal(t, 1, agg.ComputeAggregation(&got))
+	eh, ok = got.(metricdata.ExponentialHistogram[N])
+	require.True(t, ok)
+	require.Len(t, eh.DataPoints, 1)
+	dp := eh.DataPoints[0]
+	assert.Equal(t, fltrAlice, dp.Attributes)
+	assert.Equal(t, y2kPlus(startTick), dp.StartTime)
+	assert.Equal(t, y2kPlus(3), dp.Time)
+	assert.True(t, dp.StartTime.Before(dp.Time))
+	assert.Equal(t, uint64(1), dp.Count)
+	assert.Equal(t, N(5), dp.Sum)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, N(5), dp.Exemplars[0].Value)
+}
+
 func TestBoundExponentialBucketHistogramConcurrentSafe(t *testing.T) {
 	t.Run("Int64/Delta", testBoundExpoHistConcurrentSafe[int64](metricdata.DeltaTemporality, 4))
 	t.Run("Float64/Delta", testBoundExpoHistConcurrentSafe[float64](metricdata.DeltaTemporality, 4))
@@ -1567,11 +1659,35 @@ func testBoundExpoHistConcurrentSafe[N int64 | float64](
 
 		wg.Wait()
 
+		if temp == metricdata.CumulativeTemporality && x.PerSeriesStartTimestamps.Enabled() {
+			// Ensure the clock advances past the last writer's startTime on
+			// coarse-clock platforms (such as Windows) so the final collection
+			// emits every series.
+			for end := now(); !end.Before(now()); {
+				time.Sleep(time.Millisecond)
+			}
+		}
+
 		got := new(metricdata.Aggregation)
 		out(got)
 		results = append(results, *got)
 
 		validateExponentialHistogram[N](t, results)
+		if temp == metricdata.CumulativeTemporality && x.PerSeriesStartTimestamps.Enabled() {
+			for _, res := range results {
+				eh, ok := res.(metricdata.ExponentialHistogram[N])
+				require.True(t, ok)
+				for _, dp := range eh.DataPoints {
+					assert.True(
+						t,
+						dp.StartTime.Before(dp.Time),
+						"StartTime %v must be strictly before Time %v",
+						dp.StartTime,
+						dp.Time,
+					)
+				}
+			}
+		}
 	}
 }
 
