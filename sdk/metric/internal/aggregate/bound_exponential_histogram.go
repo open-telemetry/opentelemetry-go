@@ -148,8 +148,6 @@ func (e *boundDeltaExpoHistogram[N]) bind(lazy lazyFilteredAttributes) BoundMeas
 func (e *boundDeltaExpoHistogram[N]) collect(
 	dest *metricdata.Aggregation, //nolint:gocritic // The pointer is needed for the ComputeAggregation interface
 ) int {
-	t := now()
-
 	// If *dest is not a metricdata.ExponentialHistogram, memory reuse is missed.
 	// In that case, use the zero-value h and hope for better alignment next cycle.
 	h, _ := (*dest).(metricdata.ExponentialHistogram[N])
@@ -158,6 +156,7 @@ func (e *boundDeltaExpoHistogram[N]) collect(
 	e.vals.pinMux.Lock()
 	defer e.vals.pinMux.Unlock()
 
+	t := now()
 	readIdx := e.vals.swapHotAndWait()
 	cold := &e.vals.hotColdValMap[readIdx]
 	cold.lenMux.Lock()

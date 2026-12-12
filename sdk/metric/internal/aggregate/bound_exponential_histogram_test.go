@@ -811,6 +811,95 @@ func testBoundDeltaExpoHistStaleExemplarsFiltered[N int64 | float64](t *testing.
 	assert.False(t, dp.Exemplars[0].Time.Before(dp.StartTime))
 }
 
+func TestBoundDeltaExponentialBucketHistogramTimestampAfterBlockedBind(t *testing.T) {
+	t.Run("Int64", testBoundDeltaExpoHistTimestampAfterBlockedBind[int64])
+	t.Run("Float64", testBoundDeltaExpoHistTimestampAfterBlockedBind[float64])
+}
+
+func testBoundDeltaExpoHistTimestampAfterBlockedBind[N int64 | float64](t *testing.T) {
+	origNow := now
+	t.Cleanup(func() { now = origNow })
+
+	var ticks atomic.Int64
+	now = func() time.Time {
+		return y2kPlus(ticks.Add(1) - 1)
+	}
+
+	bindEntered := make(chan struct{})
+	releaseBind := make(chan struct{})
+	var blockOnce sync.Once
+
+	agg := Builder[N]{
+		Temporality: metricdata.DeltaTemporality,
+		Filter:      attrFltr,
+		ReservoirFunc: func(attrs attribute.Set) FilteredExemplarReservoir[N] {
+			if attrs.Equals(&fltrBob) {
+				blockOnce.Do(func() {
+					close(bindEntered)
+					<-releaseBind
+				})
+			}
+			return &clockFilteredReservoir[N]{
+				filter:    exemplar.AlwaysOnFilter,
+				reservoir: exemplar.NewFixedSizeReservoir(1),
+			}
+		},
+	}.BoundExponentialBucketHistogram(4, 20, false, false)
+
+	bmAlice := agg.Bind(alice)
+
+	bindDone := make(chan struct{})
+	go func() {
+		defer close(bindDone)
+		_ = agg.Bind(bob)
+	}()
+	<-bindEntered
+
+	collectStarted := make(chan struct{})
+	collectDone := make(chan metricdata.Aggregation, 1)
+	go func() {
+		var dest metricdata.Aggregation
+		close(collectStarted)
+		agg.ComputeAggregation(&dest)
+		collectDone <- dest
+	}()
+	<-collectStarted
+	// Give ComputeAggregation time to reach pinMux before recording into the outgoing buffer.
+	time.Sleep(10 * time.Millisecond)
+
+	bmAlice(t.Context(), 5)
+	close(releaseBind)
+	<-bindDone
+
+	select {
+	case dest := <-collectDone:
+		eh, ok := dest.(metricdata.ExponentialHistogram[N])
+		require.True(t, ok)
+		require.Len(t, eh.DataPoints, 1)
+		dp := eh.DataPoints[0]
+		assert.Equal(t, fltrAlice, dp.Attributes)
+		assert.Equal(t, N(5), dp.Sum)
+		assert.True(t, dp.StartTime.Before(dp.Time), "StartTime %v must be before Time %v", dp.StartTime, dp.Time)
+		require.Len(t, dp.Exemplars, 1)
+		assert.False(
+			t,
+			dp.Exemplars[0].Time.Before(dp.StartTime),
+			"exemplar time %v must not be before StartTime %v",
+			dp.Exemplars[0].Time,
+			dp.StartTime,
+		)
+		assert.False(
+			t,
+			dp.Exemplars[0].Time.After(dp.Time),
+			"exemplar time %v must not be after Time %v",
+			dp.Exemplars[0].Time,
+			dp.Time,
+		)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ComputeAggregation hung waiting for Bind")
+	}
+}
+
 func TestBoundExponentialBucketHistogramOfferPanicDoesNotHangCollect(t *testing.T) {
 	collectWithTimeout := func(t *testing.T, out ComputeAggregation) metricdata.ExponentialHistogram[int64] {
 		t.Helper()
