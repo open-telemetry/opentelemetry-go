@@ -71,7 +71,7 @@ func TestBoundLimitedSyncMapPin(t *testing.T) {
 		lazy1 := newLazyFilteredAttributes(attr1, nil)
 
 		e1 := m.pin(lazy1, initVal)
-		assert.True(t, e1.bound)
+		assert.True(t, e1.isBound())
 		assert.False(t, e1.measured.Load())
 		assert.Equal(t, 1, m.Len(), "bound series is resident in map")
 
@@ -93,11 +93,11 @@ func TestBoundLimitedSyncMapPin(t *testing.T) {
 		lazy1 := newLazyFilteredAttributes(attr1, nil)
 
 		vUnbound := m.LoadOrStoreAttr(lazy1, initVal)
-		assert.False(t, vUnbound.bound)
+		assert.False(t, vUnbound.isBound())
 		assert.Equal(t, 1, m.Len())
 
 		eBound := m.pin(lazy1, initVal)
-		assert.True(t, eBound.bound)
+		assert.True(t, eBound.isBound())
 		assert.Same(t, vUnbound, eBound, "pin must promote existing unbound entry in-place")
 		assert.Equal(t, 1, m.Len())
 	})
@@ -213,6 +213,52 @@ func TestBoundLimitedSyncMapPin(t *testing.T) {
 		m.Clear()
 		v3 := m.LoadOrStoreAttr(lazy3, initVal)
 		assert.Equal(t, attr3, v3.val.attrs)
+	})
+
+	t.Run("CycleWraparoundAndStaleClear", func(t *testing.T) {
+		m := newMap(3)
+		m.cycle.Store(boundEntryCycleMask) // 31-bit boundary right before wrap to 0
+
+		attr1 := attribute.NewSet(attribute.String("k", "1"))
+		attr2 := attribute.NewSet(attribute.String("k", "2"))
+		lazy1 := newLazyFilteredAttributes(attr1, nil)
+		lazy2 := newLazyFilteredAttributes(attr2, nil)
+
+		e1 := m.LoadOrStoreAttr(lazy1, initVal)
+		assert.False(t, e1.isBound())
+		assert.Equal(t, boundEntryCycleMask, e1.state.Load())
+		assert.Equal(t, 1, m.Len())
+
+		// Advance past 31-bit cycle mask (wraps currentCycle to 0) and release active slot.
+		prev := m.advanceCycle()
+		assert.Equal(t, boundEntryCycleMask, prev)
+		assert.Equal(t, uint32(0), m.currentCycle())
+		m.lenMux.Lock()
+		m.len--
+		m.lenMux.Unlock()
+
+		// Re-acquiring attr1 in cycle 0 reuses e1 without setting the bound bit.
+		e1Reused := m.LoadOrStoreAttr(lazy1, initVal)
+		assert.Same(t, e1, e1Reused)
+		assert.False(t, e1Reused.isBound())
+		assert.Equal(t, uint32(0), e1Reused.state.Load())
+		assert.Equal(t, 1, m.Len())
+
+		// Leave attr1 stale in cycle 1 and add active attr2; Clear() must only
+		// decrement len for active unbound entries and delete both unbound entries.
+		_ = m.advanceCycle()
+		m.lenMux.Lock()
+		m.len--
+		m.lenMux.Unlock()
+		_ = m.LoadOrStoreAttr(lazy2, initVal)
+		assert.Equal(t, 1, m.Len())
+
+		m.Clear()
+		assert.Equal(t, 0, m.Len())
+		_, loaded1 := m.Load(attr1.Equivalent())
+		_, loaded2 := m.Load(attr2.Equivalent())
+		assert.False(t, loaded1)
+		assert.False(t, loaded2)
 	})
 }
 

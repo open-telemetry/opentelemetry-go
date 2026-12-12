@@ -191,9 +191,13 @@ func (s *boundDeltaHistogram[N]) snapshotCold(
 	hDPts = in[:cap(in)]
 	pending := s.collectRes[:0]
 
+	prevCycle := cold.advanceCycle()
+
 	var i int
 	cold.Range(func(key, value any) bool {
 		e := value.(*boundEntry[histogramPoint[N]])
+		state := e.state.Load()
+		bound := state&boundEntryBoundMask != 0
 		if e.measured.Load() {
 			if bounds == nil {
 				bounds = slices.Clone(s.bounds)
@@ -231,14 +235,19 @@ func (s *boundDeltaHistogram[N]) snapshotCold(
 			}
 
 			i++
-			if e.bound {
-				e.val.reset()
-				e.measured.Store(false)
-			}
+			e.val.reset()
+			e.measured.Store(false)
 		}
-		if !e.bound {
-			cold.Delete(key)
-			cold.len--
+		if !bound {
+			if state == prevCycle {
+				// Keep recently active unbound entries resident for one idle
+				// cycle so recurring unbound series reuse their map slot,
+				// counters, and reservoir without reallocating, while freeing
+				// their active cardinality slot in cold.len.
+				cold.len--
+			} else {
+				cold.Delete(key)
+			}
 		}
 		return true
 	})
