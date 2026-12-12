@@ -1293,6 +1293,107 @@ func testBoundCumulativeHistogramDefersStartTimeAfterCollect[N int64 | float64](
 	assert.Equal(t, N(5), h.DataPoints[0].Sum)
 }
 
+func TestBoundDeltaHistogramCutoffSampledAfterPinMux(t *testing.T) {
+	t.Run("Int64", testBoundDeltaHistogramCutoffSampledAfterPinMux[int64])
+	t.Run("Float64", testBoundDeltaHistogramCutoffSampledAfterPinMux[float64])
+}
+
+func testBoundDeltaHistogramCutoffSampledAfterPinMux[N int64 | float64](t *testing.T) {
+	origNow := now
+	t.Cleanup(func() { now = origNow })
+
+	var ticks atomic.Int64
+	now = func() time.Time {
+		return y2kPlus(ticks.Add(1) - 1)
+	}
+
+	var blockBind atomic.Bool
+	bindInFactory := make(chan struct{})
+	releaseBind := make(chan struct{})
+	var bindEnteredOnce sync.Once
+
+	agg := Builder[N]{
+		Temporality: metricdata.DeltaTemporality,
+		Filter:      attrFltr,
+		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[N] {
+			if blockBind.Load() {
+				bindEnteredOnce.Do(func() {
+					close(bindInFactory)
+					<-releaseBind
+				})
+			}
+			return &clockFilteredReservoir[N]{
+				filter:    exemplar.AlwaysOnFilter,
+				reservoir: exemplar.NewFixedSizeReservoir(1),
+			}
+		},
+	}.BoundExplicitBucketHistogram(bounds, false, false)
+
+	// Tick 0 was consumed during construction; bind alice before blocking Bind(bob).
+	bmAlice := agg.Bind(alice)
+
+	// Hold pinMux inside Bind(bob)'s ReservoirFunc so a concurrent collection
+	// must wait for pinMux before sampling the cutoff timestamp and swapping.
+	blockBind.Store(true)
+	bindDone := make(chan struct{})
+	go func() {
+		defer close(bindDone)
+		_ = agg.Bind(bob)
+	}()
+	<-bindInFactory
+
+	collectStarted := make(chan struct{})
+	collectDone := make(chan struct{})
+	var dest metricdata.Aggregation
+	var collected int
+	go func() {
+		defer close(collectDone)
+		close(collectStarted)
+		collected = agg.ComputeAggregation(&dest)
+	}()
+	<-collectStarted
+
+	// Give the collector goroutine a brief window to reach pinMux.Lock() while
+	// Bind(bob) still holds pinMux, then record on alice into the old hot buffer.
+	// If collect sampled now() before pinMux.Lock(), ticks would already be 2 and
+	// alice's exemplar (at tick 2) would be newer than the exported dp.Time (tick 1).
+	time.Sleep(10 * time.Millisecond)
+	bmAlice(t.Context(), 7)
+	close(releaseBind)
+
+	select {
+	case <-bindDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Bind(bob) timed out")
+	}
+	select {
+	case <-collectDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ComputeAggregation timed out")
+	}
+
+	require.Equal(t, 1, collected)
+	h, ok := dest.(metricdata.Histogram[N])
+	require.True(t, ok)
+	require.Len(t, h.DataPoints, 1)
+
+	dp := h.DataPoints[0]
+	assert.Equal(t, fltrAlice, dp.Attributes)
+	assert.Equal(t, uint64(1), dp.Count)
+	assert.Equal(t, N(7), dp.Sum)
+	require.Len(t, dp.Exemplars, 1)
+	assert.Equal(t, y2kPlus(0), dp.StartTime)
+	assert.Equal(t, y2kPlus(1), dp.Exemplars[0].Time)
+	assert.Equal(t, y2kPlus(2), dp.Time)
+	assert.False(
+		t,
+		dp.Exemplars[0].Time.After(dp.Time),
+		"exemplar timestamp %v must not be after datapoint Time %v",
+		dp.Exemplars[0].Time,
+		dp.Time,
+	)
+}
+
 func TestBoundExplicitBucketHistogramIdleHandlesDoNotAllocateSlots(t *testing.T) {
 	for _, temp := range []metricdata.Temporality{
 		metricdata.DeltaTemporality,
