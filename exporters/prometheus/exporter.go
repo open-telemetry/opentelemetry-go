@@ -88,6 +88,10 @@ var _ metric.Reader = &Exporter{}
 type keyVals struct {
 	keys []string
 	vals []string
+
+	// repairedKeys reports whether one of keys holds U+FFFD, in which case
+	// repairing a data point attribute key can collide with it.
+	repairedKeys bool
 }
 
 // labelNamer wraps otlptranslator.LabelNamer with an optional per-scrape cache
@@ -483,6 +487,15 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 
 		kv.keys = append(kv.keys, c.resourceKeyVals.keys...)
 		kv.vals = append(kv.vals, c.resourceKeyVals.vals...)
+
+		// A repaired scope attribute key can land on the name of another
+		// label appended here, and a repaired data point attribute key can
+		// land on any of them. Only a name holding U+FFFD can collide with a
+		// repaired one.
+		if hasReplacementChar(kv.keys) {
+			kv.repairedKeys = true
+			kv.keys, kv.vals = mergeRepairedDups(kv.keys, kv.vals, 0)
+		}
 
 		for k, m := range scopeMetrics.Metrics {
 			typ := c.metricType(m)
@@ -935,9 +948,9 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 	values := make([]string, 0, n)
 	itr := attrs.Iter()
 
+	var repaired bool
 	if labelNamer.UTF8Allowed {
 		// Do not perform sanitization if prometheus supports UTF-8.
-		var repaired bool
 		for itr.Next() {
 			attr := itr.Attribute()
 			key := string(attr.Key)
@@ -947,9 +960,6 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 			}
 			keys = append(keys, key)
 			values = append(values, validUTF8(attr.Value.String()))
-		}
-		if repaired {
-			keys, values = mergeRepairedDups(keys, values, 0)
 		}
 	} else {
 		// It sanitizes invalid characters and handles duplicate keys
@@ -998,8 +1008,15 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 			values[idx] = strings.Join(vals, ";")
 		}
 	}
+	// The appended labels take part in the collision: a repaired key can hold
+	// the name of one of them just as well as the name of another key of this
+	// point.
+	merge := repaired || (kv.repairedKeys && hasReplacementChar(keys))
 	keys = append(keys, kv.keys...)
 	values = append(values, kv.vals...)
+	if merge {
+		keys, values = mergeRepairedDups(keys, values, 0)
+	}
 	return keys, values, nil
 }
 

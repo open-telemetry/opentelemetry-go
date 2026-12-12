@@ -401,6 +401,91 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		assert.NoError(t, handled())
 	})
 
+	t.Run("colliding_repaired_names_with_scope_labels", func(t *testing.T) {
+		// A repaired data point attribute key can collide with a label the
+		// exporter appends for the scope, not only with another key of the
+		// same point, and duplicate label names invalidate the descriptor.
+		ctx := t.Context()
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+		)
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		meter := provider.Meter("scope", otelmetric.WithInstrumentationAttributes(
+			attribute.String("tag\uFFFD", "scope"),
+		))
+		counter, err := meter.Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("otel_scope_tag\xff", "point")))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+
+		labels := map[string]string{}
+		for _, label := range got[0].Metric[0].Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		assert.Equal(t, map[string]string{
+			"otel_scope_name":       "scope",
+			"otel_scope_schema_url": "",
+			"otel_scope_version":    "",
+			"otel_scope_tag\uFFFD":  "point;scope",
+		}, labels)
+	})
+
+	t.Run("colliding_repaired_names_with_resource_labels", func(t *testing.T) {
+		// The appended labels can also collide with each other, once a
+		// repaired scope attribute key matches a resource label name.
+		ctx := t.Context()
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+			WithResourceAsConstantLabels(attribute.NewAllowKeysFilter("otel_scope_tag\uFFFD")),
+		)
+		require.NoError(t, err)
+
+		res, err := resource.New(ctx, resource.WithAttributes(
+			attribute.String("otel_scope_tag\uFFFD", "res"),
+		))
+		require.NoError(t, err)
+		provider := metric.NewMeterProvider(metric.WithReader(exporter), metric.WithResource(res))
+		meter := provider.Meter("scope", otelmetric.WithInstrumentationAttributes(
+			attribute.String("tag\xff", "scope"),
+		))
+		counter, err := meter.Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1)
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+
+		labels := map[string]string{}
+		for _, label := range got[0].Metric[0].Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		assert.Equal(t, map[string]string{
+			"otel_scope_name":       "scope",
+			"otel_scope_schema_url": "",
+			"otel_scope_version":    "",
+			"otel_scope_tag\uFFFD":  "scope;res",
+		}, labels)
+	})
+
 	t.Run("exemplar_labels", func(t *testing.T) {
 		labels, err := attributesToLabels([]attribute.KeyValue{
 			attribute.String("user.agent", invalid),
