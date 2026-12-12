@@ -42,6 +42,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)
+- Replace invalid UTF-8 with U+FFFD in Prometheus label names and values in `go.opentelemetry.io/otel/exporters/prometheus`. A single attribute, scope name, or scope version that is not valid UTF-8 previously made the registry reject the whole collection, failing every scrape. Label names and data points that collide after the replacement are merged or dropped, because the registry rejects duplicate label names and duplicate series as well. (#9738)
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
