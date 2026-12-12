@@ -52,7 +52,12 @@ func initExpoHistogramDataPoint[N int64 | float64](
 //
 // Measurements recorded via Measure (unbound) and Bind (bound) for the same
 // attribute set are aggregated into a single data point on collection and count
-// as a single series toward the configured AggregationLimit.
+// as a single series toward the configured AggregationLimit when they resolve
+// to the same series. A bound handle keeps the destination chosen at Bind
+// (including overflow) across collections; in delta temporality, an unbound
+// Measure for the same attributes may occupy a concrete slot freed by a
+// previous collection while an existing overflow-bound handle continues
+// recording to overflow.
 type BoundExponentialBucketHistogram[N int64 | float64] struct {
 	Measure            Measure[N]
 	ComputeAggregation ComputeAggregation
