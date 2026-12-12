@@ -1096,6 +1096,80 @@ func testBoundCumulativeSumDeferSeriesStartedAfterCollect[N int64 | float64](t *
 	assert.Equal(t, N(42), dp.Exemplars[0].Value)
 }
 
+func TestBoundSumCollectOutputSizing(t *testing.T) {
+	for _, temp := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		t.Run(temp.String()+"/Int64", func(t *testing.T) {
+			testBoundSumCollectOutputSizing[int64](t, temp)
+		})
+		t.Run(temp.String()+"/Float64", func(t *testing.T) {
+			testBoundSumCollectOutputSizing[float64](t, temp)
+		})
+	}
+}
+
+func testBoundSumCollectOutputSizing[N int64 | float64](
+	t *testing.T,
+	temp metricdata.Temporality,
+) {
+	const numIdle = 100
+
+	agg := Builder[N]{
+		Temporality: temp,
+		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[N] {
+			return NewFilteredExemplarReservoir[N](
+				exemplar.AlwaysOnFilter,
+				exemplar.NewFixedSizeReservoir(1),
+			)
+		},
+	}.BoundSum(true)
+
+	handles := make([]BoundMeasure[N], numIdle)
+	for i := range handles {
+		handles[i] = agg.Bind(attribute.NewSet(attribute.Int("k", i)))
+	}
+
+	// Idle bindings with a fresh destination must not allocate output slice capacity.
+	var fresh metricdata.Aggregation
+	require.Equal(t, 0, agg.ComputeAggregation(&fresh))
+	s, ok := fresh.(metricdata.Sum[N])
+	require.True(t, ok)
+	assert.Empty(t, s.DataPoints)
+	assert.Zero(t, cap(s.DataPoints))
+
+	// Measuring a single handle grows output for measured entries, not all resident bindings.
+	handles[0](t.Context(), 1)
+	var singleDest metricdata.Aggregation
+	require.Equal(t, 1, agg.ComputeAggregation(&singleDest))
+	s, ok = singleDest.(metricdata.Sum[N])
+	require.True(t, ok)
+	require.Len(t, s.DataPoints, 1)
+	assert.Less(t, cap(s.DataPoints), numIdle)
+
+	// Existing destination capacity (and exemplar slice capacity) is reused when available.
+	prealloc := make([]metricdata.DataPoint[N], 1, 16)
+	exBuf := make([]metricdata.Exemplar[N], 1, 4)
+	prealloc[0].Exemplars = exBuf[:0]
+	wantDataPtr := &prealloc[0]
+	wantExPtr := &exBuf[0]
+
+	reused := metricdata.Aggregation(metricdata.Sum[N]{
+		DataPoints: prealloc[:0],
+	})
+	handles[0](t.Context(), 2)
+	require.Equal(t, 1, agg.ComputeAggregation(&reused))
+	s, ok = reused.(metricdata.Sum[N])
+	require.True(t, ok)
+	require.Len(t, s.DataPoints, 1)
+	assert.Equal(t, 16, cap(s.DataPoints))
+	assert.Same(t, wantDataPtr, &s.DataPoints[0])
+	require.Len(t, s.DataPoints[0].Exemplars, 1)
+	assert.Equal(t, 4, cap(s.DataPoints[0].Exemplars))
+	assert.Same(t, wantExPtr, &s.DataPoints[0].Exemplars[0])
+}
+
 func TestBoundSumConcurrentSafe(t *testing.T) {
 	t.Run("Int64/DeltaSum", testBoundSumConcurrentSafe[int64](metricdata.DeltaTemporality))
 	t.Run("Float64/DeltaSum", testBoundSumConcurrentSafe[float64](metricdata.DeltaTemporality))

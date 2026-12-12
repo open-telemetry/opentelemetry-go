@@ -375,6 +375,17 @@ func (s *boundDeltaSum[N]) bind(lazy lazyFilteredAttributes) BoundMeasure[N] {
 	}
 }
 
+func growDataPoints[N int64 | float64](
+	dPts []metricdata.DataPoint[N],
+) ([]metricdata.DataPoint[N], *metricdata.DataPoint[N]) {
+	if len(dPts) < cap(dPts) {
+		dPts = dPts[:len(dPts)+1]
+	} else {
+		dPts = append(dPts, metricdata.DataPoint[N]{})
+	}
+	return dPts, &dPts[len(dPts)-1]
+}
+
 func (s *boundDeltaSum[N]) collect(
 	dest *metricdata.Aggregation, //nolint:gocritic // The pointer is needed for the ComputeAggregation interface
 ) int {
@@ -392,19 +403,18 @@ func (s *boundDeltaSum[N]) collect(
 	cold.lenMux.Lock()
 	defer cold.lenMux.Unlock()
 
-	n := cold.len
-	dPts := reset(sData.DataPoints, n, n)
+	dPts := sData.DataPoints[:0]
 
-	var i int
 	cold.Range(func(key, value any) bool {
 		e := value.(*boundEntry[sumValue[N]])
 		if e.measured.Load() {
-			collectExemplarsAfter[N](&dPts[i].Exemplars, s.start, e.val.res.Collect)
-			dPts[i].Attributes = e.val.attrs
-			dPts[i].StartTime = s.start
-			dPts[i].Time = t
-			dPts[i].Value = e.val.n.load()
-			i++
+			var pt *metricdata.DataPoint[N]
+			dPts, pt = growDataPoints(dPts)
+			collectExemplarsAfter[N](&pt.Exemplars, s.start, e.val.res.Collect)
+			pt.Attributes = e.val.attrs
+			pt.StartTime = s.start
+			pt.Time = t
+			pt.Value = e.val.n.load()
 			if e.bound {
 				e.val.n.reset()
 				e.measured.Store(false)
@@ -421,10 +431,10 @@ func (s *boundDeltaSum[N]) collect(
 
 	s.start = t
 
-	sData.DataPoints = dPts[:i]
+	sData.DataPoints = dPts
 	*dest = sData
 
-	return i
+	return len(dPts)
 }
 
 type boundCumulativeSumValue[N int64 | float64] struct {
@@ -505,11 +515,10 @@ func (s *boundCumulativeSum[N]) collect(
 	sData.Temporality = metricdata.CumulativeTemporality
 	sData.IsMonotonic = s.monotonic
 
-	dPts := reset(sData.DataPoints, 0, s.values.Len())
+	dPts := sData.DataPoints[:0]
 
 	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
 
-	var i int
 	s.values.Range(func(_, value any) bool {
 		e := value.(*boundEntry[boundCumulativeSumValue[N]])
 		if !e.measured.Load() {
@@ -523,22 +532,20 @@ func (s *boundCumulativeSum[N]) collect(
 				return true
 			}
 		}
-		newPt := metricdata.DataPoint[N]{
-			Attributes: e.val.attrs,
-			StartTime:  startTime,
-			Time:       t,
-			Value:      e.val.n.load(),
-		}
-		collectExemplars(&newPt.Exemplars, e.val.res.Collect)
-		dPts = append(dPts, newPt)
-		i++
+		var pt *metricdata.DataPoint[N]
+		dPts, pt = growDataPoints(dPts)
+		pt.Attributes = e.val.attrs
+		pt.StartTime = startTime
+		pt.Time = t
+		pt.Value = e.val.n.load()
+		collectExemplars(&pt.Exemplars, e.val.res.Collect)
 		return true
 	})
 
 	sData.DataPoints = dPts
 	*dest = sData
 
-	return i
+	return len(dPts)
 }
 
 // BoundSum returns a Sum aggregation with bound-instrument support.

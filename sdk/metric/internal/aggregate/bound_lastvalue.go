@@ -119,19 +119,18 @@ func (s *boundDeltaLastValue[N]) collect(
 	cold.lenMux.Lock()
 	defer cold.lenMux.Unlock()
 
-	n := cold.len
-	dPts := reset(gData.DataPoints, n, n)
+	dPts := gData.DataPoints[:0]
 
-	var i int
 	cold.Range(func(key, value any) bool {
 		e := value.(*boundEntry[lastValuePoint[N]])
 		if e.measured.Load() {
-			collectExemplarsAfter[N](&dPts[i].Exemplars, s.start, e.val.res.Collect)
-			dPts[i].Attributes = e.val.attrs
-			dPts[i].StartTime = s.start
-			dPts[i].Time = t
-			dPts[i].Value = e.val.value.Load()
-			i++
+			var pt *metricdata.DataPoint[N]
+			dPts, pt = growDataPoints(dPts)
+			collectExemplarsAfter[N](&pt.Exemplars, s.start, e.val.res.Collect)
+			pt.Attributes = e.val.attrs
+			pt.StartTime = s.start
+			pt.Time = t
+			pt.Value = e.val.value.Load()
 			if e.bound {
 				e.val.value.Store(0)
 				e.measured.Store(false)
@@ -148,10 +147,10 @@ func (s *boundDeltaLastValue[N]) collect(
 
 	s.start = t
 
-	gData.DataPoints = dPts[:i]
+	gData.DataPoints = dPts
 	*dest = gData
 
-	return i
+	return len(dPts)
 }
 
 type boundCumulativeLastValuePoint[N int64 | float64] struct {
@@ -227,11 +226,10 @@ func (s *boundCumulativeLastValue[N]) collect(
 
 	gData, _ := (*dest).(metricdata.Gauge[N])
 
-	dPts := reset(gData.DataPoints, 0, s.values.Len())
+	dPts := gData.DataPoints[:0]
 
 	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
 
-	var i int
 	s.values.Range(func(_, value any) bool {
 		e := value.(*boundEntry[boundCumulativeLastValuePoint[N]])
 		if !e.measured.Load() {
@@ -245,22 +243,20 @@ func (s *boundCumulativeLastValue[N]) collect(
 				return true
 			}
 		}
-		newPt := metricdata.DataPoint[N]{
-			Attributes: e.val.attrs,
-			StartTime:  startTime,
-			Time:       t,
-			Value:      e.val.value.Load(),
-		}
-		collectExemplars[N](&newPt.Exemplars, e.val.res.Collect)
-		dPts = append(dPts, newPt)
-		i++
+		var pt *metricdata.DataPoint[N]
+		dPts, pt = growDataPoints(dPts)
+		pt.Attributes = e.val.attrs
+		pt.StartTime = startTime
+		pt.Time = t
+		pt.Value = e.val.value.Load()
+		collectExemplars[N](&pt.Exemplars, e.val.res.Collect)
 		return true
 	})
 
 	gData.DataPoints = dPts
 	*dest = gData
 
-	return i
+	return len(dPts)
 }
 
 // BoundLastValue returns a LastValue aggregation with bound-instrument support.
