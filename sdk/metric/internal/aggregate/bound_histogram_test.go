@@ -1394,6 +1394,191 @@ func testBoundDeltaHistogramCutoffSampledAfterPinMux[N int64 | float64](t *testi
 	)
 }
 
+type hookReservoir[N int64 | float64] struct {
+	base      FilteredExemplarReservoir[N]
+	onCollect func()
+}
+
+func (r *hookReservoir[N]) Offer(ctx context.Context, val N, lazy lazyFilteredAttributes) {
+	r.base.Offer(ctx, val, lazy)
+}
+
+func (r *hookReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
+	if r.onCollect != nil {
+		r.onCollect()
+	}
+	r.base.Collect(dest)
+}
+
+func TestBoundDeltaHistogramReservoirCollectCallsBind(t *testing.T) {
+	fltrCarol := attribute.NewSet(userCarol)
+
+	t.Run("BindNewAndSameSeriesDuringCollect", func(t *testing.T) {
+		ctx := t.Context()
+		var agg BoundExplicitBucketHistogram[int64]
+		var once sync.Once
+		agg = Builder[int64]{
+			Temporality: metricdata.DeltaTemporality,
+			Filter:      attrFltr,
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				return &hookReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onCollect: func() {
+						once.Do(func() {
+							// Re-enter Bind on an already-bound series, a just-collected
+							// unbound series, and a brand-new series, then record on the
+							// newly bound handle (must write to the new hot buffer).
+							_ = agg.Bind(alice)
+							_ = agg.Bind(bob)
+							bmCarol := agg.Bind(carol)
+							bmCarol(ctx, 11)
+						})
+					},
+				}
+			},
+		}.BoundExplicitBucketHistogram(bounds, false, false)
+
+		bmAlice := agg.Bind(alice)
+		bmAlice(ctx, 2)
+		agg.Measure(ctx, 6, bob)
+
+		done := make(chan int, 1)
+		var dest metricdata.Aggregation
+		go func() {
+			done <- agg.ComputeAggregation(&dest)
+		}()
+
+		select {
+		case n := <-done:
+			require.Equal(t, 2, n)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ComputeAggregation deadlocked when reservoir Collect called Bind")
+		}
+
+		h, ok := dest.(metricdata.Histogram[int64])
+		require.True(t, ok)
+		byAttr := make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+		for _, dp := range h.DataPoints {
+			byAttr[dp.Attributes] = dp
+		}
+		assert.Equal(t, int64(2), byAttr[fltrAlice].Sum)
+		require.Len(t, byAttr[fltrAlice].Exemplars, 1)
+		assert.Equal(t, int64(6), byAttr[fltrBob].Sum)
+		require.Len(t, byAttr[fltrBob].Exemplars, 1)
+
+		// Next cycle must emit carol recorded inside Collect, without losing it.
+		require.Equal(t, 1, agg.ComputeAggregation(&dest))
+		h = dest.(metricdata.Histogram[int64])
+		require.Len(t, h.DataPoints, 1)
+		assert.Equal(t, fltrCarol, h.DataPoints[0].Attributes)
+		assert.Equal(t, int64(11), h.DataPoints[0].Sum)
+	})
+
+	t.Run("ConcurrentCollectSerialized", func(t *testing.T) {
+		ctx := t.Context()
+		var inCollect atomic.Bool
+		var overlap atomic.Bool
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enteredOnce sync.Once
+
+		agg := Builder[int64]{
+			Temporality: metricdata.DeltaTemporality,
+			Filter:      attrFltr,
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				return &hookReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onCollect: func() {
+						if !inCollect.CompareAndSwap(false, true) {
+							overlap.Store(true)
+						}
+						defer inCollect.Store(false)
+						enteredOnce.Do(func() {
+							close(entered)
+							<-release
+						})
+					},
+				}
+			},
+		}.BoundExplicitBucketHistogram(bounds, false, false)
+
+		bm := agg.Bind(alice)
+		bm(ctx, 3)
+
+		var dest1, dest2 metricdata.Aggregation
+		done1 := make(chan int, 1)
+		done2 := make(chan int, 1)
+		go func() {
+			done1 <- agg.ComputeAggregation(&dest1)
+		}()
+		<-entered
+
+		// Record into the now-hot buffer and start a second concurrent collect;
+		// collectMux must serialize it until the first reservoir Collect finishes.
+		bm(ctx, 5)
+		go func() {
+			done2 <- agg.ComputeAggregation(&dest2)
+		}()
+
+		select {
+		case <-done2:
+			t.Fatal("second ComputeAggregation completed while first reservoir Collect was still running")
+		case <-time.After(10 * time.Millisecond):
+		}
+
+		close(release)
+		require.Equal(t, 1, <-done1)
+		require.Equal(t, 1, <-done2)
+		assert.False(t, overlap.Load(), "reservoir Collect overlapped across concurrent collections")
+		assert.Equal(t, int64(3), dest1.(metricdata.Histogram[int64]).DataPoints[0].Sum)
+		assert.Equal(t, int64(5), dest2.(metricdata.Histogram[int64]).DataPoints[0].Sum)
+	})
+
+	t.Run("CollectPanicReleasesCollectMux", func(t *testing.T) {
+		ctx := t.Context()
+		var shouldPanic atomic.Bool
+		shouldPanic.Store(true)
+
+		agg := Builder[int64]{
+			Temporality: metricdata.DeltaTemporality,
+			Filter:      attrFltr,
+			ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+				return &hookReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onCollect: func() {
+						if shouldPanic.Load() {
+							panic("collect panic")
+						}
+					},
+				}
+			},
+		}.BoundExplicitBucketHistogram(bounds, false, false)
+
+		bm := agg.Bind(alice)
+		bm(ctx, 4)
+		var dest metricdata.Aggregation
+		assert.PanicsWithValue(t, "collect panic", func() {
+			agg.ComputeAggregation(&dest)
+		})
+
+		shouldPanic.Store(false)
+		bm(ctx, 9)
+		require.Equal(t, 1, agg.ComputeAggregation(&dest))
+		h := dest.(metricdata.Histogram[int64])
+		require.Len(t, h.DataPoints, 1)
+		assert.Equal(t, int64(9), h.DataPoints[0].Sum)
+	})
+}
+
 func TestBoundExplicitBucketHistogramIdleHandlesDoNotAllocateSlots(t *testing.T) {
 	for _, temp := range []metricdata.Temporality{
 		metricdata.DeltaTemporality,

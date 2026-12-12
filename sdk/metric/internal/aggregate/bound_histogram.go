@@ -31,8 +31,16 @@ type BoundExplicitBucketHistogram[N int64 | float64] struct {
 	Bind               Binder[N]
 }
 
+type pendingHistogramReservoir[N int64 | float64] struct {
+	dpIdx int
+	res   FilteredExemplarReservoir[N]
+}
+
 type boundDeltaHistogram[N int64 | float64] struct {
 	vals boundHotColdMap[histogramPoint[N]]
+
+	collectMux sync.Mutex
+	collectRes []pendingHistogramReservoir[N]
 
 	start    time.Time
 	noMinMax bool
@@ -133,11 +141,39 @@ func (s *boundDeltaHistogram[N]) bind(lazy lazyFilteredAttributes) BoundMeasure[
 func (s *boundDeltaHistogram[N]) collect(
 	dest *metricdata.Aggregation, //nolint:gocritic // The pointer is needed for the ComputeAggregation interface
 ) int {
+	s.collectMux.Lock()
+	defer s.collectMux.Unlock()
+
 	// If *dest is not a metricdata.Histogram, memory reuse is missed. In that
 	// case, use the zero-value h and hope for better alignment next cycle.
 	h, _ := (*dest).(metricdata.Histogram[N])
 	h.Temporality = metricdata.DeltaTemporality
 
+	hDPts, start, n := s.snapshotCold(h.DataPoints)
+
+	// Invoke reservoir callbacks after pinMux and cold.lenMux are released so
+	// a custom reservoir's Collect can call Bind without deadlocking.
+	// collectMux keeps collection serialized so the cold buffer cannot swap
+	// back to hot (preventing concurrent Offer calls on the snapshotted
+	// reservoirs) until all reservoir callbacks finish.
+	pending := s.collectRes
+	defer func() {
+		clear(pending)
+		s.collectRes = pending[:0]
+	}()
+	for _, p := range pending {
+		collectExemplarsAfter[N](&hDPts[p.dpIdx].Exemplars, start, p.res.Collect)
+	}
+
+	h.DataPoints = hDPts[:n]
+	*dest = h
+
+	return n
+}
+
+func (s *boundDeltaHistogram[N]) snapshotCold(
+	in []metricdata.HistogramDataPoint[N],
+) (hDPts []metricdata.HistogramDataPoint[N], start time.Time, n int) {
 	s.vals.pinMux.Lock()
 	defer s.vals.pinMux.Unlock()
 
@@ -147,11 +183,13 @@ func (s *boundDeltaHistogram[N]) collect(
 	cold.lenMux.Lock()
 	defer cold.lenMux.Unlock()
 
+	start = s.start
 	// Do not allow modification of our copy of bounds.
 	var bounds []float64
 	// Reuse existing destination slots up to cap without pre-allocating for
 	// idle pinned handles; grow on demand only when emitting measured points.
-	hDPts := h.DataPoints[:cap(h.DataPoints)]
+	hDPts = in[:cap(in)]
+	pending := s.collectRes[:0]
 
 	var i int
 	cold.Range(func(key, value any) bool {
@@ -166,7 +204,7 @@ func (s *boundDeltaHistogram[N]) collect(
 			dp := &hDPts[i]
 			count := e.val.loadCountsInto(&dp.BucketCounts)
 			dp.Attributes = e.val.attrs
-			dp.StartTime = s.start
+			dp.StartTime = start
 			dp.Time = t
 			dp.Count = count
 			dp.Bounds = bounds
@@ -185,7 +223,12 @@ func (s *boundDeltaHistogram[N]) collect(
 				dp.Max = metricdata.Extrema[N]{}
 			}
 
-			collectExemplarsAfter[N](&dp.Exemplars, s.start, e.val.res.Collect)
+			if e.val.dropExemplars {
+				clear(dp.Exemplars)
+				dp.Exemplars = dp.Exemplars[:0]
+			} else {
+				pending = append(pending, pendingHistogramReservoir[N]{dpIdx: i, res: e.val.res})
+			}
 
 			i++
 			if e.bound {
@@ -204,11 +247,9 @@ func (s *boundDeltaHistogram[N]) collect(
 
 	// The delta collection cycle resets.
 	s.start = t
+	s.collectRes = pending
 
-	h.DataPoints = hDPts[:i]
-	*dest = h
-
-	return i
+	return hDPts, start, i
 }
 
 type boundCumulativeHistogramPoint[N int64 | float64] struct {
