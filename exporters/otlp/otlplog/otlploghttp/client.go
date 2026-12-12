@@ -260,7 +260,8 @@ func (c *httpClient) uploadLogs(ctx context.Context, data []*logpb.ResourceLogs)
 		bodyErr := fmt.Errorf("body: %s", respStr)
 
 		switch resp.StatusCode {
-		case http.StatusTooManyRequests,
+		case http.StatusRequestTimeout,
+			http.StatusTooManyRequests,
 			http.StatusBadGateway,
 			http.StatusServiceUnavailable,
 			http.StatusGatewayTimeout:

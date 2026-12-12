@@ -269,7 +269,8 @@ func (c *client) UploadTraces(ctx context.Context, protoSpans []*tracepb.Resourc
 		bodyErr := fmt.Errorf("body: %s", respStr)
 
 		switch statusCode {
-		case http.StatusTooManyRequests,
+		case http.StatusRequestTimeout,
+			http.StatusTooManyRequests,
 			http.StatusBadGateway,
 			http.StatusServiceUnavailable,
 			http.StatusGatewayTimeout:

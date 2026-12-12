@@ -99,7 +99,7 @@ func TestEndToEnd(t *testing.T) {
 				}),
 			},
 			mcCfg: mockCollectorConfig{
-				InjectHTTPStatus: []int{503, 429},
+				InjectHTTPStatus: []int{503, 429, 408},
 			},
 		},
 		{

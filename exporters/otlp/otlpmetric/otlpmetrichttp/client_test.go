@@ -586,7 +586,7 @@ func TestConfig(t *testing.T) {
 
 	t.Run("WithRetry", func(t *testing.T) {
 		emptyErr := errors.New("")
-		rCh := make(chan otest.ExportResult, 5)
+		rCh := make(chan otest.ExportResult, 6)
 		header := http.Header{http.CanonicalHeaderKey("Retry-After"): {"1"}}
 		// All retryable errors.
 		rCh <- otest.ExportResult{Err: &otest.HTTPResponseError{
@@ -604,6 +604,10 @@ func TestConfig(t *testing.T) {
 		}}
 		rCh <- otest.ExportResult{Err: &otest.HTTPResponseError{
 			Status: http.StatusBadGateway,
+			Err:    emptyErr,
+		}}
+		rCh <- otest.ExportResult{Err: &otest.HTTPResponseError{
+			Status: http.StatusRequestTimeout,
 			Err:    emptyErr,
 		}}
 		rCh <- otest.ExportResult{}
