@@ -1759,6 +1759,9 @@ func TestBoundExponentialBucketHistogramOutOfRangeMaxScaleDoesNotHangCollect(t *
 				assert.Panics(t, func() {
 					bm(t.Context(), 2.0)
 				})
+				// Record zero to bypass scale lookup and mark the series measured so
+				// cumulative collection exercises its per-series wait group.
+				bm(t.Context(), 0)
 
 				done := make(chan int, 1)
 				var dest metricdata.Aggregation
@@ -1766,7 +1769,12 @@ func TestBoundExponentialBucketHistogramOutOfRangeMaxScaleDoesNotHangCollect(t *
 					done <- agg.ComputeAggregation(&dest)
 				}()
 				select {
-				case <-done:
+				case n := <-done:
+					require.Equal(t, 1, n)
+					eh, ok := dest.(metricdata.ExponentialHistogram[float64])
+					require.True(t, ok)
+					require.Len(t, eh.DataPoints, 1)
+					assert.Equal(t, uint64(1), eh.DataPoints[0].ZeroCount)
 				case <-time.After(5 * time.Second):
 					t.Fatal("ComputeAggregation hung after out-of-range maxScale panic")
 				}
