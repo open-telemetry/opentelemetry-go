@@ -194,6 +194,16 @@ type PeriodicReader struct {
 	cancel       context.CancelFunc
 	shutdownOnce sync.Once
 
+	// inFlightExport tracks if there's an export currently in progress.
+	// This is used during shutdown to wait for the in-flight export to
+	// complete instead of canceling it, which would cause data loss with
+	// delta temporality.
+	inFlightExport sync.WaitGroup
+
+	// shuttingDown is set to true when Shutdown is called to prevent new
+	// exports from starting while waiting for the in-flight export to complete.
+	shuttingDown atomic.Bool
+
 	rmPool sync.Pool
 
 	cardinalityLimitSelector CardinalityLimitSelector
@@ -213,12 +223,24 @@ func (r *PeriodicReader) run(ctx context.Context, interval time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
+			if r.shuttingDown.Load() {
+				return
+			}
+			r.inFlightExport.Add(1)
 			err := r.collectAndExport(ctx)
+			r.inFlightExport.Done()
 			if err != nil {
 				otel.Handle(err)
 			}
 		case errCh := <-r.flushCh:
+			if r.shuttingDown.Load() {
+				errCh <- ErrReaderShutdown
+				ticker.Reset(interval)
+				continue
+			}
+			r.inFlightExport.Add(1)
 			errCh <- r.collectAndExport(ctx)
+			r.inFlightExport.Done()
 			ticker.Reset(interval)
 		case <-ctx.Done():
 			return
@@ -412,9 +434,17 @@ func (r *PeriodicReader) Shutdown(ctx context.Context) error {
 			defer cancel()
 		}
 
+		// Signal that we're shutting down to prevent new exports from starting.
+		r.shuttingDown.Store(true)
+
 		// Stop the run loop.
 		r.cancel()
 		<-r.done
+
+		// Wait for any in-flight export to complete instead of canceling it.
+		// This prevents data loss with delta temporality where the canceled
+		// export's collected data would not be re-exported.
+		r.inFlightExport.Wait()
 
 		// Any future call to Collect will now return ErrReaderShutdown.
 		ph := r.sdkProducer.Swap(produceHolder{

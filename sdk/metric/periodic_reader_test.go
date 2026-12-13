@@ -1654,3 +1654,49 @@ func (m *blockingErrMeterProvider) Meter(string, ...metric.MeterOption) metric.M
 	m.wait()
 	return &errMeter{err: m.err}
 }
+
+func TestPeriodicReaderDeltaInFlightExportOnShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		var calls atomic.Int64
+		var exportedInFlight atomic.Int64
+		var exportedShutdown atomic.Int64
+		exp := &fnExporter{
+			temporalityFunc: func(InstrumentKind) metricdata.Temporality {
+				return metricdata.DeltaTemporality
+			},
+			exportFunc: func(ctx context.Context, rm *metricdata.ResourceMetrics) error {
+				callNum := calls.Add(1)
+				for _, sm := range rm.ScopeMetrics {
+					for _, m := range sm.Metrics {
+						if s, ok := m.Data.(metricdata.Sum[int64]); ok {
+							for _, dp := range s.DataPoints {
+								if callNum == 1 {
+									exportedInFlight.Add(dp.Value)
+								} else {
+									exportedShutdown.Add(dp.Value)
+								}
+							}
+						}
+					}
+				}
+				if callNum == 1 {
+					close(started)
+					return nil
+				}
+				return nil
+			},
+		}
+		mp := NewMeterProvider(WithReader(NewPeriodicReader(exp)))
+		c, err := mp.Meter("m").Int64Counter("c")
+		assert.NoError(t, err)
+		c.Add(context.Background(), 5)
+		<-started
+		assert.NoError(t, mp.Shutdown(context.Background()))
+
+		// The in-flight export must complete successfully and export the delta measurements,
+		// preventing data loss during shutdown.
+		assert.Equal(t, int64(5), exportedInFlight.Load(), "in-flight export lost data on shutdown")
+	})
+}
+
