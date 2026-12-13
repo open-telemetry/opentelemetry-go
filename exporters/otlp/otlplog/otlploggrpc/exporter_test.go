@@ -19,6 +19,7 @@ import (
 	collogpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	logpb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -209,6 +210,11 @@ func TestExporterShutdownCancelsInFlightExport(t *testing.T) {
 			go func() { exportErr <- e.Export(t.Context(), records) }()
 			<-started
 
+			// Shutdown replaces the client, so save its connection first.
+			c, ok := e.client.(*client)
+			require.True(t, ok)
+			clientConn := c.conn
+
 			// The blocked export holds the client, so Shutdown can only
 			// return by taking the cancellation path.
 			ctx, cancel := context.WithCancel(t.Context())
@@ -235,6 +241,8 @@ func TestExporterShutdownCancelsInFlightExport(t *testing.T) {
 				_, err := collogpb.NewLogsServiceClient(conn).
 					Export(t.Context(), &collogpb.ExportLogsServiceRequest{})
 				assert.NoError(t, err, "injected connection remains usable")
+			} else {
+				assert.Equal(t, connectivity.Shutdown, clientConn.GetState(), "owned connection is closed")
 			}
 		})
 	}
