@@ -53,7 +53,9 @@ func (o detectorsOption) apply(cfg config) config {
 }
 
 // WithFromEnv adds attributes from OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME
-// to the configured resource. See [Environment] for precedence details.
+// to the configured resource. OTEL_SERVICE_NAME takes precedence over a
+// "service.name" attribute set in OTEL_RESOURCE_ATTRIBUTES; see [Environment]
+// for details on the variables.
 func WithFromEnv() Option {
 	return WithDetectors(fromEnv{})
 }
