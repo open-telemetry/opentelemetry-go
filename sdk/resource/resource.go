@@ -56,7 +56,7 @@ var ErrSchemaURLConflict = errors.New("conflicting Schema URL")
 // error is returned from one or more of the Detectors. It may also return a
 // merge-conflict Resource along with an error containing
 // [ErrSchemaURLConflict] if merging Resources from the opts results in a
-// schema URL conflict (see [Resource.Merge] for more information). It is up to
+// schema URL conflict (see [Merge] for more information). It is up to
 // the caller to determine if this returned Resource should be used or not
 // based on these errors.
 func New(ctx context.Context, opts ...Option) (*Resource, error) {
@@ -240,13 +240,15 @@ func Empty() *Resource {
 }
 
 // Default returns an instance of Resource with a default
-// "service.name" and OpenTelemetrySDK attributes.
+// "service.name", attributes read from environment variables (see
+// [Environment]) and OpenTelemetrySDK attributes.
 func Default() *Resource {
 	return DefaultWithContext(context.Background())
 }
 
 // DefaultWithContext returns an instance of Resource with a default
-// "service.name" and OpenTelemetrySDK attributes.
+// "service.name", attributes read from environment variables (see
+// [Environment]) and OpenTelemetrySDK attributes.
 //
 // If the default resource has already been initialized, the provided ctx
 // is ignored and the cached resource is returned.
