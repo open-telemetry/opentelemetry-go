@@ -5,6 +5,7 @@ package prometheus
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -45,6 +46,9 @@ const (
 	// label collision detection uses a linear slice scan before falling back to
 	// a key-to-index map.
 	maxLinearScanAttrs = 64
+
+	// replacementChar replaces invalid UTF-8 in label names and values.
+	replacementChar = "\uFFFD"
 )
 
 var metricsPool = sync.Pool{
@@ -84,6 +88,10 @@ var _ metric.Reader = &Exporter{}
 type keyVals struct {
 	keys []string
 	vals []string
+
+	// repairedKeys reports whether one of keys holds U+FFFD, in which case
+	// repairing a data point attribute key can collide with it.
+	repairedKeys bool
 }
 
 // labelNamer wraps otlptranslator.LabelNamer with an optional per-scrape cache
@@ -102,10 +110,149 @@ func (ln labelNamer) build(key string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	sanitized = validUTF8(sanitized)
 	if ln.cache != nil {
 		ln.cache[key] = sanitized
 	}
 	return sanitized, nil
+}
+
+// validUTF8 returns s with any invalid UTF-8 replaced by U+FFFD.
+//
+// Prometheus label names and values must be valid UTF-8. The client_golang
+// registry rejects a whole collection when one of them is not, so a single
+// invalid string fails every scrape of the process.
+func validUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, replacementChar)
+}
+
+// mergeRepairedDups joins the values of the entries from startIdx onward that
+// share a key with ";", keeping the first position of each key and dropping the
+// duplicates.
+//
+// Replacing invalid UTF-8 can map distinct attribute keys onto a single label
+// name, and duplicate label names invalidate the descriptor. This mirrors how
+// the sanitizing paths merge keys that collide after sanitization: the values
+// stay in the lexicographical order of the original keys.
+func mergeRepairedDups(keys, vals []string, startIdx int) ([]string, []string) {
+	var (
+		dups   map[int][]string
+		keyIdx map[string]int
+	)
+	if len(keys)-startIdx > maxLinearScanAttrs {
+		keyIdx = make(map[string]int, len(keys)-startIdx)
+	}
+	out := startIdx
+	for i := startIdx; i < len(keys); i++ {
+		idx := -1
+		if keyIdx != nil {
+			if j, ok := keyIdx[keys[i]]; ok {
+				idx = j
+			}
+		} else if relIdx := slices.Index(keys[startIdx:out], keys[i]); relIdx >= 0 {
+			idx = startIdx + relIdx
+		}
+		if idx >= 0 {
+			if dups == nil {
+				dups = make(map[int][]string)
+			}
+			if existing, ok := dups[idx]; ok {
+				dups[idx] = append(existing, vals[i])
+			} else {
+				dups[idx] = []string{vals[idx], vals[i]}
+			}
+			continue
+		}
+		if keyIdx != nil {
+			keyIdx[keys[i]] = out
+		}
+		keys[out], vals[out] = keys[i], vals[i]
+		out++
+	}
+	for idx, v := range dups {
+		vals[idx] = strings.Join(v, ";")
+	}
+	return keys[:out], vals[:out]
+}
+
+// seriesDedup drops the data points of one collection whose exported labels
+// collide with a point already exported under the same metric name.
+//
+// Replacing invalid UTF-8 can map distinct attribute sets, scope names or scope
+// attributes onto a single series, and the client_golang registry rejects a
+// whole collection that contains duplicate series. A collision can cross
+// ScopeMetrics, so the state is kept for the whole collection rather than per
+// metric. Only labels holding U+FFFD can take part in a collision, so the
+// tracker stays dormant, and allocates nothing, while no label was repaired.
+type seriesDedup struct {
+	seen map[string]map[string]struct{}
+}
+
+// skip records a data point with these label names and values and returns the
+// error to report when an earlier point of name already exported them.
+func (d *seriesDedup) skip(name string, keys, vals []string) error {
+	if !hasReplacementChar(keys) && !hasReplacementChar(vals) {
+		return nil
+	}
+	id := seriesID(keys, vals)
+	if _, ok := d.seen[name][id]; ok {
+		err := fmt.Errorf("%w: %s", errDuplicateSeries, name)
+		otel.Handle(err)
+		return err
+	}
+	if d.seen == nil {
+		d.seen = make(map[string]map[string]struct{}, 1)
+	}
+	if d.seen[name] == nil {
+		d.seen[name] = make(map[string]struct{}, 2)
+	}
+	d.seen[name][id] = struct{}{}
+	return nil
+}
+
+// seriesID encodes label names and values into a key that is equal exactly for
+// the label sets Prometheus considers the same series.
+//
+// Pairs are ordered by name, because repairing a name can reorder the labels of
+// a data point relative to another point holding the same labels, and each
+// field is length prefixed, because a valid label value may hold any byte
+// including the one that would otherwise separate the fields.
+func seriesID(keys, vals []string) string {
+	order := make([]int, len(keys))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if c := strings.Compare(keys[a], keys[b]); c != 0 {
+			return c
+		}
+		return strings.Compare(vals[a], vals[b])
+	})
+
+	n := 0
+	for i, k := range keys {
+		n += len(k) + len(vals[i]) + 2*binary.MaxVarintLen64
+	}
+	b := make([]byte, 0, n)
+	for _, i := range order {
+		b = binary.AppendUvarint(b, uint64(len(keys[i])))
+		b = append(b, keys[i]...)
+		b = binary.AppendUvarint(b, uint64(len(vals[i])))
+		b = append(b, vals[i]...)
+	}
+	return string(b)
+}
+
+func hasReplacementChar(ss []string) bool {
+	for _, s := range ss {
+		if strings.Contains(s, replacementChar) {
+			return true
+		}
+	}
+	return false
 }
 
 // collector is used to implement prometheus.Collector.
@@ -295,6 +442,10 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 
 	ln := c.newLabelNamer()
 
+	// Shared by every metric of this collection: repairing invalid UTF-8 can
+	// collide series that belong to different ScopeMetrics.
+	var dedup seriesDedup
+
 	for j, scopeMetrics := range metrics.ScopeMetrics {
 		if scopeMetrics.Scope.Name == bridgeScopeName {
 			c.bridgeErrorOnce.Do(func() {
@@ -315,7 +466,12 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 
 		if !c.disableScopeInfo {
 			kv.keys = append(kv.keys, scopeNameLabel, scopeVersionLabel, scopeSchemaLabel)
-			kv.vals = append(kv.vals, scopeMetrics.Scope.Name, scopeMetrics.Scope.Version, scopeMetrics.Scope.SchemaURL)
+			kv.vals = append(
+				kv.vals,
+				validUTF8(scopeMetrics.Scope.Name),
+				validUTF8(scopeMetrics.Scope.Version),
+				validUTF8(scopeMetrics.Scope.SchemaURL),
+			)
 
 			var e error
 			kv, e = appendScopeAttrs(kv, scopeMetrics.Scope.Attributes, ln)
@@ -331,6 +487,15 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 
 		kv.keys = append(kv.keys, c.resourceKeyVals.keys...)
 		kv.vals = append(kv.vals, c.resourceKeyVals.vals...)
+
+		// A repaired scope attribute key can land on the name of another
+		// label appended here, and a repaired data point attribute key can
+		// land on any of them. Only a name holding U+FFFD can collide with a
+		// repaired one.
+		if hasReplacementChar(kv.keys) {
+			kv.repairedKeys = true
+			kv.keys, kv.vals = mergeRepairedDups(kv.keys, kv.vals, 0)
+		}
 
 		for k, m := range scopeMetrics.Metrics {
 			typ := c.metricType(m)
@@ -363,21 +528,21 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 			var n int64
 			switch v := m.Data.(type) {
 			case metricdata.Histogram[int64]:
-				n, e = addHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addHistogramMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Histogram[float64]:
-				n, e = addHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addHistogramMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.ExponentialHistogram[int64]:
-				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.ExponentialHistogram[float64]:
-				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Sum[int64]:
-				n, e = addSumMetric(ch, v, m, name, kv, ln)
+				n, e = addSumMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Sum[float64]:
-				n, e = addSumMetric(ch, v, m, name, kv, ln)
+				n, e = addSumMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Gauge[int64]:
-				n, e = addGaugeMetric(ch, v, m, name, kv, ln)
+				n, e = addGaugeMetric(ch, v, m, name, kv, ln, &dedup)
 			case metricdata.Gauge[float64]:
-				n, e = addGaugeMetric(ch, v, m, name, kv, ln)
+				n, e = addGaugeMetric(ch, v, m, name, kv, ln, &dedup)
 			}
 			success += n
 			if e != nil {
@@ -484,6 +649,7 @@ func addExponentialHistogramMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	dedup *seriesDedup,
 ) (int64, error) {
 	var (
 		err      error
@@ -496,6 +662,10 @@ func addExponentialHistogramMetric[N int64 | float64](
 		if e != nil {
 			reportError(ch, nil, e)
 			err = errors.Join(err, fmt.Errorf("failed to getAttrs for histogram.DataPoints %d: %w", j, e))
+			continue
+		}
+		if e := dedup.skip(name, keys, values); e != nil {
+			err = errors.Join(err, e)
 			continue
 		}
 
@@ -585,6 +755,7 @@ func addHistogramMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	dedup *seriesDedup,
 ) (int64, error) {
 	var (
 		err      error
@@ -597,6 +768,10 @@ func addHistogramMetric[N int64 | float64](
 		if e != nil {
 			reportError(ch, nil, e)
 			err = errors.Join(err, fmt.Errorf("failed to getAttrs for histogram.DataPoints %d: %w", j, e))
+			continue
+		}
+		if e := dedup.skip(name, keys, values); e != nil {
+			err = errors.Join(err, e)
 			continue
 		}
 
@@ -643,6 +818,7 @@ func addSumMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	dedup *seriesDedup,
 ) (int64, error) {
 	var (
 		err     error
@@ -663,6 +839,10 @@ func addSumMetric[N int64 | float64](
 		if e != nil {
 			reportError(ch, nil, e)
 			err = errors.Join(err, fmt.Errorf("failed to getAttrs for sum.DataPoints %d: %w", i, e))
+			continue
+		}
+		if e := dedup.skip(name, keys, values); e != nil {
+			err = errors.Join(err, e)
 			continue
 		}
 
@@ -706,6 +886,7 @@ func addGaugeMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	dedup *seriesDedup,
 ) (int64, error) {
 	var (
 		err      error
@@ -718,6 +899,10 @@ func addGaugeMetric[N int64 | float64](
 		if e != nil {
 			reportError(ch, nil, e)
 			err = errors.Join(err, fmt.Errorf("failed to getAttrs for gauge.DataPoints %d: %w", i, e))
+			continue
+		}
+		if e := dedup.skip(name, keys, values); e != nil {
+			err = errors.Join(err, e)
 			continue
 		}
 
@@ -763,12 +948,18 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 	values := make([]string, 0, n)
 	itr := attrs.Iter()
 
+	var repaired bool
 	if labelNamer.UTF8Allowed {
 		// Do not perform sanitization if prometheus supports UTF-8.
 		for itr.Next() {
 			attr := itr.Attribute()
-			keys = append(keys, string(attr.Key))
-			values = append(values, attr.Value.String())
+			key := string(attr.Key)
+			if !utf8.ValidString(key) {
+				key = strings.ToValidUTF8(key, replacementChar)
+				repaired = true
+			}
+			keys = append(keys, key)
+			values = append(values, validUTF8(attr.Value.String()))
 		}
 	} else {
 		// It sanitizes invalid characters and handles duplicate keys
@@ -787,7 +978,7 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 			if err != nil {
 				return nil, nil, err
 			}
-			val := attr.Value.String()
+			val := validUTF8(attr.Value.String())
 			idx := -1
 			if keyIdx != nil {
 				if i, ok := keyIdx[key]; ok {
@@ -817,8 +1008,15 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 			values[idx] = strings.Join(vals, ";")
 		}
 	}
+	// The appended labels take part in the collision: a repaired key can hold
+	// the name of one of them just as well as the name of another key of this
+	// point.
+	merge := repaired || (kv.repairedKeys && hasReplacementChar(keys))
 	keys = append(keys, kv.keys...)
 	values = append(values, kv.vals...)
+	if merge {
+		keys, values = mergeRepairedDups(keys, values, 0)
+	}
 	return keys, values, nil
 }
 
@@ -829,14 +1027,23 @@ func appendScopeAttrs(kv keyVals, attrs attribute.Set, labelNamer labelNamer) (k
 	itr := attrs.Iter()
 
 	if labelNamer.UTF8Allowed {
+		startIdx := len(kv.keys)
+		var repaired bool
 		for itr.Next() {
 			attr := itr.Attribute()
 			key := string(attr.Key)
+			if !utf8.ValidString(key) {
+				key = strings.ToValidUTF8(key, replacementChar)
+				repaired = true
+			}
 			if isReservedScopeLabel(key) {
 				continue
 			}
 			kv.keys = append(kv.keys, scopeLabelPrefix+key)
-			kv.vals = append(kv.vals, attr.Value.String())
+			kv.vals = append(kv.vals, validUTF8(attr.Value.String()))
+		}
+		if repaired {
+			kv.keys, kv.vals = mergeRepairedDups(kv.keys, kv.vals, startIdx)
 		}
 		return kv, nil
 	}
@@ -859,7 +1066,7 @@ func appendScopeAttrs(kv keyVals, attrs attribute.Set, labelNamer labelNamer) (k
 			continue
 		}
 		scopeKey := scopeLabelPrefix + key
-		val := attr.Value.String()
+		val := validUTF8(attr.Value.String())
 		idx := -1
 		if keyIdx != nil {
 			if i, ok := keyIdx[scopeKey]; ok {
@@ -1098,7 +1305,7 @@ func attributesToLabels(attrs []attribute.KeyValue, labelNamer labelNamer) (prom
 		if err != nil {
 			return nil, err
 		}
-		labels[name] = attr.Value.String()
+		labels[name] = validUTF8(attr.Value.String())
 	}
 	return labels, nil
 }

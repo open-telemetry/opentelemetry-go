@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -169,6 +170,361 @@ func TestSanitizedCollisionKeyOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"otel_scope_C_D"}, kv.keys)
 	require.Equal(t, []string{"M;Z;A"}, kv.vals)
+}
+
+func TestInvalidUTF8Sanitized(t *testing.T) {
+	// A single label name or value that is not valid UTF-8 makes the
+	// client_golang registry reject the whole collection, so every scrape of
+	// the process fails until the series is gone.
+	const invalid = "Mozilla\xff/5.0"
+
+	// handledErrors redirects the global error handler for the rest of the
+	// subtest and reports what it collected.
+	handledErrors := func(t *testing.T) func() error {
+		t.Helper()
+		var handled error
+		original := otel.GetErrorHandler()
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+			handled = errors.Join(handled, err)
+		}))
+		t.Cleanup(func() { otel.SetErrorHandler(original) })
+		return func() error { return handled }
+	}
+
+	t.Run("data_point_attributes", func(t *testing.T) {
+		attrs := attribute.NewSet(attribute.String("user.agent\xff", invalid))
+
+		for _, utf8Allowed := range []bool{true, false} {
+			keys, values, err := getAttrs(attrs, otlptranslator.LabelNamer{UTF8Allowed: utf8Allowed})
+			require.NoError(t, err)
+			require.Len(t, keys, 1)
+			require.True(t, utf8.ValidString(keys[0]), "key %q", keys[0])
+			require.Equal(t, []string{"Mozilla\uFFFD/5.0"}, values)
+		}
+	})
+
+	t.Run("scope_attributes", func(t *testing.T) {
+		attrs := attribute.NewSet(attribute.String("scope.attr\xff", invalid))
+
+		for _, utf8Allowed := range []bool{true, false} {
+			ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{UTF8Allowed: utf8Allowed}}
+			kv, err := appendScopeAttrs(keyVals{}, attrs, ln)
+			require.NoError(t, err)
+			require.Len(t, kv.keys, 1)
+			require.True(t, utf8.ValidString(kv.keys[0]), "key %q", kv.keys[0])
+			require.Equal(t, []string{"Mozilla\uFFFD/5.0"}, kv.vals)
+		}
+	})
+
+	t.Run("colliding_repaired_keys", func(t *testing.T) {
+		// "tag\uFFFD" and "tag\xff" both repair to "tag\uFFFD". Duplicate
+		// label names invalidate the descriptor, so the values have to merge
+		// the same way sanitized collisions do.
+		attrs := attribute.NewSet(
+			attribute.String("tag\uFFFD", "A"),
+			attribute.String("tag\xff", "Z"),
+		)
+
+		keys, values, err := getAttrs(attrs, otlptranslator.LabelNamer{UTF8Allowed: true})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"tag\uFFFD"}, keys)
+		assert.Equal(t, []string{"A;Z"}, values)
+
+		ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{UTF8Allowed: true}}
+		kv, err := appendScopeAttrs(keyVals{
+			keys: []string{scopeNameLabel},
+			vals: []string{"my-scope"},
+		}, attrs, ln)
+		require.NoError(t, err)
+		assert.Equal(t, []string{scopeNameLabel, "otel_scope_tag\uFFFD"}, kv.keys)
+		assert.Equal(t, []string{"my-scope", "A;Z"}, kv.vals)
+	})
+
+	t.Run("colliding_repaired_keys_map_fallback", func(t *testing.T) {
+		kvs := make([]attribute.KeyValue, 0, maxLinearScanAttrs+3)
+		for i := range maxLinearScanAttrs {
+			kvs = append(kvs, attribute.String(fmt.Sprintf("attr_%03d", i), fmt.Sprintf("v%d", i)))
+		}
+		kvs = append(kvs,
+			attribute.String("z\uFFFD", "A"),
+			attribute.String("z\xff", "Z"),
+		)
+
+		keys, values, err := getAttrs(attribute.NewSet(kvs...), otlptranslator.LabelNamer{UTF8Allowed: true})
+		require.NoError(t, err)
+		require.Len(t, keys, maxLinearScanAttrs+1)
+		assert.Equal(t, "z\uFFFD", keys[len(keys)-1])
+		assert.Equal(t, "A;Z", values[len(values)-1])
+	})
+
+	t.Run("colliding_repaired_series", func(t *testing.T) {
+		// Two distinct data points whose attribute values differ only in
+		// their invalid bytes export the same series once repaired. The
+		// registry rejects a collection holding duplicate series, so the
+		// later point is dropped and reported instead.
+		ctx := t.Context()
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo(), WithoutScopeInfo())
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		counter, err := provider.Meter("scope").Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("user_agent", "Mozilla\xfe/5.0")))
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("user_agent", "Mozilla\xff/5.0")))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+		require.Len(t, got[0].Metric[0].Label, 1)
+		assert.Equal(t, "user_agent", got[0].Metric[0].Label[0].GetName())
+		assert.Equal(t, "Mozilla\uFFFD/5.0", got[0].Metric[0].Label[0].GetValue())
+		assert.ErrorIs(t, handled(), errDuplicateSeries)
+	})
+
+	t.Run("colliding_repaired_series_reordered_labels", func(t *testing.T) {
+		// Repairing a label name can move it relative to the other labels of
+		// the point, so two points can carry the same labels in opposite slice
+		// orders. The registry sorts label pairs before hashing them, so those
+		// are still duplicate series.
+		//
+		// "tag\xff" sorts after "tag\U0001F600" while the "tag\uFFFD" it
+		// repairs to sorts before it.
+		ctx := t.Context()
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithoutScopeInfo(),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+		)
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		counter, err := provider.Meter("scope").Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("tag\xff", "x"),
+			attribute.String("tag\U0001F600", "y"),
+		))
+		counter.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("tag\uFFFD", "x"),
+			attribute.String("tag\U0001F600", "y"),
+		))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+		assert.ErrorIs(t, handled(), errDuplicateSeries)
+	})
+
+	t.Run("colliding_repaired_scopes", func(t *testing.T) {
+		// Repairing scope metadata can collapse two ScopeMetrics onto one
+		// series of the same metric, so the collision has to be tracked for
+		// the whole collection rather than per metric.
+		ctx := t.Context()
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo())
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		for _, scope := range []string{"scope\xfe", "scope\xff"} {
+			counter, cErr := provider.Meter(scope).Int64Counter("requests")
+			require.NoError(t, cErr)
+			counter.Add(ctx, 1)
+		}
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+
+		labels := map[string]string{}
+		for _, label := range got[0].Metric[0].Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		assert.Equal(t, map[string]string{
+			"otel_scope_name":       "scope\uFFFD",
+			"otel_scope_schema_url": "",
+			"otel_scope_version":    "",
+		}, labels)
+		assert.ErrorIs(t, handled(), errDuplicateSeries)
+	})
+
+	t.Run("distinct_series_with_nul_in_label_values", func(t *testing.T) {
+		// A valid label value may hold any byte, NUL included, so the series
+		// identity cannot delimit its fields with one. These two points
+		// describe different series and both have to be exported.
+		ctx := t.Context()
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo(), WithoutScopeInfo())
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		counter, err := provider.Meter("scope").Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("a", "\uFFFD\x00b\x00x"),
+			attribute.String("b", "y"),
+		))
+		counter.Add(ctx, 1, otelmetric.WithAttributes(
+			attribute.String("a", "\uFFFD"),
+			attribute.String("b", "x\x00b\x00y"),
+		))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Len(t, got[0].Metric, 2)
+		assert.NoError(t, handled())
+	})
+
+	t.Run("colliding_repaired_names_with_scope_labels", func(t *testing.T) {
+		// A repaired data point attribute key can collide with a label the
+		// exporter appends for the scope, not only with another key of the
+		// same point, and duplicate label names invalidate the descriptor.
+		ctx := t.Context()
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+		)
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		meter := provider.Meter("scope", otelmetric.WithInstrumentationAttributes(
+			attribute.String("tag\uFFFD", "scope"),
+		))
+		counter, err := meter.Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("otel_scope_tag\xff", "point")))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+
+		labels := map[string]string{}
+		for _, label := range got[0].Metric[0].Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		assert.Equal(t, map[string]string{
+			"otel_scope_name":       "scope",
+			"otel_scope_schema_url": "",
+			"otel_scope_version":    "",
+			"otel_scope_tag\uFFFD":  "point;scope",
+		}, labels)
+	})
+
+	t.Run("colliding_repaired_names_with_resource_labels", func(t *testing.T) {
+		// The appended labels can also collide with each other, once a
+		// repaired scope attribute key matches a resource label name.
+		ctx := t.Context()
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+			WithResourceAsConstantLabels(attribute.NewAllowKeysFilter("otel_scope_tag\uFFFD")),
+		)
+		require.NoError(t, err)
+
+		res, err := resource.New(ctx, resource.WithAttributes(
+			attribute.String("otel_scope_tag\uFFFD", "res"),
+		))
+		require.NoError(t, err)
+		provider := metric.NewMeterProvider(metric.WithReader(exporter), metric.WithResource(res))
+		meter := provider.Meter("scope", otelmetric.WithInstrumentationAttributes(
+			attribute.String("tag\xff", "scope"),
+		))
+		counter, err := meter.Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1)
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+
+		labels := map[string]string{}
+		for _, label := range got[0].Metric[0].Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		assert.Equal(t, map[string]string{
+			"otel_scope_name":       "scope",
+			"otel_scope_schema_url": "",
+			"otel_scope_version":    "",
+			"otel_scope_tag\uFFFD":  "scope;res",
+		}, labels)
+	})
+
+	t.Run("exemplar_labels", func(t *testing.T) {
+		labels, err := attributesToLabels([]attribute.KeyValue{
+			attribute.String("user.agent", invalid),
+		}, labelNamer{})
+		require.NoError(t, err)
+		require.Equal(t, prometheus.Labels{"user_agent": "Mozilla\uFFFD/5.0"}, labels)
+	})
+
+	t.Run("scrape_succeeds", func(t *testing.T) {
+		ctx := t.Context()
+		registry := prometheus.NewRegistry()
+		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo())
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		meter := provider.Meter("scope\xff", otelmetric.WithInstrumentationVersion("v1\xff"))
+		counter, err := meter.Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("user_agent", invalid)))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+
+		labels := map[string]string{}
+		for _, label := range got[0].Metric[0].Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		assert.Equal(t, map[string]string{
+			"otel_scope_name":       "scope\uFFFD",
+			"otel_scope_schema_url": "",
+			"otel_scope_version":    "v1\uFFFD",
+			"user_agent":            "Mozilla\uFFFD/5.0",
+		}, labels)
+	})
 }
 
 func TestAttributesToLabels(t *testing.T) {
@@ -2185,6 +2541,7 @@ func TestExponentialHistogramScaleValidation(t *testing.T) {
 			"test_histogram",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		assert.Zero(t, n)
 		require.ErrorIs(t, err, errEHScaleBelowMin)
@@ -2428,6 +2785,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_high_scale_histogram",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
@@ -2492,6 +2850,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_very_high_scale_histogram",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
@@ -2556,6 +2915,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_histogram_with_negative_buckets",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
@@ -2614,6 +2974,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_int64_exponential_histogram",
 			keyVals{},
 			labelNamer{},
+			&seriesDedup{},
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
