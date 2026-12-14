@@ -217,7 +217,7 @@ func TestBoundLimitedSyncMapPin(t *testing.T) {
 
 	t.Run("CycleWraparoundAndStaleClear", func(t *testing.T) {
 		m := newMap(3)
-		m.cycle.Store(boundEntryCycleMask) // 31-bit boundary right before wrap to 0
+		m.cycle.Store(boundEntryCycleMask) // 30-bit boundary right before wrap to 0
 
 		attr1 := attribute.NewSet(attribute.String("k", "1"))
 		attr2 := attribute.NewSet(attribute.String("k", "2"))
@@ -229,7 +229,7 @@ func TestBoundLimitedSyncMapPin(t *testing.T) {
 		assert.Equal(t, boundEntryCycleMask, e1.state.Load())
 		assert.Equal(t, 1, m.Len())
 
-		// Advance past 31-bit cycle mask (wraps currentCycle to 0) and release active slot.
+		// Advance past 30-bit cycle mask (wraps currentCycle to 0) and release active slot.
 		prev := m.advanceCycle()
 		assert.Equal(t, boundEntryCycleMask, prev)
 		assert.Equal(t, uint32(0), m.currentCycle())

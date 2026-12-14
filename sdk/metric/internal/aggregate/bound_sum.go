@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	boundEntryBoundMask uint32 = 1 << 31
-	boundEntryCycleMask uint32 = boundEntryBoundMask - 1
+	boundEntryBoundMask   uint32 = 1 << 31
+	boundEntryPendingMask uint32 = 1 << 30
+	boundEntryCycleMask   uint32 = boundEntryPendingMask - 1
 )
 
 // boundEntry holds a series value stored in [boundLimitedSyncMap] and tracks
@@ -26,9 +27,11 @@ const (
 type boundEntry[V any] struct {
 	val      V
 	measured atomic.Bool
-	// state packs the bound bit (boundEntryBoundMask) and, for unbound entries,
-	// the 31-bit cycle counter in which the entry was last active. Keeping
-	// both in one uint32 avoids growing boundEntry past 8 bytes of metadata.
+	// state packs boundEntryBoundMask, boundEntryPendingMask (set when a new
+	// non-overflow entry is pinned into a draining cold buffer so in-flight
+	// Measure calls still enforce the draining cycle's AggregationLimit), and,
+	// for unbound entries, the 30-bit cycle counter in which the entry was last
+	// active. Packing into one uint32 keeps boundEntry metadata at 8 bytes.
 	state atomic.Uint32
 }
 
@@ -36,13 +39,21 @@ func (e *boundEntry[V]) isBound() bool {
 	return e.state.Load()&boundEntryBoundMask != 0
 }
 
+func (e *boundEntry[V]) isPendingBound() bool {
+	return e.state.Load()&boundEntryPendingMask != 0
+}
+
 func (e *boundEntry[V]) isActive(currentCycle uint32) bool {
 	s := e.state.Load()
-	return s&boundEntryBoundMask != 0 || s == currentCycle
+	return s == boundEntryBoundMask || s == currentCycle
 }
 
 func (e *boundEntry[V]) setBound() {
 	e.state.Store(boundEntryBoundMask)
+}
+
+func (e *boundEntry[V]) setPendingBound() {
+	e.state.Store(boundEntryBoundMask | boundEntryPendingMask)
 }
 
 func (e *boundEntry[V]) setCycle(cycle uint32) {
@@ -55,6 +66,7 @@ func (e *boundEntry[V]) setCycle(cycle uint32) {
 type boundLimitedSyncMap[V any] struct {
 	limitedSyncMap[*boundEntry[V]]
 	cycle            atomic.Uint32
+	draining         atomic.Bool
 	boundOverflow    bool
 	hasOverflowEntry bool
 }
@@ -123,8 +135,13 @@ func (m *boundLimitedSyncMap[V]) LoadOrStoreAttr(
 				m.overflow.Store(true)
 				return e
 			}
-			// Reuse stale unbound overflow entry from the previous cycle.
-			e.setCycle(currentCycle)
+			// Reuse stale unbound overflow entry, or activate a literal
+			// overflowSet entry pinned while this buffer was draining.
+			if e.isPendingBound() {
+				e.setBound()
+			} else {
+				e.setCycle(currentCycle)
+			}
 			m.len++
 			m.hasOverflowEntry = true
 			m.overflow.Store(true)
@@ -141,9 +158,14 @@ func (m *boundLimitedSyncMap[V]) LoadOrStoreAttr(
 	}
 
 	if loaded {
-		// Reuse stale unbound concrete entry from the previous cycle.
+		// Reuse stale unbound concrete entry, or activate a concrete entry
+		// pinned while this buffer was draining (slot is available).
 		e := actual.(*boundEntry[V])
-		e.setCycle(currentCycle)
+		if e.isPendingBound() {
+			e.setBound()
+		} else {
+			e.setCycle(currentCycle)
+		}
 		m.len++
 		return e
 	}
@@ -281,6 +303,11 @@ func (m *boundLimitedSyncMap[V]) Clear() {
 	currentCycle := m.currentCycle()
 	m.Range(func(key, value any) bool {
 		e := value.(*boundEntry[V])
+		if e.isPendingBound() {
+			e.setBound()
+			m.len++
+			return true
+		}
 		if e.isBound() {
 			if e.measured.Load() {
 				e.measured.Store(false)
@@ -303,6 +330,13 @@ type boundHotColdMap[V any] struct {
 	hotColdWaitGroup
 	pinMux        sync.Mutex
 	hotColdValMap [2]boundLimitedSyncMap[V]
+	// promoteActiveCold lets pin() promote an active uncollected unbound entry
+	// in the cold buffer in-place rather than overwriting it when pin() runs
+	// concurrently with swapHotAndWait(). Callers enabling this must collect
+	// cold entries under cold.lenMux by resetting promoted entries' val and
+	// measured flags, activating any pending-bound entries, and advancing
+	// cold.cycle (instead of calling Clear, which does not reset val).
+	promoteActiveCold bool
 }
 
 func (m *boundHotColdMap[V]) init(limit int) {
@@ -351,6 +385,9 @@ func (m *boundHotColdMap[V]) pin(
 			coldWasActive = true
 		} else if e.state.Load() == cold.currentCycle() {
 			coldWasActive = true
+			if m.promoteActiveCold {
+				eColdExisting = e
+			}
 		}
 	}
 
@@ -364,9 +401,15 @@ func (m *boundHotColdMap[V]) pin(
 		initValue(&eHot.val, planHot.attrs)
 	}
 	eCold := eColdExisting
+	coldPending := false
 	if eCold == nil {
 		eCold = &boundEntry[V]{}
-		eCold.setBound()
+		if !planHot.overflow && cold.draining.Load() {
+			eCold.setPendingBound()
+			coldPending = true
+		} else {
+			eCold.setBound()
+		}
 		initValue(&eCold.val, planHot.attrs)
 	}
 
@@ -374,9 +417,11 @@ func (m *boundHotColdMap[V]) pin(
 	hot.commitPinLocked(planHot, eHot)
 	if eColdExisting == nil {
 		cold.Store(planHot.d, eCold)
-		if !coldWasActive {
+		if !coldWasActive && !coldPending {
 			cold.len++
 		}
+	} else if !eColdExisting.isBound() {
+		eColdExisting.setBound()
 	}
 	if planHot.overflow {
 		cold.boundOverflow = true

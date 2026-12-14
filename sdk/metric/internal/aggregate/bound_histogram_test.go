@@ -6,6 +6,7 @@ package aggregate
 import (
 	"context"
 	"math"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -1293,12 +1294,12 @@ func testBoundCumulativeHistogramDefersStartTimeAfterCollect[N int64 | float64](
 	assert.Equal(t, N(5), h.DataPoints[0].Sum)
 }
 
-func TestBoundDeltaHistogramCutoffSampledAfterPinMux(t *testing.T) {
-	t.Run("Int64", testBoundDeltaHistogramCutoffSampledAfterPinMux[int64])
-	t.Run("Float64", testBoundDeltaHistogramCutoffSampledAfterPinMux[float64])
+func TestBoundDeltaHistogramCutoffWithOverlappingBind(t *testing.T) {
+	t.Run("Int64", testBoundDeltaHistogramCutoffWithOverlappingBind[int64])
+	t.Run("Float64", testBoundDeltaHistogramCutoffWithOverlappingBind[float64])
 }
 
-func testBoundDeltaHistogramCutoffSampledAfterPinMux[N int64 | float64](t *testing.T) {
+func testBoundDeltaHistogramCutoffWithOverlappingBind[N int64 | float64](t *testing.T) {
 	origNow := now
 	t.Cleanup(func() { now = origNow })
 
@@ -1312,52 +1313,56 @@ func testBoundDeltaHistogramCutoffSampledAfterPinMux[N int64 | float64](t *testi
 	releaseBind := make(chan struct{})
 	var bindEnteredOnce sync.Once
 
-	agg := Builder[N]{
-		Temporality: metricdata.DeltaTemporality,
-		Filter:      attrFltr,
-		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[N] {
-			if blockBind.Load() {
-				bindEnteredOnce.Do(func() {
-					close(bindInFactory)
-					<-releaseBind
-				})
-			}
-			return &clockFilteredReservoir[N]{
-				filter:    exemplar.AlwaysOnFilter,
-				reservoir: exemplar.NewFixedSizeReservoir(1),
-			}
-		},
-	}.BoundExplicitBucketHistogram(bounds, false, false)
+	dh := newBoundDeltaHistogram[N](bounds, false, false, 0, func(attribute.Set) FilteredExemplarReservoir[N] {
+		if blockBind.Load() {
+			bindEnteredOnce.Do(func() {
+				close(bindInFactory)
+				<-releaseBind
+			})
+		}
+		return &clockFilteredReservoir[N]{
+			filter:    exemplar.AlwaysOnFilter,
+			reservoir: exemplar.NewFixedSizeReservoir(1),
+		}
+	})
+	b := Builder[N]{Filter: attrFltr}
+	bind := b.bind(dh.bind)
 
 	// Tick 0 was consumed during construction; bind alice before blocking Bind(bob).
-	bmAlice := agg.Bind(alice)
+	bmAlice := bind(alice)
 
-	// Hold pinMux inside Bind(bob)'s ReservoirFunc so a concurrent collection
-	// must wait for pinMux before sampling the cutoff timestamp and swapping.
+	// Block Bind(bob) inside its ReservoirFunc (holding buffer 0's wait group)
+	// while a concurrent collection overlaps it. Collection samples t (tick 1)
+	// and flips hot to buffer 1 right away while waiting for Bind(bob), so
+	// measurements recorded after t land in buffer 1 (next cycle) rather than
+	// the old buffer ending at tick 1.
 	blockBind.Store(true)
 	bindDone := make(chan struct{})
 	go func() {
 		defer close(bindDone)
-		_ = agg.Bind(bob)
+		_ = bind(bob)
 	}()
 	<-bindInFactory
 
-	collectStarted := make(chan struct{})
 	collectDone := make(chan struct{})
 	var dest metricdata.Aggregation
 	var collected int
 	go func() {
 		defer close(collectDone)
-		close(collectStarted)
-		collected = agg.ComputeAggregation(&dest)
+		collected = dh.collect(&dest)
 	}()
-	<-collectStarted
 
-	// Give the collector goroutine a brief window to reach pinMux.Lock() while
-	// Bind(bob) still holds pinMux, then record on alice into the old hot buffer.
-	// If collect sampled now() before pinMux.Lock(), ticks would already be 2 and
-	// alice's exemplar (at tick 2) would be newer than the exported dp.Time (tick 1).
-	time.Sleep(10 * time.Millisecond)
+	// Wait deterministically until collect has sampled t and swapped hot to buffer 1.
+	deadline := time.Now().Add(5 * time.Second)
+	for dh.vals.startedCountAndHotIdx.Load()>>63 == 0 {
+		if time.Now().After(deadline) {
+			close(releaseBind)
+			t.Fatal("timed out waiting for collect to swap hot buffer")
+		}
+		runtime.Gosched()
+	}
+
+	// Record on alice while Bind(bob) is still blocked in its reservoir factory.
 	bmAlice(t.Context(), 7)
 	close(releaseBind)
 
@@ -1372,7 +1377,11 @@ func testBoundDeltaHistogramCutoffSampledAfterPinMux[N int64 | float64](t *testi
 		t.Fatal("ComputeAggregation timed out")
 	}
 
-	require.Equal(t, 1, collected)
+	// Cycle 1 [tick 0, tick 1] must not contain tick 2's measurement.
+	require.Equal(t, 0, collected)
+
+	// Cycle 2 [tick 1, tick 3] exports alice with exemplar at tick 2 <= Time (tick 3).
+	require.Equal(t, 1, dh.collect(&dest))
 	h, ok := dest.(metricdata.Histogram[N])
 	require.True(t, ok)
 	require.Len(t, h.DataPoints, 1)
@@ -1382,24 +1391,23 @@ func testBoundDeltaHistogramCutoffSampledAfterPinMux[N int64 | float64](t *testi
 	assert.Equal(t, uint64(1), dp.Count)
 	assert.Equal(t, N(7), dp.Sum)
 	require.Len(t, dp.Exemplars, 1)
-	assert.Equal(t, y2kPlus(0), dp.StartTime)
-	assert.Equal(t, y2kPlus(1), dp.Exemplars[0].Time)
-	assert.Equal(t, y2kPlus(2), dp.Time)
-	assert.False(
-		t,
-		dp.Exemplars[0].Time.After(dp.Time),
-		"exemplar timestamp %v must not be after datapoint Time %v",
-		dp.Exemplars[0].Time,
-		dp.Time,
-	)
+	assert.Equal(t, y2kPlus(1), dp.StartTime)
+	assert.Equal(t, y2kPlus(2), dp.Exemplars[0].Time)
+	assert.Equal(t, y2kPlus(3), dp.Time)
+	assert.False(t, dp.Exemplars[0].Time.Before(dp.StartTime))
+	assert.False(t, dp.Exemplars[0].Time.After(dp.Time))
 }
 
 type hookReservoir[N int64 | float64] struct {
 	base      FilteredExemplarReservoir[N]
+	onOffer   func()
 	onCollect func()
 }
 
 func (r *hookReservoir[N]) Offer(ctx context.Context, val N, lazy lazyFilteredAttributes) {
+	if r.onOffer != nil {
+		r.onOffer()
+	}
 	r.base.Offer(ctx, val, lazy)
 }
 
@@ -1408,6 +1416,399 @@ func (r *hookReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
 		r.onCollect()
 	}
 	r.base.Collect(dest)
+}
+
+func TestBoundDeltaHistogramOfferCallbackCallsBindDuringCollect(t *testing.T) {
+	fltrCarol := attribute.NewSet(userCarol)
+
+	t.Run("BoundOfferCallsBindDuringSwapWait", func(t *testing.T) {
+		ctx := t.Context()
+		offerEntered := make(chan struct{})
+		releaseOffer := make(chan struct{})
+		var offerTriggered atomic.Bool
+		var bind Builder[int64]
+		var bindFn Binder[int64]
+
+		dh := newBoundDeltaHistogram[int64](
+			bounds,
+			false,
+			false,
+			0,
+			func(attribute.Set) FilteredExemplarReservoir[int64] {
+				return &hookReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onOffer: func() {
+						if offerTriggered.CompareAndSwap(false, true) {
+							close(offerEntered)
+							<-releaseOffer
+							_ = bindFn(alice)
+							bmCarol := bindFn(carol)
+							bmCarol(ctx, 11)
+						}
+					},
+				}
+			},
+		)
+		bind = Builder[int64]{Filter: attrFltr}
+		bindFn = bind.bind(dh.bind)
+
+		bmAlice := bindFn(alice)
+
+		recordDone := make(chan struct{})
+		go func() {
+			defer close(recordDone)
+			bmAlice(ctx, 2)
+		}()
+		<-offerEntered
+
+		collectDone := make(chan int, 1)
+		var dest metricdata.Aggregation
+		go func() {
+			collectDone <- dh.collect(&dest)
+		}()
+
+		// Wait deterministically until collect is inside swapHotAndWait (hot flipped to 1).
+		deadline := time.Now().Add(5 * time.Second)
+		for dh.vals.startedCountAndHotIdx.Load()>>63 == 0 {
+			if time.Now().After(deadline) {
+				close(releaseOffer)
+				t.Fatal("timed out waiting for collect to enter swapHotAndWait")
+			}
+			runtime.Gosched()
+		}
+		close(releaseOffer)
+
+		select {
+		case <-recordDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("BoundMeasure deadlocked calling Bind from Offer during collect")
+		}
+		select {
+		case n := <-collectDone:
+			require.Equal(t, 1, n)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ComputeAggregation deadlocked waiting on Offer that called Bind")
+		}
+
+		h := dest.(metricdata.Histogram[int64])
+		require.Len(t, h.DataPoints, 1)
+		assert.Equal(t, fltrAlice, h.DataPoints[0].Attributes)
+		assert.Equal(t, int64(2), h.DataPoints[0].Sum)
+		require.Len(t, h.DataPoints[0].Exemplars, 1)
+
+		// Carol bound and recorded from inside Offer must appear on the next cycle.
+		require.Equal(t, 1, dh.collect(&dest))
+		h = dest.(metricdata.Histogram[int64])
+		require.Len(t, h.DataPoints, 1)
+		assert.Equal(t, fltrCarol, h.DataPoints[0].Attributes)
+		assert.Equal(t, int64(11), h.DataPoints[0].Sum)
+	})
+
+	t.Run("UnboundOfferCallsBindSameSeriesDuringSwapWaitPreservesDataAndLimit", func(t *testing.T) {
+		ctx := t.Context()
+		offerEntered := make(chan struct{})
+		releaseOffer := make(chan struct{})
+		var offerTriggered atomic.Bool
+		var bindFn Binder[int64]
+		var bmBob BoundMeasure[int64]
+
+		dh := newBoundDeltaHistogram[int64](
+			bounds,
+			false,
+			false,
+			3,
+			func(attribute.Set) FilteredExemplarReservoir[int64] {
+				return &hookReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onOffer: func() {
+						if offerTriggered.CompareAndSwap(false, true) {
+							close(offerEntered)
+							<-releaseOffer
+							bmBob = bindFn(bob)
+							bmBob(ctx, 9)
+						}
+					},
+				}
+			},
+		)
+		b := Builder[int64]{Filter: attrFltr}
+		measureFn := b.filter(dh.measure)
+		bindFn = b.bind(dh.bind)
+
+		recordDone := make(chan struct{})
+		go func() {
+			defer close(recordDone)
+			measureFn(ctx, 5, bob)
+		}()
+		<-offerEntered
+
+		collectDone := make(chan int, 1)
+		var dest metricdata.Aggregation
+		go func() {
+			collectDone <- dh.collect(&dest)
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for dh.vals.startedCountAndHotIdx.Load()>>63 == 0 {
+			if time.Now().After(deadline) {
+				close(releaseOffer)
+				t.Fatal("timed out waiting for collect to enter swapHotAndWait")
+			}
+			runtime.Gosched()
+		}
+		close(releaseOffer)
+
+		select {
+		case <-recordDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Measure deadlocked calling Bind from Offer during collect")
+		}
+		select {
+		case n := <-collectDone:
+			require.Equal(t, 1, n)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ComputeAggregation deadlocked waiting on Measure Offer that called Bind")
+		}
+
+		// Cycle 1 must preserve bob's unbound measurement (5) when Bind(bob) promotes
+		// bob's active cold entry in-place rather than overwriting it.
+		h := dest.(metricdata.Histogram[int64])
+		require.Len(t, h.DataPoints, 1)
+		assert.Equal(t, fltrBob, h.DataPoints[0].Attributes)
+		assert.Equal(t, int64(5), h.DataPoints[0].Sum)
+		require.Len(t, h.DataPoints[0].Exemplars, 1)
+
+		// Cycle 2 emits the recording (9) made on bmBob into the new hot buffer.
+		require.Equal(t, 1, dh.collect(&dest))
+		h = dest.(metricdata.Histogram[int64])
+		require.Len(t, h.DataPoints, 1)
+		assert.Equal(t, fltrBob, h.DataPoints[0].Attributes)
+		assert.Equal(t, int64(9), h.DataPoints[0].Sum)
+
+		// Cycle 3 (back on buf0) verifies promoted bob still holds 1 concrete slot
+		// and AggregationLimit (3) is enforced.
+		bmBob(ctx, 1)
+		measureFn(ctx, 2, alice)
+		measureFn(ctx, 3, carol)
+		measureFn(ctx, 4, dave)
+		require.Equal(t, 3, dh.collect(&dest))
+		h = dest.(metricdata.Histogram[int64])
+		byAttr := make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+		for _, dp := range h.DataPoints {
+			byAttr[dp.Attributes] = dp
+		}
+		assert.Equal(t, int64(1), byAttr[fltrBob].Sum)
+		assert.Equal(t, int64(2), byAttr[fltrAlice].Sum)
+		assert.Equal(t, int64(7), byAttr[overflowSet].Sum)
+	})
+
+	t.Run("BindDuringDrainDoesNotExceedAggregationLimit", func(t *testing.T) {
+		ctx := t.Context()
+		offerEntered := make(chan struct{})
+		releaseOffer := make(chan struct{})
+		var offerTriggered atomic.Bool
+
+		dh := newBoundDeltaHistogram[int64](
+			bounds,
+			false,
+			false,
+			2, // 1 concrete + 1 overflow
+			func(attribute.Set) FilteredExemplarReservoir[int64] {
+				return &hookReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onOffer: func() {
+						if offerTriggered.CompareAndSwap(false, true) {
+							close(offerEntered)
+							<-releaseOffer
+						}
+					},
+				}
+			},
+		)
+		b := Builder[int64]{Filter: attrFltr}
+		measureFn := b.filter(dh.measure)
+		bindFn := b.bind(dh.bind)
+
+		// G1 stores concrete alice in buf[0] and pauses in Offer holding start(0).
+		g1Done := make(chan struct{})
+		go func() {
+			defer close(g1Done)
+			measureFn(ctx, 1, alice)
+		}()
+		<-offerEntered
+
+		// G2 overflows buf[0] into overflowSet (buf[0] is now at limit: alice + overflow).
+		measureFn(ctx, 2, bob)
+
+		// G3 acquires start(0) on buf[0] BEFORE swapHotAndWait, paused before LoadOrStoreAttr(carol).
+		g3HotIdx := dh.vals.start()
+
+		// G4 starts collect: marks buf[0] draining, flips hot 0 -> 1, waits for G1 & G3.
+		collectDone := make(chan int, 1)
+		var dest metricdata.Aggregation
+		go func() {
+			collectDone <- dh.collect(&dest)
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for dh.vals.startedCountAndHotIdx.Load()>>63 == 0 {
+			if time.Now().After(deadline) {
+				close(releaseOffer)
+				dh.vals.done(g3HotIdx)
+				t.Fatal("timed out waiting for collect to flip hot buffer")
+			}
+			runtime.Gosched()
+		}
+
+		// G5 binds carol while buf[0] is draining: buf[1] is empty so carol gets a
+		// concrete slot in buf[1] and a pending-bound entry in draining buf[0].
+		bmCarol := bindFn(carol)
+
+		// G3 resumes on draining buf[0]: must NOT match pending-bound carol and
+		// bypass AggregationLimit (2); carol must route to overflowSet.
+		eCarolDrain := dh.vals.hot(g3HotIdx).LoadOrStoreAttr(
+			newLazyFilteredAttributes(carol, attrFltr),
+			dh.initValue,
+		)
+		dh.recordCounters(&eCarolDrain.val.histogramPointCounters, 1, 5)
+		eCarolDrain.measured.Store(true)
+		dh.vals.done(g3HotIdx)
+		close(releaseOffer)
+
+		<-g1Done
+		select {
+		case n := <-collectDone:
+			require.Equal(t, 2, n, "draining cycle must not exceed AggregationLimit")
+		case <-time.After(5 * time.Second):
+			t.Fatal("ComputeAggregation timed out")
+		}
+
+		h := dest.(metricdata.Histogram[int64])
+		require.Len(t, h.DataPoints, 2)
+		byAttr := make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+		for _, dp := range h.DataPoints {
+			byAttr[dp.Attributes] = dp
+		}
+		assert.Equal(t, int64(1), byAttr[fltrAlice].Sum)
+		assert.Equal(t, int64(7), byAttr[overflowSet].Sum)
+
+		// Cycle 2 (buf[1]): bmCarol holds the 1 concrete slot; unbound dave overflows.
+		bmCarol(ctx, 10)
+		measureFn(ctx, 20, dave)
+		require.Equal(t, 2, dh.collect(&dest))
+		h = dest.(metricdata.Histogram[int64])
+		byAttr = make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+		for _, dp := range h.DataPoints {
+			byAttr[dp.Attributes] = dp
+		}
+		assert.Equal(t, int64(10), byAttr[fltrCarol].Sum)
+		assert.Equal(t, int64(20), byAttr[overflowSet].Sum)
+
+		// Cycle 3 (back on buf[0]): pending-bound carol was activated by snapshotCold,
+		// so bmCarol holds the 1 concrete slot and unbound dave overflows.
+		bmCarol(ctx, 30)
+		measureFn(ctx, 40, dave)
+		require.Equal(t, 2, dh.collect(&dest))
+		h = dest.(metricdata.Histogram[int64])
+		byAttr = make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+		for _, dp := range h.DataPoints {
+			byAttr[dp.Attributes] = dp
+		}
+		assert.Equal(t, int64(30), byAttr[fltrCarol].Sum)
+		assert.Equal(t, int64(40), byAttr[overflowSet].Sum)
+	})
+
+	t.Run("HotReservoirPanicDuringSwapWaitDoesNotPromoteCold", func(t *testing.T) {
+		ctx := t.Context()
+		offerEntered := make(chan struct{})
+		releaseOffer := make(chan struct{})
+		var offerTriggered atomic.Bool
+		var panicHotBind atomic.Bool
+		var bindFn Binder[int64]
+
+		dh := newBoundDeltaHistogram[int64](
+			bounds,
+			false,
+			false,
+			3, // 2 concrete + 1 overflow
+			func(attribute.Set) FilteredExemplarReservoir[int64] {
+				if panicHotBind.Load() {
+					panic("hot bind reservoir panic")
+				}
+				return &hookReservoir[int64]{
+					base: NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					),
+					onOffer: func() {
+						if offerTriggered.CompareAndSwap(false, true) {
+							close(offerEntered)
+							<-releaseOffer
+							panicHotBind.Store(true)
+							assert.PanicsWithValue(t, "hot bind reservoir panic", func() {
+								_ = bindFn(bob)
+							})
+							panicHotBind.Store(false)
+						}
+					},
+				}
+			},
+		)
+		b := Builder[int64]{Filter: attrFltr}
+		measureFn := b.filter(dh.measure)
+		bindFn = b.bind(dh.bind)
+
+		recordDone := make(chan struct{})
+		go func() {
+			defer close(recordDone)
+			measureFn(ctx, 5, bob)
+		}()
+		<-offerEntered
+
+		collectDone := make(chan int, 1)
+		var dest metricdata.Aggregation
+		go func() {
+			collectDone <- dh.collect(&dest)
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for dh.vals.startedCountAndHotIdx.Load()>>63 == 0 {
+			if time.Now().After(deadline) {
+				close(releaseOffer)
+				t.Fatal("timed out waiting for collect to flip hot buffer")
+			}
+			runtime.Gosched()
+		}
+		close(releaseOffer)
+
+		<-recordDone
+		require.Equal(t, 1, <-collectDone)
+		h := dest.(metricdata.Histogram[int64])
+		require.Len(t, h.DataPoints, 1)
+		assert.Equal(t, fltrBob, h.DataPoints[0].Attributes)
+		assert.Equal(t, int64(5), h.DataPoints[0].Sum)
+
+		// Swap back to buf[0]: bob must NOT have been promoted on the panicked Bind,
+		// so both concrete slots remain free for alice and carol.
+		require.Equal(t, 0, dh.collect(&dest))
+		bmAlice := bindFn(alice)
+		bmCarol := bindFn(carol)
+		bmAlice(ctx, 1)
+		bmCarol(ctx, 2)
+		require.Equal(t, 2, dh.collect(&dest))
+		h = dest.(metricdata.Histogram[int64])
+		attrs := []attribute.Set{h.DataPoints[0].Attributes, h.DataPoints[1].Attributes}
+		assert.ElementsMatch(t, []attribute.Set{fltrAlice, fltrCarol}, attrs)
+	})
 }
 
 func TestBoundDeltaHistogramReservoirCollectCallsBind(t *testing.T) {

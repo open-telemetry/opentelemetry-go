@@ -68,6 +68,7 @@ func newBoundDeltaHistogram[N int64 | float64](
 		newRes:   r,
 	}
 	h.vals.init(limit)
+	h.vals.promoteActiveCold = true
 	return h
 }
 
@@ -151,11 +152,11 @@ func (s *boundDeltaHistogram[N]) collect(
 
 	hDPts, start, n := s.snapshotCold(h.DataPoints)
 
-	// Invoke reservoir callbacks after pinMux and cold.lenMux are released so
-	// a custom reservoir's Collect can call Bind without deadlocking.
-	// collectMux keeps collection serialized so the cold buffer cannot swap
-	// back to hot (preventing concurrent Offer calls on the snapshotted
-	// reservoirs) until all reservoir callbacks finish.
+	// Invoke reservoir callbacks after cold.lenMux is released so a custom
+	// reservoir's Collect can call Bind without deadlocking. collectMux keeps
+	// collection serialized so the cold buffer cannot swap back to hot
+	// (preventing concurrent Offer calls on the snapshotted reservoirs) until
+	// all reservoir callbacks finish.
 	pending := s.collectRes
 	defer func() {
 		clear(pending)
@@ -174,14 +175,23 @@ func (s *boundDeltaHistogram[N]) collect(
 func (s *boundDeltaHistogram[N]) snapshotCold(
 	in []metricdata.HistogramDataPoint[N],
 ) (hDPts []metricdata.HistogramDataPoint[N], start time.Time, n int) {
-	s.vals.pinMux.Lock()
-	defer s.vals.pinMux.Unlock()
+	// Mark the current hot buffer as draining before swapping so concurrent
+	// Bind calls targeting the new hot buffer insert pending-bound cold entries
+	// that cannot bypass this cycle's AggregationLimit for in-flight Measure
+	// calls. Do not hold pinMux across swapHotAndWait: an in-flight
+	// measurement's exemplar filter/Offer callback may call Bind, which
+	// acquires pinMux before the measurement can call done(hotIdx).
+	curHot := s.vals.startedCountAndHotIdx.Load() >> 63
+	s.vals.hotColdValMap[curHot].draining.Store(true)
 
+	// Sample t right before swapping so measurements admitted after the swap
+	// route to the next cycle.
 	t := now()
 	readIdx := s.vals.swapHotAndWait()
 	cold := &s.vals.hotColdValMap[readIdx]
 	cold.lenMux.Lock()
 	defer cold.lenMux.Unlock()
+	defer cold.draining.Store(false)
 
 	start = s.start
 	// Do not allow modification of our copy of bounds.
@@ -197,6 +207,14 @@ func (s *boundDeltaHistogram[N]) snapshotCold(
 	cold.Range(func(key, value any) bool {
 		e := value.(*boundEntry[histogramPoint[N]])
 		state := e.state.Load()
+		if state&boundEntryPendingMask != 0 {
+			// Activate entries pinned while this buffer was draining so they
+			// count toward cold.len for the next cycle; they could not have
+			// received measurements without first being activated in LoadOrStoreAttr.
+			e.setBound()
+			cold.len++
+			return true
+		}
 		bound := state&boundEntryBoundMask != 0
 		if e.measured.Load() {
 			if bounds == nil {
