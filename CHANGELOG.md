@@ -42,7 +42,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)
-- Ignore NaN measurements when tracking the minimum and maximum of histogram aggregations in `go.opentelemetry.io/otel/sdk/metric`, so a NaN recorded first no longer makes `Min` and `Max` NaN for the rest of a cumulative stream.
+- Ignore NaN measurements when tracking the minimum and maximum of histogram aggregations in `go.opentelemetry.io/otel/sdk/metric`, so a NaN recorded first no longer makes `Min` and `Max` NaN for the rest of a cumulative stream. (#9836)
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
