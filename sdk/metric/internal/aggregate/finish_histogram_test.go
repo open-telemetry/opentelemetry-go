@@ -81,6 +81,7 @@ func testFinishHistogramLifecycle[N int64 | float64](t *testing.T, first, last N
 			agg.Measure(t.Context(), last, alice)
 			agg.Finish(alice.Equivalent(), y2kPlus(10))
 			agg.Finish(alice.Equivalent(), y2kPlus(20))
+			c.ticks.Store(21)
 			points := finishHistogramPoints[N](t, agg.ComputeAggregation)
 			require.Len(t, points, 1)
 			point := points[0]
@@ -102,6 +103,7 @@ func testFinishHistogramLifecycle[N int64 | float64](t *testing.T, first, last N
 			assert.Equal(t, first, points[0].Sum)
 			assert.True(t, points[0].StartTime.After(start), "recreated series needs a new start")
 			agg.Finish(alice.Equivalent(), y2kPlus(30))
+			c.ticks.Store(31)
 			points = finishHistogramPoints[N](t, agg.ComputeAggregation)
 			if temporality == metricdata.DeltaTemporality {
 				assert.Empty(t, points, "Finish must not synthesize an empty delta point")
@@ -150,6 +152,7 @@ func testFinishHistogramLifecycle[N int64 | float64](t *testing.T, first, last N
 			require.Len(t, before, 1)
 			agg.Measure(t.Context(), last, alice)
 			agg.Finish(alice.Equivalent(), y2kPlus(10))
+			c.ticks.Store(11)
 			points := finishHistogramPoints[N](t, agg.ComputeAggregation)
 			require.Len(t, points, 1)
 			if temporality == metricdata.CumulativeTemporality {
