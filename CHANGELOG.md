@@ -42,6 +42,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)
+- Prevent deadlocks in `go.opentelemetry.io/otel` when a delegate's `Meter` method requests another meter through the global provider or creates an instrument on a meter obtained before delegation.
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
