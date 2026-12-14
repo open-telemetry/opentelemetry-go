@@ -6,9 +6,7 @@
 [Process Context Sharing][spec].
 [OTEP 4719][otep4719] gives the reasons for this mechanism.
 
-The RFC for the Go API is in
-[#8730](https://github.com/open-telemetry/opentelemetry-go/issues/8730).
-The implementation is in
+The prototype is in
 [#9777](https://github.com/open-telemetry/opentelemetry-go/pull/9777).
 
 The specification is at Alpha status, and it is in review.
