@@ -181,34 +181,43 @@ func (ts *readerTestSuite) TestMetricFilterExternalProducerReusesSlices() {
 
 func (ts *readerTestSuite) TestMetricFilterExternalProducerReusedResourceMetrics() {
 	ctx := ts.T().Context()
-	points := []metricdata.DataPoint[int64]{{Value: 42}}
+	accepted := []metricdata.DataPoint[int64]{{Value: 42}}
+	dropped := []metricdata.DataPoint[int64]{{Value: 99}}
 	cached := []metricdata.ScopeMetrics{{
 		Scope: instrumentation.Scope{Name: "external"},
-		Metrics: []metricdata.Metrics{{
-			Name: "external.sum", Data: metricdata.Sum[int64]{DataPoints: points},
-		}},
+		Metrics: []metricdata.Metrics{
+			{Name: "external.accepted", Data: metricdata.Sum[int64]{DataPoints: accepted}},
+			{Name: "external.dropped", Data: metricdata.Sum[int64]{DataPoints: dropped}},
+		},
 	}}
 	ts.Reader = ts.Factory(
 		WithProducer(testExternalProducer{produceFunc: func(context.Context) ([]metricdata.ScopeMetrics, error) {
-			ts.Equal(int64(42), points[0].Value, "SDK collection overwrote the producer's cached sum")
+			ts.Equal(int64(42), accepted[0].Value, "SDK collection overwrote the accepted sum")
+			ts.Equal(int64(99), dropped[0].Value, "SDK collection overwrote the dropped sum")
 			return cached, nil
 		}}),
-		testAggregationMetricFilter{testMetric: func(scope instrumentation.Scope, _ string, _ uint8, _ string) int {
-			if scope.Name == "external" {
+		testAggregationMetricFilter{testMetric: func(scope instrumentation.Scope, name string, _ uint8, _ string) int {
+			if scope.Name == "external" && name == "external.accepted" {
 				return metricFilterAccept
 			}
 			return metricFilterDrop
 		}},
 	)
 	mp := NewMeterProvider(WithReader(ts.Reader))
-	counter, err := mp.Meter("sdk").Int64Counter("sdk.counter")
+	meter := mp.Meter("sdk")
+	counter, err := meter.Int64Counter("sdk.first")
 	ts.Require().NoError(err)
 	counter.Add(ctx, 7)
+	counter, err = meter.Int64Counter("sdk.second")
+	ts.Require().NoError(err)
+	counter.Add(ctx, 11)
 
 	var rm metricdata.ResourceMetrics
 	for range 2 {
 		ts.Require().NoError(ts.Reader.Collect(ctx, &rm))
-		ts.Equal(cached, rm.ScopeMetrics)
+		ts.Require().Len(rm.ScopeMetrics, 1)
+		ts.Equal(cached[0].Scope, rm.ScopeMetrics[0].Scope)
+		ts.Equal(cached[0].Metrics[:1], rm.ScopeMetrics[0].Metrics)
 	}
 }
 
