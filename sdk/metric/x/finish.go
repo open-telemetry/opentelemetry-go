@@ -23,6 +23,11 @@ func (finishingOption) FinishEnabled() bool { return true }
 // explicit bucket Histogram aggregation on all synchronous instruments.
 // Finish is a no-op for other aggregations, including exponential Histograms.
 //
+// Finish matches each stream's exact attribute set after View filtering.
+// Recordings merged by a View share one lifecycle. Calling Finish without
+// attributes matches the empty filtered set, including recordings whose
+// attributes were all dropped by a View.
+//
 // Combining this option with other experimental MeterProvider meter options
 // (such as [WithBinding] or [WithMeterConfigurator]) is not yet supported.
 func WithFinish() sdkmetric.Option {

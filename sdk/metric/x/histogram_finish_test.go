@@ -577,3 +577,37 @@ func testHistogramStaleFinish[N int64 | float64](t *testing.T) {
 		})
 	}
 }
+
+func TestHistogramFinishEmptyFilteredAttributes(t *testing.T) {
+	t.Run("Int64", testHistogramFinishEmptyFilteredAttributes[int64])
+	t.Run("Float64", testHistogramFinishEmptyFilteredAttributes[float64])
+}
+
+func testHistogramFinishEmptyFilteredAttributes[N int64 | float64](t *testing.T) {
+	for _, temporality := range []metricdata.Temporality{metricdata.CumulativeTemporality, metricdata.DeltaTemporality} {
+		t.Run(temporality.String(), func(t *testing.T) {
+			reader := sdkmetric.NewManualReader(
+				sdkmetric.WithTemporalitySelector(
+					func(sdkmetric.InstrumentKind) metricdata.Temporality { return temporality },
+				),
+			)
+			provider := sdkmetric.NewMeterProvider(
+				sdkmetric.WithReader(reader), sdkmetricx.WithFinish(),
+				sdkmetric.WithView(sdkmetric.NewView(sdkmetric.Instrument{Name: "duration"}, sdkmetric.Stream{
+					AttributeFilter: func(attribute.KeyValue) bool { return false },
+				})),
+			)
+			t.Cleanup(func() { assert.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context()))) })
+			histogram := newFinishHistogram[N](t, provider.Meter("test"), "duration")
+			histogram.Record(t.Context(), 3, metric.WithAttributes(attribute.String("entity", "one")))
+			histogram.Record(t.Context(), 7, metric.WithAttributes(attribute.String("entity", "two")))
+			histogram.(metricx.Finisher).Finish(t.Context())
+			points := collectHistogramPoints[N](t, reader)
+			require.Len(t, points, 1)
+			assert.Zero(t, points[0].Attributes.Len())
+			assert.Equal(t, uint64(2), points[0].Count)
+			assert.Equal(t, N(10), points[0].Sum)
+			assert.Empty(t, collectHistogramPoints[N](t, reader))
+		})
+	}
+}
