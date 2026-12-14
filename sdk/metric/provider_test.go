@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	api "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -105,7 +104,7 @@ func TestEmptyMeterName(t *testing.T) {
 	l := funcr.New(func(prefix, args string) {
 		_, _ = fmt.Fprint(&buf, prefix, args)
 	}, funcr.Options{Verbosity: warnLevel})
-	otel.SetLogger(l)
+	setLogger(t, l)
 	mp := NewMeterProvider()
 
 	mp.Meter("")
@@ -128,7 +127,7 @@ func TestMeterProviderReturnsNoopMeterAfterShutdown(t *testing.T) {
 }
 
 func TestMeterProviderMixingOnRegisterErrors(t *testing.T) {
-	otel.SetLogger(testr.New(t))
+	setLogger(t, testr.New(t))
 
 	rdr0 := NewManualReader()
 	mp0 := NewMeterProvider(WithReader(rdr0))

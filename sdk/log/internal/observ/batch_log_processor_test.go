@@ -169,13 +169,12 @@ func TestBLPProcessed(t *testing.T) {
 }
 
 func BenchmarkBLP(b *testing.B) {
-	b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	orig := otel.GetMeterProvider()
 	b.Cleanup(func() { otel.SetMeterProvider(orig) })
 
 	newBLP := func(b *testing.B) *observ.BLP {
 		b.Helper()
+		b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 		blp, err := observ.NewBLP(id, func() int64 { return 3 }, 5)
 		require.NoError(b, err)
 		require.NotNil(b, blp)
@@ -209,6 +208,8 @@ func BenchmarkBLP(b *testing.B) {
 	}
 
 	b.Run("Callback", func(b *testing.B) {
+		// Create ManualReader before enabling observability so it does not
+		// record its own collection metrics into mp.
 		reader := metric.NewManualReader()
 		mp := metric.NewMeterProvider(metric.WithReader(reader))
 		otel.SetMeterProvider(mp)

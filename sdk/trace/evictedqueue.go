@@ -35,12 +35,17 @@ func newEvictedQueueLink(capacity int) evictedQueue[Link] {
 	}
 }
 
+// drop records a value that was discarded without being queued.
+func (eq *evictedQueue[T]) drop() {
+	eq.droppedCount++
+	eq.logDropped()
+}
+
 // add adds value to the evictedQueue eq. If eq is at capacity, the oldest
 // queued value will be discarded and the drop count incremented.
 func (eq *evictedQueue[T]) add(value T) {
 	if eq.capacity == 0 {
-		eq.droppedCount++
-		eq.logDropped()
+		eq.drop()
 		return
 	}
 

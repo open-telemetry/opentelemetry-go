@@ -190,7 +190,7 @@ func (l *logger) newRecord(ctx context.Context, r log.Record) Record {
 			remaining = newRecord.attributeCountLimit - newRecord.AttributesLen()
 		}
 		if !hasExceptionMessage {
-			if msg := err.Error(); msg != "" {
+			if msg := callOnError(err, err.Error); msg != "" {
 				if hasLimit && remaining <= n {
 					dropped := 1
 					if !hasExceptionType {
@@ -223,6 +223,17 @@ func (l *logger) newRecord(ctx context.Context, r log.Record) Record {
 	}
 
 	return newRecord
+}
+
+// callOnError returns the result of f, a call to a method of err. Only when
+// err is a typed nil pointer is a panic from f recovered, and then it returns
+// an empty string. Other panics are propagated.
+func callOnError(err error, f func() string) (s string) {
+	if v := reflect.ValueOf(err); v.Kind() != reflect.Pointer || !v.IsNil() {
+		return f()
+	}
+	defer func() { _ = recover() }()
+	return f()
 }
 
 // exceptionKeys reports whether r has the exception message and type
@@ -326,7 +337,7 @@ func addDedupedAttrs(dst *Record, src *log.Record, buf []attribute.KeyValue) []a
 
 func errorType(err error) string {
 	if et, ok := err.(interface{ ErrorType() string }); ok {
-		if s := et.ErrorType(); s != "" {
+		if s := callOnError(err, et.ErrorType); s != "" {
 			return s
 		}
 	}

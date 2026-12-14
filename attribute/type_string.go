@@ -27,9 +27,9 @@ const _Type_name = "EMPTYBOOLINT64FLOAT64STRINGBOOLSLICEINT64SLICEFLOAT64SLICEST
 var _Type_index = [...]uint8{0, 5, 9, 14, 21, 27, 36, 46, 58, 69, 78, 83, 86}
 
 func (i Type) String() string {
-	idx := int(i) - 0
-	if i < 0 || idx >= len(_Type_index)-1 {
+	if i < 0 || i > 11 {
 		return "Type(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := int64(i) - 0
 	return _Type_name[_Type_index[idx]:_Type_index[idx+1]]
 }
