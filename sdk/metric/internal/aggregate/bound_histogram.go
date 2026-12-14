@@ -5,6 +5,7 @@ package aggregate
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -172,22 +173,38 @@ func (s *boundDeltaHistogram[N]) collect(
 	return n
 }
 
+func (s *boundDeltaHistogram[N]) swapHotForCollect() (coldIdx, uint64, time.Time) {
+	s.vals.pinMux.Lock()
+	defer s.vals.pinMux.Unlock()
+
+	// Sample t and mark the outgoing hot buffer draining under pinMux right
+	// before flipping so a concurrent pin() cannot select the old hot index
+	// across the flip and reserve slots against the wrong buffer. Releasing
+	// pinMux before waiting for in-flight measurements prevents deadlock when
+	// an exemplar filter/Offer callback calls Bind during the drain wait.
+	t := now()
+	n := s.vals.startedCountAndHotIdx.Load()
+	curHot := n >> 63
+	s.vals.hotColdValMap[curHot].draining.Store(true)
+
+	coldIdxVal := (^n) >> 63
+	n = s.vals.startedCountAndHotIdx.Swap(coldIdxVal << 63)
+	hotIdxVal := n >> 63
+	startedCount := n & ((1 << 63) - 1)
+	return coldIdx(hotIdxVal), startedCount, t
+}
+
 func (s *boundDeltaHistogram[N]) snapshotCold(
 	in []metricdata.HistogramDataPoint[N],
 ) (hDPts []metricdata.HistogramDataPoint[N], start time.Time, n int) {
-	// Mark the current hot buffer as draining before swapping so concurrent
-	// Bind calls targeting the new hot buffer insert pending-bound cold entries
-	// that cannot bypass this cycle's AggregationLimit for in-flight Measure
-	// calls. Do not hold pinMux across swapHotAndWait: an in-flight
-	// measurement's exemplar filter/Offer callback may call Bind, which
-	// acquires pinMux before the measurement can call done(hotIdx).
-	curHot := s.vals.startedCountAndHotIdx.Load() >> 63
-	s.vals.hotColdValMap[curHot].draining.Store(true)
+	readIdx, startedCount, t := s.swapHotForCollect()
+	// Wait for all measurements to the previously-hot buffer to finish without
+	// holding pinMux so in-flight exemplar filter/Offer callbacks can call Bind.
+	for startedCount != s.vals.endedCounts[readIdx].Load() {
+		runtime.Gosched()
+	}
+	s.vals.endedCounts[readIdx].Store(0)
 
-	// Sample t right before swapping so measurements admitted after the swap
-	// route to the next cycle.
-	t := now()
-	readIdx := s.vals.swapHotAndWait()
 	cold := &s.vals.hotColdValMap[readIdx]
 	cold.lenMux.Lock()
 	defer cold.lenMux.Unlock()

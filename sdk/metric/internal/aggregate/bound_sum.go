@@ -332,10 +332,11 @@ type boundHotColdMap[V any] struct {
 	hotColdValMap [2]boundLimitedSyncMap[V]
 	// promoteActiveCold lets pin() promote an active uncollected unbound entry
 	// in the cold buffer in-place rather than overwriting it when pin() runs
-	// concurrently with swapHotAndWait(). Callers enabling this must collect
-	// cold entries under cold.lenMux by resetting promoted entries' val and
-	// measured flags, activating any pending-bound entries, and advancing
-	// cold.cycle (instead of calling Clear, which does not reset val).
+	// concurrently with the post-flip drain wait before cold.lenMux is acquired.
+	// Callers enabling this must collect cold entries under cold.lenMux by
+	// resetting promoted entries' val and measured flags, activating any
+	// pending-bound entries, and advancing cold.cycle (instead of calling Clear,
+	// which does not reset val).
 	promoteActiveCold bool
 }
 

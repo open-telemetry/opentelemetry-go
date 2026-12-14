@@ -1331,11 +1331,10 @@ func testBoundDeltaHistogramCutoffWithOverlappingBind[N int64 | float64](t *test
 	// Tick 0 was consumed during construction; bind alice before blocking Bind(bob).
 	bmAlice := bind(alice)
 
-	// Block Bind(bob) inside its ReservoirFunc (holding buffer 0's wait group)
-	// while a concurrent collection overlaps it. Collection samples t (tick 1)
-	// and flips hot to buffer 1 right away while waiting for Bind(bob), so
-	// measurements recorded after t land in buffer 1 (next cycle) rather than
-	// the old buffer ending at tick 1.
+	// Block Bind(bob) inside its ReservoirFunc (holding pinMux) while a
+	// concurrent collection overlaps it. Collection waits for pinMux before
+	// sampling t and swapping buffers, so a measurement recorded on alice while
+	// Bind(bob) holds pinMux lands in the current cycle with Exemplar.Time <= Time.
 	blockBind.Store(true)
 	bindDone := make(chan struct{})
 	go func() {
@@ -1344,25 +1343,21 @@ func testBoundDeltaHistogramCutoffWithOverlappingBind[N int64 | float64](t *test
 	}()
 	<-bindInFactory
 
+	collectStarted := make(chan struct{})
 	collectDone := make(chan struct{})
 	var dest metricdata.Aggregation
 	var collected int
 	go func() {
 		defer close(collectDone)
+		close(collectStarted)
 		collected = dh.collect(&dest)
 	}()
+	<-collectStarted
 
-	// Wait deterministically until collect has sampled t and swapped hot to buffer 1.
-	deadline := time.Now().Add(5 * time.Second)
-	for dh.vals.startedCountAndHotIdx.Load()>>63 == 0 {
-		if time.Now().After(deadline) {
-			close(releaseBind)
-			t.Fatal("timed out waiting for collect to swap hot buffer")
-		}
-		runtime.Gosched()
-	}
-
-	// Record on alice while Bind(bob) is still blocked in its reservoir factory.
+	// Give collect a brief window to reach pinMux.Lock() while Bind(bob) still
+	// holds pinMux, then record on alice into buffer 0. If collect sampled now()
+	// before pinMux.Lock(), alice's exemplar (tick 2) would exceed dp.Time (tick 1).
+	time.Sleep(10 * time.Millisecond)
 	bmAlice(t.Context(), 7)
 	close(releaseBind)
 
@@ -1377,11 +1372,7 @@ func testBoundDeltaHistogramCutoffWithOverlappingBind[N int64 | float64](t *test
 		t.Fatal("ComputeAggregation timed out")
 	}
 
-	// Cycle 1 [tick 0, tick 1] must not contain tick 2's measurement.
-	require.Equal(t, 0, collected)
-
-	// Cycle 2 [tick 1, tick 3] exports alice with exemplar at tick 2 <= Time (tick 3).
-	require.Equal(t, 1, dh.collect(&dest))
+	require.Equal(t, 1, collected)
 	h, ok := dest.(metricdata.Histogram[N])
 	require.True(t, ok)
 	require.Len(t, h.DataPoints, 1)
@@ -1391,9 +1382,9 @@ func testBoundDeltaHistogramCutoffWithOverlappingBind[N int64 | float64](t *test
 	assert.Equal(t, uint64(1), dp.Count)
 	assert.Equal(t, N(7), dp.Sum)
 	require.Len(t, dp.Exemplars, 1)
-	assert.Equal(t, y2kPlus(1), dp.StartTime)
-	assert.Equal(t, y2kPlus(2), dp.Exemplars[0].Time)
-	assert.Equal(t, y2kPlus(3), dp.Time)
+	assert.Equal(t, y2kPlus(0), dp.StartTime)
+	assert.Equal(t, y2kPlus(1), dp.Exemplars[0].Time)
+	assert.Equal(t, y2kPlus(2), dp.Time)
 	assert.False(t, dp.Exemplars[0].Time.Before(dp.StartTime))
 	assert.False(t, dp.Exemplars[0].Time.After(dp.Time))
 }
@@ -1470,12 +1461,12 @@ func TestBoundDeltaHistogramOfferCallbackCallsBindDuringCollect(t *testing.T) {
 			collectDone <- dh.collect(&dest)
 		}()
 
-		// Wait deterministically until collect is inside swapHotAndWait (hot flipped to 1).
+		// Wait deterministically until collect has flipped hot to 1 and entered the drain wait.
 		deadline := time.Now().Add(5 * time.Second)
 		for dh.vals.startedCountAndHotIdx.Load()>>63 == 0 {
 			if time.Now().After(deadline) {
 				close(releaseOffer)
-				t.Fatal("timed out waiting for collect to enter swapHotAndWait")
+				t.Fatal("timed out waiting for collect to flip hot buffer and enter drain wait")
 			}
 			runtime.Gosched()
 		}
@@ -1558,7 +1549,7 @@ func TestBoundDeltaHistogramOfferCallbackCallsBindDuringCollect(t *testing.T) {
 		for dh.vals.startedCountAndHotIdx.Load()>>63 == 0 {
 			if time.Now().After(deadline) {
 				close(releaseOffer)
-				t.Fatal("timed out waiting for collect to enter swapHotAndWait")
+				t.Fatal("timed out waiting for collect to flip hot buffer and enter drain wait")
 			}
 			runtime.Gosched()
 		}
@@ -1649,7 +1640,7 @@ func TestBoundDeltaHistogramOfferCallbackCallsBindDuringCollect(t *testing.T) {
 		// G2 overflows buf[0] into overflowSet (buf[0] is now at limit: alice + overflow).
 		measureFn(ctx, 2, bob)
 
-		// G3 acquires start(0) on buf[0] BEFORE swapHotAndWait, paused before LoadOrStoreAttr(carol).
+		// G3 acquires start(0) on buf[0] BEFORE swapHotForCollect, paused before LoadOrStoreAttr(carol).
 		g3HotIdx := dh.vals.start()
 
 		// G4 starts collect: marks buf[0] draining, flips hot 0 -> 1, waits for G1 & G3.
@@ -1809,6 +1800,139 @@ func TestBoundDeltaHistogramOfferCallbackCallsBindDuringCollect(t *testing.T) {
 		attrs := []attribute.Set{h.DataPoints[0].Attributes, h.DataPoints[1].Attributes}
 		assert.ElementsMatch(t, []attribute.Set{fltrAlice, fltrCarol}, attrs)
 	})
+}
+
+func TestBoundDeltaHistogramBindBlockedBeforeBufferLocks(t *testing.T) {
+	ctx := t.Context()
+	fltrCarol := attribute.NewSet(userCarol)
+	fltrDave := attribute.NewSet(userDave)
+	userEve := attribute.String(keyUser, "Eve")
+	eve := attribute.NewSet(userEve, adminFalse)
+
+	measureInFactory := make(chan struct{})
+	releaseMeasure := make(chan struct{})
+	var blockDave atomic.Bool
+	blockDave.Store(true)
+	var measureEnteredOnce sync.Once
+
+	dh := newBoundDeltaHistogram[int64](
+		bounds,
+		false,
+		false,
+		3, // 2 concrete + 1 overflow
+		func(attr attribute.Set) FilteredExemplarReservoir[int64] {
+			if blockDave.Load() && attr == fltrDave {
+				measureEnteredOnce.Do(func() {
+					close(measureInFactory)
+					<-releaseMeasure
+				})
+			}
+			return &dropRes[int64]{}
+		},
+	)
+	b := Builder[int64]{Filter: attrFltr}
+	measureFn := b.filter(dh.measure)
+	bindFn := b.bind(dh.bind)
+
+	// G1 holds buf[0].lenMux inside dave's ReservoirFunc (leaving 1 of 2
+	// concrete slots free in buf[0]).
+	g1Done := make(chan struct{})
+	go func() {
+		defer close(g1Done)
+		measureFn(ctx, 1, dave)
+	}()
+	<-measureInFactory
+
+	// G2 starts Bind(carol): acquires pinMux, selects hot index 0, and blocks
+	// on buf[0].lenMux before acquiring the buffer locks.
+	var bmCarol BoundMeasure[int64]
+	g2Done := make(chan struct{})
+	go func() {
+		defer close(g2Done)
+		bmCarol = bindFn(carol)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for dh.vals.startedCountAndHotIdx.Load()&((1<<63)-1) < 2 {
+		if time.Now().After(deadline) {
+			close(releaseMeasure)
+			t.Fatal("timed out waiting for Bind(carol) to select hot index 0")
+		}
+		runtime.Gosched()
+	}
+
+	// G3 starts collection; it must coordinate with pinMux before flipping
+	// the hot index so G2 cannot resume after a flip and pin concrete carol
+	// into a full buf[1].
+	collectStarted := make(chan struct{})
+	collectDone := make(chan int, 1)
+	var dest metricdata.Aggregation
+	go func() {
+		close(collectStarted)
+		collectDone <- dh.collect(&dest)
+	}()
+	<-collectStarted
+
+	// Brief window: if collect flipped without pinMux, hot index would flip
+	// to 1 immediately and allow unbound recordings to fill buf[1] before G2
+	// acquires buf[0].lenMux and buf[1].lenMux.
+	flippedEarly := false
+	checkEnd := time.Now().Add(10 * time.Millisecond)
+	for time.Now().Before(checkEnd) {
+		if dh.vals.startedCountAndHotIdx.Load()>>63 == 1 {
+			flippedEarly = true
+			break
+		}
+		runtime.Gosched()
+	}
+	if flippedEarly {
+		// Fill buf[1] with 2 concrete series + overflow to expose limit violation.
+		measureFn(ctx, 2, alice)
+		measureFn(ctx, 3, bob)
+		measureFn(ctx, 4, eve)
+	}
+
+	blockDave.Store(false)
+	close(releaseMeasure)
+
+	select {
+	case <-g1Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Measure(dave) timed out")
+	}
+	select {
+	case <-g2Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Bind(carol) timed out")
+	}
+	select {
+	case n := <-collectDone:
+		require.Equal(t, 1, n)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ComputeAggregation timed out")
+	}
+
+	assert.False(t, flippedEarly, "collect must not flip hot buffer while Bind holds pinMux")
+
+	// Cycle 2 (buf[1] hot): carol holds 1 concrete slot; alice takes slot 2;
+	// bob and eve must overflow so at most AggregationLimit (3) points emit.
+	if !flippedEarly {
+		measureFn(ctx, 2, alice)
+		measureFn(ctx, 3, bob)
+		measureFn(ctx, 4, eve)
+	}
+	bmCarol(ctx, 10)
+
+	require.Equal(t, 3, dh.collect(&dest))
+	h := dest.(metricdata.Histogram[int64])
+	require.Len(t, h.DataPoints, 3)
+	byAttr := make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+	for _, dp := range h.DataPoints {
+		byAttr[dp.Attributes] = dp
+	}
+	assert.Equal(t, int64(10), byAttr[fltrCarol].Sum)
+	assert.Equal(t, int64(2), byAttr[fltrAlice].Sum)
+	assert.Equal(t, int64(7), byAttr[overflowSet].Sum)
 }
 
 func TestBoundDeltaHistogramReservoirCollectCallsBind(t *testing.T) {
