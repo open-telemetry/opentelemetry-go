@@ -32,7 +32,7 @@ func TestParallelCallbacksRunConcurrently(t *testing.T) {
 	const n = 4
 	// The pool is sized to GOMAXPROCS, which may be 1 on CI. Ensure enough
 	// workers exist for all callbacks to overlap. Set before constructing the
-	// provider because the pool is sized in newPipeline.
+	// provider because the pool is sized in NewMeterProvider.
 	prevMaxProcs := runtime.GOMAXPROCS(n)
 	defer runtime.GOMAXPROCS(prevMaxProcs)
 
@@ -327,36 +327,22 @@ func TestCallbackGoexitEndsCollectingGoroutine(t *testing.T) {
 	}
 }
 
-// TestParallelCallbacksShutdownStopsWorkers verifies that shutting down either
-// the provider or only its reader tears down all callback-pool workers.
+// TestParallelCallbacksShutdownStopsWorkers verifies that shutting down the
+// provider, which owns the callback pool, tears down all of its workers.
 func TestParallelCallbacksShutdownStopsWorkers(t *testing.T) {
 	t.Setenv("OTEL_GO_X_PARALLEL_CALLBACKS", "true")
 
 	tests := []struct {
 		name      string
 		newReader func() metric.Reader
-		shutdown  func(context.Context, *metric.MeterProvider, metric.Reader) error
 	}{
-		{
-			name:      "MeterProvider",
-			newReader: func() metric.Reader { return metric.NewManualReader() },
-			shutdown: func(ctx context.Context, mp *metric.MeterProvider, _ metric.Reader) error {
-				return mp.Shutdown(ctx)
-			},
-		},
 		{
 			name:      "ManualReader",
 			newReader: func() metric.Reader { return metric.NewManualReader() },
-			shutdown: func(ctx context.Context, _ *metric.MeterProvider, r metric.Reader) error {
-				return r.Shutdown(ctx)
-			},
 		},
 		{
 			name:      "PeriodicReader",
 			newReader: func() metric.Reader { return metric.NewPeriodicReader(nopExporter{}) },
-			shutdown: func(ctx context.Context, _ *metric.MeterProvider, r metric.Reader) error {
-				return r.Shutdown(ctx)
-			},
 		},
 	}
 	for _, tt := range tests {
@@ -371,18 +357,22 @@ func TestParallelCallbacksShutdownStopsWorkers(t *testing.T) {
 					return nil
 				}))
 			require.NoError(t, err)
+			// Workers start lazily on the first collection, so trigger one.
+			var rm metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(t.Context(), &rm))
 			// Eventually: a worker not yet scheduled has no worker frame.
 			require.Eventually(t, func() bool {
 				return countGoroutines(t, poolWorkerFunc) > base
-			}, time.Second, time.Millisecond, "enabling the feature should start worker goroutines")
+			}, time.Second, time.Millisecond, "a collection should start worker goroutines")
 
-			require.NoError(t, tt.shutdown(t.Context(), mp, reader))
+			require.NoError(t, mp.Shutdown(t.Context()))
 		})
 	}
 }
 
-// TestParallelCallbacksRejectedRegistrationStopsWorkers verifies that a pipeline
-// whose reader refuses registration does not leave its workers running.
+// TestParallelCallbacksRejectedRegistrationStopsWorkers verifies that a
+// provider whose reader refuses registration leaves no workers running once the
+// provider is shut down.
 func TestParallelCallbacksRejectedRegistrationStopsWorkers(t *testing.T) {
 	t.Setenv("OTEL_GO_X_PARALLEL_CALLBACKS", "true")
 
@@ -394,14 +384,16 @@ func TestParallelCallbacksRejectedRegistrationStopsWorkers(t *testing.T) {
 		t.Run(name+"/RegisteredTwice", func(t *testing.T) {
 			defer assertNoWorkers(t)()
 			reader := newReader()
-			_ = metric.NewMeterProvider(metric.WithReader(reader), metric.WithReader(reader))
-			require.NoError(t, reader.Shutdown(t.Context()))
+			mp := metric.NewMeterProvider(metric.WithReader(reader), metric.WithReader(reader))
+			// The second Shutdown of the shared reader reports ErrReaderShutdown.
+			_ = mp.Shutdown(t.Context())
 		})
 		t.Run(name+"/RegisteredAfterShutdown", func(t *testing.T) {
 			defer assertNoWorkers(t)()
 			reader := newReader()
 			require.NoError(t, reader.Shutdown(t.Context()))
-			_ = metric.NewMeterProvider(metric.WithReader(reader))
+			mp := metric.NewMeterProvider(metric.WithReader(reader))
+			_ = mp.Shutdown(t.Context())
 		})
 	}
 }
@@ -459,9 +451,10 @@ func TestParallelCallbacksReentrantShutdown(t *testing.T) {
 	}
 }
 
-// TestParallelCallbacksRepeatedShutdownDuringCollect ensures Shutdown calls
-// during a stuck collection start only one teardown goroutine, and that the
-// teardown waits for the in-flight batch, which has more callbacks than workers.
+// TestParallelCallbacksRepeatedShutdownDuringCollect ensures repeated Shutdown
+// calls during a stuck collection return without blocking, and that the
+// collection still completes a batch with more callbacks than workers once the
+// pool is stopped.
 func TestParallelCallbacksRepeatedShutdownDuringCollect(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	t.Setenv("OTEL_GO_X_PARALLEL_CALLBACKS", "true")
@@ -490,17 +483,25 @@ func TestParallelCallbacksRepeatedShutdownDuringCollect(t *testing.T) {
 	go func() { collectDone <- reader.Collect(t.Context(), &rm) }()
 	<-inCallback
 
-	for range 10 {
-		_ = mp.Shutdown(t.Context())
+	shutdownsDone := make(chan struct{})
+	go func() {
+		defer close(shutdownsDone)
+		for range 10 {
+			_ = mp.Shutdown(t.Context())
+		}
+	}()
+	select {
+	case <-shutdownsDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Shutdown blocked on an in-flight collection")
 	}
-	assert.Equal(t, 1, countGoroutines(t, deferredTeardownFunc))
 
 	close(release)
 	select {
 	case err := <-collectDone:
 		require.NoError(t, err)
 	case <-time.After(3 * time.Second):
-		t.Fatal("teardown stopped workers mid-batch; collection never finished")
+		t.Fatal("stopping the pool mid-batch left the collection unfinished")
 	}
 	require.Len(t, rm.ScopeMetrics, 1)
 	assert.Len(t, rm.ScopeMetrics[0].Metrics, n)
@@ -646,11 +647,7 @@ func benchCollectCallbacks(b *testing.B, n int) {
 	}
 }
 
-const (
-	poolWorkerFunc = "(*callbackPool).worker"
-	// Matched on the creator so a not-yet-scheduled goroutine is counted too.
-	deferredTeardownFunc = "created by go.opentelemetry.io/otel/sdk/metric.(*pipeline).stop in "
-)
+const poolWorkerFunc = "(*callbackPool).worker"
 
 func baselineWorkers(t *testing.T) int {
 	t.Helper()
