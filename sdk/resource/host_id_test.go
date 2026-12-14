@@ -25,6 +25,14 @@ var (
 		return expectedHostID + "\n", nil
 	}
 
+	readFileEmpty = func(string) (string, error) {
+		return " \n", nil
+	}
+
+	execCommandEmpty = func(string, ...string) (string, error) {
+		return "\n", nil
+	}
+
 	execCommandError = func(string, ...string) (string, error) {
 		return "", errors.New("not found")
 	}
@@ -61,6 +69,20 @@ func TestHostIDReaderBSD(t *testing.T) {
 			expectError:     false,
 		},
 		{
+			name:            "hostIDReaderBSD empty primary",
+			fileReader:      readFileEmpty,
+			commandExecutor: execCommandNoError,
+			expectedHostID:  expectedHostID,
+			expectError:     false,
+		},
+		{
+			name:            "hostIDReaderBSD empty primary and secondary",
+			fileReader:      readFileEmpty,
+			commandExecutor: execCommandEmpty,
+			expectedHostID:  "",
+			expectError:     true,
+		},
+		{
 			name:            "hostIDReaderBSD invalid primary and secondary",
 			fileReader:      readFileError,
 			commandExecutor: execCommandError,
@@ -90,6 +112,13 @@ func TestHostIDReaderLinux(t *testing.T) {
 		return readFileError(filename)
 	}
 
+	readFileEmptyPrimary := func(filename string) (string, error) {
+		if filename == "/var/lib/dbus/machine-id" {
+			return readFileNoError(filename)
+		}
+		return readFileEmpty(filename)
+	}
+
 	tt := []struct {
 		name           string
 		fileReader     fileReader
@@ -107,6 +136,18 @@ func TestHostIDReaderLinux(t *testing.T) {
 			fileReader:     readFilePrimaryError,
 			expectedHostID: expectedHostID,
 			expectError:    false,
+		},
+		{
+			name:           "hostIDReaderLinux empty primary",
+			fileReader:     readFileEmptyPrimary,
+			expectedHostID: expectedHostID,
+			expectError:    false,
+		},
+		{
+			name:           "hostIDReaderLinux empty primary and secondary",
+			fileReader:     readFileEmpty,
+			expectedHostID: "",
+			expectError:    true,
 		},
 		{
 			name:           "hostIDReaderLinux invalid primary and secondary",
@@ -166,6 +207,14 @@ func TestHostIDReaderDarwin(t *testing.T) {
 		return "wasn't expecting this", nil
 	}
 
+	execCommandBlankUUID := func(string, ...string) (string, error) {
+		return "{\n\t\"IOPlatformUUID\" = \"\"\n}\n", nil
+	}
+
+	execCommandWhitespaceUUID := func(string, ...string) (string, error) {
+		return "{\n\t\"IOPlatformUUID\" = \"  \"\n}\n", nil
+	}
+
 	tt := []struct {
 		name            string
 		fileReader      fileReader
@@ -173,6 +222,16 @@ func TestHostIDReaderDarwin(t *testing.T) {
 		expectedHostID  string
 		expectError     bool
 	}{
+		{
+			name:            "hostIDReaderDarwin empty uuid",
+			commandExecutor: execCommandBlankUUID,
+			expectError:     true,
+		},
+		{
+			name:            "hostIDReaderDarwin whitespace-only uuid",
+			commandExecutor: execCommandWhitespaceUUID,
+			expectError:     true,
+		},
 		{
 			name:            "hostIDReaderDarwin valid output",
 			commandExecutor: execCommandValid,
