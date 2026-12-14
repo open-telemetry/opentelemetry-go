@@ -108,3 +108,59 @@ func benchmarkHistogramFinish[N int64 | float64](b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkHistogramRecordCollect(b *testing.B) {
+	b.Run("Int64", benchmarkHistogramRecordCollect[int64])
+	b.Run("Float64", benchmarkHistogramRecordCollect[float64])
+}
+
+func benchmarkHistogramRecordCollect[N int64 | float64](b *testing.B) {
+	for _, temporality := range []metricdata.Temporality{metricdata.CumulativeTemporality, metricdata.DeltaTemporality} {
+		b.Run(temporality.String(), func(b *testing.B) {
+			for _, enabled := range []bool{false, true} {
+				name := "stable"
+				if enabled {
+					name = "finish"
+				}
+				b.Run(name, func(b *testing.B) {
+					reader := sdkmetric.NewManualReader(
+						sdkmetric.WithTemporalitySelector(
+							func(sdkmetric.InstrumentKind) metricdata.Temporality { return temporality },
+						),
+					)
+					opts := []sdkmetric.Option{
+						sdkmetric.WithReader(reader),
+						sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter),
+					}
+					if enabled {
+						opts = append(opts, sdkmetricx.WithFinish())
+					}
+					provider := sdkmetric.NewMeterProvider(opts...)
+					b.Cleanup(func() { _ = provider.Shutdown(context.WithoutCancel(b.Context())) })
+					histogram := newFinishHistogram[N](b, provider.Meter("bench"), "duration")
+					options := make([][]metric.RecordOption, 128)
+					for i := range options {
+						options[i] = []metric.RecordOption{metric.WithAttributes(attribute.Int("series", i))}
+					}
+					var rm metricdata.ResourceMetrics
+					cycle := func() {
+						for _, opts := range options {
+							histogram.Record(b.Context(), 7, opts...)
+						}
+						if err := reader.Collect(b.Context(), &rm); err != nil {
+							b.Fatal(err)
+						}
+					}
+					// Warm both stable delta buffers and the reusable collection output.
+					for range 4 {
+						cycle()
+					}
+					b.ReportAllocs()
+					for b.Loop() {
+						cycle()
+					}
+				})
+			}
+		})
+	}
+}
