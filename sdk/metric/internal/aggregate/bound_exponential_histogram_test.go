@@ -1083,12 +1083,14 @@ func TestBoundDeltaExponentialBucketHistogramExemplarCallbacksCanBind(t *testing
 			return origNow()
 		}
 
+		var h *boundDeltaExpoHistogram[int64]
 		var agg BoundExponentialBucketHistogram[int64]
 		var bmDave BoundMeasure[int64]
 		offerEntered := make(chan struct{})
 		var offerTriggered atomic.Bool
+		var wasDraining atomic.Bool
 
-		agg = Builder[int64]{
+		b := Builder[int64]{
 			Temporality:      metricdata.DeltaTemporality,
 			Filter:           attrFltr,
 			AggregationLimit: 2, // 1 concrete + 1 overflow
@@ -1105,6 +1107,11 @@ func TestBoundDeltaExponentialBucketHistogramExemplarCallbacksCanBind(t *testing
 						if offerTriggered.CompareAndSwap(false, true) {
 							close(offerEntered)
 							<-collectSwapping
+							// Acquire and release pinMux to ensure collect has completed
+							// startDrainLocked (flipping the hot buffer) before recording carol.
+							h.vals.pinMux.Lock()
+							wasDraining.Store(h.vals.draining)
+							h.vals.pinMux.Unlock()
 							// Fill concrete slot in new hot buffer, then bind dave to overflow.
 							agg.Measure(ctx, 3, carol)
 							bmDave = agg.Bind(dave)
@@ -1113,7 +1120,17 @@ func TestBoundDeltaExponentialBucketHistogramExemplarCallbacksCanBind(t *testing
 					},
 				}
 			},
-		}.BoundExponentialBucketHistogram(4, 20, false, false)
+		}
+		h = newBoundDeltaExpoHistogram[int64](
+			expoHistogramConfig{maxSize: 4, maxScale: 20},
+			b.AggregationLimit,
+			b.resFunc(),
+		)
+		agg = BoundExponentialBucketHistogram[int64]{
+			Measure:            b.filter(h.measure),
+			ComputeAggregation: h.collect,
+			Bind:               b.bind(h.bind),
+		}
 
 		agg.Measure(t.Context(), 1, alice)
 		measureDone := make(chan struct{})
@@ -1126,6 +1143,7 @@ func TestBoundDeltaExponentialBucketHistogramExemplarCallbacksCanBind(t *testing
 		// Cycle 1 preserves both concrete alice and draining unbound overflow bob.
 		eh := collectWithTimeout(t, agg.ComputeAggregation)
 		<-measureDone
+		assert.True(t, wasDraining.Load())
 		require.Len(t, eh.DataPoints, 2)
 		gotSums := map[attribute.Set]int64{}
 		for _, dp := range eh.DataPoints {
