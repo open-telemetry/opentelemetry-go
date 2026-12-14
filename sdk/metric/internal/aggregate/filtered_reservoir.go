@@ -56,15 +56,20 @@ func NewFilteredExemplarReservoir[N int64 | float64](
 
 func (f *filteredExemplarReservoir[N]) Offer(ctx context.Context, val N, lazy lazyFilteredAttributes) {
 	if f.filter(ctx) {
-		// only record the current time if we are sampling this measurement.
-		ts := time.Now()
-		attr := lazy.Dropped()
-		if !f.concurrentSafe {
-			f.reservoirMux.Lock()
-			defer f.reservoirMux.Unlock()
-		}
-		f.reservoir.Offer(ctx, ts, exemplar.NewValue(val), attr)
+		f.offer(ctx, val, lazy)
 	}
+}
+
+// offer receives a measurement already accepted by the filter.
+func (f *filteredExemplarReservoir[N]) offer(ctx context.Context, val N, lazy lazyFilteredAttributes) {
+	// only record the current time if we are sampling this measurement.
+	ts := time.Now()
+	attr := lazy.Dropped()
+	if !f.concurrentSafe {
+		f.reservoirMux.Lock()
+		defer f.reservoirMux.Unlock()
+	}
+	f.reservoir.Offer(ctx, ts, exemplar.NewValue(val), attr)
 }
 
 func (f *filteredExemplarReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
