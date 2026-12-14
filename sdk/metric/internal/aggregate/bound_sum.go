@@ -43,6 +43,10 @@ func (e *boundEntry[V]) isPendingBound() bool {
 	return e.state.Load()&boundEntryPendingMask != 0
 }
 
+func (e *boundEntry[V]) isFullyBound() bool {
+	return e.state.Load() == boundEntryBoundMask
+}
+
 func (e *boundEntry[V]) isActive(currentCycle uint32) bool {
 	s := e.state.Load()
 	return s == boundEntryBoundMask || s == currentCycle
@@ -280,10 +284,32 @@ func (m *boundLimitedSyncMap[V]) commitPinLocked(plan pinPlan[V], e *boundEntry[
 	}
 }
 
+func (m *boundLimitedSyncMap[V]) loadFullyBoundConcrete(
+	d attribute.Distinct,
+) (*boundEntry[V], bool) {
+	if d == overflowSet.Equivalent() {
+		return nil, false
+	}
+	if actual, loaded := m.Load(d); loaded {
+		e := actual.(*boundEntry[V])
+		if e.isFullyBound() {
+			return e, true
+		}
+	}
+	return nil, false
+}
+
 func (m *boundLimitedSyncMap[V]) pin(
 	lazy lazyFilteredAttributes,
 	initValue func(*V, attribute.Set),
 ) *boundEntry[V] {
+	// Lock-free fast path for already fully bound concrete entries. Keeps
+	// overflow entries on the locked path and avoids deadlocking when a
+	// ReservoirFunc re-entrantly binds an already-bound concrete series.
+	if e, ok := m.loadFullyBoundConcrete(lazy.Distinct()); ok {
+		return e
+	}
+
 	m.lenMux.Lock()
 	defer m.lenMux.Unlock()
 	plan := m.preparePinLocked(lazy)
@@ -357,6 +383,17 @@ func (m *boundHotColdMap[V]) pin(
 	lazy lazyFilteredAttributes,
 	initValue func(*V, attribute.Set),
 ) [2]*boundEntry[V] {
+	// Lock-free fast path when both buffers already hold a fully bound
+	// concrete entry. Keeps pending-bound and overflow entries on the locked
+	// path and avoids deadlocking when a ReservoirFunc re-entrantly binds an
+	// already-bound concrete series.
+	d := lazy.Distinct()
+	if e0, ok := m.hotColdValMap[0].loadFullyBoundConcrete(d); ok {
+		if e1, ok := m.hotColdValMap[1].loadFullyBoundConcrete(d); ok {
+			return [2]*boundEntry[V]{e0, e1}
+		}
+	}
+
 	m.pinMux.Lock()
 	defer m.pinMux.Unlock()
 

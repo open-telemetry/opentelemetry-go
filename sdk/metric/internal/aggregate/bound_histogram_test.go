@@ -1935,6 +1935,239 @@ func TestBoundDeltaHistogramBindBlockedBeforeBufferLocks(t *testing.T) {
 	assert.Equal(t, int64(7), byAttr[overflowSet].Sum)
 }
 
+func TestBoundHistogramReservoirFuncBindsExistingSeries(t *testing.T) {
+	temporalities := []struct {
+		name string
+		temp metricdata.Temporality
+	}{
+		{name: "Delta", temp: metricdata.DeltaTemporality},
+		{name: "Cumulative", temp: metricdata.CumulativeTemporality},
+	}
+
+	for _, tc := range temporalities {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			var agg BoundExplicitBucketHistogram[int64]
+			var bobFactoryCalls atomic.Int32
+			var nestedFromBind BoundMeasure[int64]
+			var nestedFromMeasure BoundMeasure[int64]
+			var bindOnce sync.Once
+			var measureOnce sync.Once
+
+			agg = Builder[int64]{
+				Temporality:      tc.temp,
+				Filter:           attrFltr,
+				AggregationLimit: 4, // 3 concrete + 1 overflow
+				ReservoirFunc: func(attr attribute.Set) FilteredExemplarReservoir[int64] {
+					switch attr {
+					case fltrBob:
+						bobFactoryCalls.Add(1)
+					case fltrAlice:
+						bindOnce.Do(func() {
+							nestedFromBind = agg.Bind(bob)
+						})
+					case attribute.NewSet(userCarol):
+						measureOnce.Do(func() {
+							nestedFromMeasure = agg.Bind(bob)
+						})
+					}
+					return NewFilteredExemplarReservoir[int64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(1),
+					)
+				},
+			}.BoundExplicitBucketHistogram(bounds, false, false)
+
+			// Pre-bind bob so it is fully bound before alice/carol invoke ReservoirFunc.
+			bmBob := agg.Bind(bob)
+			initialBobCalls := bobFactoryCalls.Load()
+
+			bindDone := make(chan BoundMeasure[int64], 1)
+			go func() {
+				bindDone <- agg.Bind(alice)
+			}()
+
+			var bmAlice BoundMeasure[int64]
+			select {
+			case bmAlice = <-bindDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Bind(alice) deadlocked when ReservoirFunc bound existing series bob")
+			}
+
+			measureDone := make(chan struct{})
+			go func() {
+				defer close(measureDone)
+				agg.Measure(ctx, 11, carol)
+			}()
+			select {
+			case <-measureDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Measure(carol) deadlocked when ReservoirFunc bound existing series bob")
+			}
+
+			require.NotNil(t, nestedFromBind)
+			require.NotNil(t, nestedFromMeasure)
+			assert.Equal(t, initialBobCalls, bobFactoryCalls.Load(),
+				"re-binding already-bound concrete series must not invoke ReservoirFunc")
+
+			bmBob(ctx, 2)
+			nestedFromBind(ctx, 3)
+			nestedFromMeasure(ctx, 4)
+			bmAlice(ctx, 7)
+
+			var dest metricdata.Aggregation
+			require.Equal(t, 3, agg.ComputeAggregation(&dest))
+			h, ok := dest.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			byAttr := make(map[attribute.Set]metricdata.HistogramDataPoint[int64], len(h.DataPoints))
+			for _, dp := range h.DataPoints {
+				byAttr[dp.Attributes] = dp
+			}
+			assert.Equal(t, uint64(3), byAttr[fltrBob].Count)
+			assert.Equal(t, int64(9), byAttr[fltrBob].Sum)
+			assert.Equal(t, uint64(1), byAttr[fltrAlice].Count)
+			assert.Equal(t, int64(7), byAttr[fltrAlice].Sum)
+			assert.Equal(t, uint64(1), byAttr[attribute.NewSet(userCarol)].Count)
+			assert.Equal(t, int64(11), byAttr[attribute.NewSet(userCarol)].Sum)
+
+			if tc.temp == metricdata.DeltaTemporality {
+				// Cycle 2 verifies the fast-path closures also share buffer 1 after swap.
+				bmBob(ctx, 5)
+				nestedFromBind(ctx, 6)
+				nestedFromMeasure(ctx, 7)
+
+				require.Equal(t, 1, agg.ComputeAggregation(&dest))
+				h = dest.(metricdata.Histogram[int64])
+				require.Len(t, h.DataPoints, 1)
+				assert.Equal(t, fltrBob, h.DataPoints[0].Attributes)
+				assert.Equal(t, uint64(3), h.DataPoints[0].Count)
+				assert.Equal(t, int64(18), h.DataPoints[0].Sum)
+			}
+		})
+	}
+
+	t.Run("PendingAndOverflowStayOnLockedPath", func(t *testing.T) {
+		lazyAlice := newLazyFilteredAttributes(alice, attrFltr)
+		lazyBob := newLazyFilteredAttributes(bob, attrFltr)
+		lazyOverflow := newLazyFilteredAttributes(overflowSet, nil)
+		noopInit := func(*histogramPoint[int64], attribute.Set) {}
+
+		// Cumulative: unbound and overflowSet stay on locked path.
+		var m boundLimitedSyncMap[histogramPoint[int64]]
+		m.aggLimit = 2
+
+		unbound := &boundEntry[histogramPoint[int64]]{}
+		unbound.setCycle(0)
+		m.Store(fltrAlice.Equivalent(), unbound)
+		m.len = 1
+
+		overflow := &boundEntry[histogramPoint[int64]]{}
+		overflow.setBound()
+		m.Store(overflowSet.Equivalent(), overflow)
+		m.len++
+		m.boundOverflow = true
+		m.hasOverflowEntry = true
+
+		m.lenMux.Lock()
+		unboundDone := make(chan *boundEntry[histogramPoint[int64]], 1)
+		go func() { unboundDone <- m.pin(lazyAlice, noopInit) }()
+		overflowDone := make(chan *boundEntry[histogramPoint[int64]], 1)
+		go func() { overflowDone <- m.pin(lazyOverflow, noopInit) }()
+
+		select {
+		case <-unboundDone:
+			m.lenMux.Unlock()
+			t.Fatal("unbound entry must not bypass lenMux")
+		case <-overflowDone:
+			m.lenMux.Unlock()
+			t.Fatal("overflowSet entry must not bypass lenMux")
+		case <-time.After(10 * time.Millisecond):
+		}
+		m.lenMux.Unlock()
+
+		assert.Same(t, unbound, <-unboundDone)
+		assert.Same(t, overflow, <-overflowDone)
+
+		// Now alice is fully bound; pin(alice) completes without lenMux.
+		m.lenMux.Lock()
+		cumFastDone := make(chan *boundEntry[histogramPoint[int64]], 1)
+		go func() { cumFastDone <- m.pin(lazyAlice, noopInit) }()
+		var got *boundEntry[histogramPoint[int64]]
+		select {
+		case got = <-cumFastDone:
+			m.lenMux.Unlock()
+		case <-time.After(5 * time.Second):
+			m.lenMux.Unlock()
+			t.Fatal("fully bound cumulative entry deadlocked on lenMux")
+		}
+		assert.Same(t, unbound, got)
+
+		// Delta: requires both buffers to hold a fully bound concrete entry.
+		var hc boundHotColdMap[histogramPoint[int64]]
+		hc.init(3)
+		e0 := &boundEntry[histogramPoint[int64]]{}
+		e0.setBound()
+		e1 := &boundEntry[histogramPoint[int64]]{}
+		e1.setPendingBound()
+		hc.hotColdValMap[0].Store(fltrBob.Equivalent(), e0)
+		hc.hotColdValMap[0].len = 1
+		hc.hotColdValMap[1].Store(fltrBob.Equivalent(), e1)
+
+		ov0 := &boundEntry[histogramPoint[int64]]{}
+		ov0.setBound()
+		ov1 := &boundEntry[histogramPoint[int64]]{}
+		ov1.setBound()
+		hc.hotColdValMap[0].Store(overflowSet.Equivalent(), ov0)
+		hc.hotColdValMap[0].len++
+		hc.hotColdValMap[0].boundOverflow = true
+		hc.hotColdValMap[0].hasOverflowEntry = true
+		hc.hotColdValMap[1].Store(overflowSet.Equivalent(), ov1)
+		hc.hotColdValMap[1].len++
+		hc.hotColdValMap[1].boundOverflow = true
+		hc.hotColdValMap[1].hasOverflowEntry = true
+
+		hc.pinMux.Lock()
+		pendingDone := make(chan [2]*boundEntry[histogramPoint[int64]], 1)
+		go func() { pendingDone <- hc.pin(lazyBob, noopInit) }()
+		deltaOvDone := make(chan [2]*boundEntry[histogramPoint[int64]], 1)
+		go func() { deltaOvDone <- hc.pin(lazyOverflow, noopInit) }()
+
+		select {
+		case <-pendingDone:
+			hc.pinMux.Unlock()
+			t.Fatal("delta pending-bound entry must not bypass pinMux")
+		case <-deltaOvDone:
+			hc.pinMux.Unlock()
+			t.Fatal("delta overflowSet entry must not bypass pinMux")
+		case <-time.After(10 * time.Millisecond):
+		}
+		hc.pinMux.Unlock()
+
+		gotPending := <-pendingDone
+		assert.Same(t, e0, gotPending[0])
+		assert.Same(t, e1, gotPending[1])
+		gotOv := <-deltaOvDone
+		assert.Same(t, ov0, gotOv[0])
+		assert.Same(t, ov1, gotOv[1])
+
+		// Once buffer 1 is activated (fully bound), pin(bob) completes without pinMux.
+		e1.setBound()
+		hc.pinMux.Lock()
+		deltaFastDone := make(chan [2]*boundEntry[histogramPoint[int64]], 1)
+		go func() { deltaFastDone <- hc.pin(lazyBob, noopInit) }()
+		var gotFast [2]*boundEntry[histogramPoint[int64]]
+		select {
+		case gotFast = <-deltaFastDone:
+			hc.pinMux.Unlock()
+		case <-time.After(5 * time.Second):
+			hc.pinMux.Unlock()
+			t.Fatal("fully bound delta entry deadlocked on pinMux")
+		}
+		assert.Same(t, e0, gotFast[0])
+		assert.Same(t, e1, gotFast[1])
+	})
+}
+
 func TestBoundDeltaHistogramReservoirCollectCallsBind(t *testing.T) {
 	fltrCarol := attribute.NewSet(userCarol)
 
