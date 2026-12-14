@@ -166,7 +166,7 @@ func TestFloat64CounterFinishFanout(t *testing.T) {
 
 func TestFloat64CounterFinishUnsupportedAggregation(t *testing.T) {
 	for _, agg := range []sdkmetric.Aggregation{
-		sdkmetric.AggregationDrop{}, sdkmetric.AggregationExplicitBucketHistogram{},
+		sdkmetric.AggregationDrop{}, sdkmetric.AggregationBase2ExponentialHistogram{MaxSize: 160, MaxScale: 20},
 	} {
 		t.Run(fmt.Sprintf("%T", agg), func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
@@ -191,7 +191,7 @@ func TestFloat64CounterFinishUnsupportedAggregation(t *testing.T) {
 			} else {
 				require.Len(t, after.ScopeMetrics, 1)
 				require.Len(t, after.ScopeMetrics[0].Metrics, 1)
-				hist, ok := after.ScopeMetrics[0].Metrics[0].Data.(metricdata.Histogram[float64])
+				hist, ok := after.ScopeMetrics[0].Metrics[0].Data.(metricdata.ExponentialHistogram[float64])
 				require.True(t, ok)
 				require.Len(t, hist.DataPoints, 1)
 				assert.Equal(t, uint64(1), hist.DataPoints[0].Count)

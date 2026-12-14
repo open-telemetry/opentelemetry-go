@@ -14,12 +14,11 @@ import (
 )
 
 type finishLastValuePoint[N int64 | float64] struct {
-	lifecycle     finish.Lifecycle
-	value         atomicN[N]
-	attrs         attribute.Set
-	start         time.Time
-	dropExemplars bool
-	reservoir     FilteredExemplarReservoir[N]
+	lifecycle finish.Lifecycle
+	value     atomicN[N]
+	attrs     attribute.Set
+	start     time.Time
+	reservoir finishExemplarReservoir[N]
 }
 
 func newFinishLastValuePoint[N int64 | float64](
@@ -27,12 +26,10 @@ func newFinishLastValuePoint[N int64 | float64](
 	reservoir func(attribute.Set) FilteredExemplarReservoir[N],
 ) *finishLastValuePoint[N] {
 	r := reservoir(attrs)
-	_, drop := r.(*dropRes[N])
 	point := &finishLastValuePoint[N]{
-		attrs:         attrs,
-		start:         now(),
-		dropExemplars: drop,
-		reservoir:     r,
+		attrs:     attrs,
+		start:     now(),
+		reservoir: newFinishExemplarReservoir(r),
 	}
 	return point
 }
@@ -70,12 +67,7 @@ func (v *finishLastValuePoint[N]) measureAcquired(
 	measurement finish.Measurement,
 ) {
 	v.value.Store(value)
-	if v.dropExemplars {
-		measurement.Release()
-		return
-	}
-	defer measurement.Release()
-	v.reservoir.Offer(ctx, value, lazy)
+	v.reservoir.offer(ctx, value, lazy, measurement)
 }
 
 func (v *finishLastValuePoint[N]) finish(t time.Time) {
@@ -117,20 +109,22 @@ func (v *finishLastValuePoint[N]) collect(
 	start time.Time,
 	collection finish.Collection,
 ) (metricdata.DataPoint[N], bool) {
-	defer collection.Complete()
-
 	dp := metricdata.DataPoint[N]{
 		Attributes: v.attrs,
 		StartTime:  start,
 		Time:       collection.Time(),
 		Value:      v.value.Load(),
 	}
-	collectExemplars(&dp.Exemplars, v.reservoir.Collect)
-	return dp, collection.ShouldRetire()
+	retire := collection.ShouldRetire()
+	v.reservoir.collect(&dp.Exemplars, collection)
+	return dp, retire
 }
 
 func (v *finishLastValuePoint[N]) shutdown(ctx context.Context) error {
-	return v.lifecycle.Retire(ctx)
+	if err := v.lifecycle.Retire(ctx); err != nil {
+		return err
+	}
+	return v.reservoir.shutdown(ctx)
 }
 
 // FinishLastValue contains the operations of a finish-aware LastValue aggregation.
@@ -221,6 +215,8 @@ func (s *finishLastValue[N]) measure(
 				}
 				return
 			}
+			// Collection can retire overflow before draining exemplar callbacks.
+			s.values.CompareAndDelete(point.attrs.Equivalent(), point)
 			continue
 		}
 		if point.measure(ctx, value, lazy) {

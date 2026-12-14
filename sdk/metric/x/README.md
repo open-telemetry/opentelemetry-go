@@ -11,8 +11,15 @@ They may be changed in backwards-incompatible ways, or removed entirely.
 
 ## Features
 
+- [Finish](#finish)
 - [MeterConfigurator](#meterconfigurator)
 - [View Enabled and Opt-In Instruments](#view-enabled-and-opt-in-instruments)
+
+### Finish
+
+[`WithFinish`](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/metric/x#WithFinish) enables experimental Finish support for synchronous instruments, including explicit bucket Histograms.
+Finish matches each stream's exact attribute set after View filtering; recordings merged by a View share one lifecycle.
+See the option documentation for supported aggregations and restrictions, and the [Histogram example](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/metric/x#example-WithFinish-Histogram) for usage.
 
 ### MeterConfigurator
 

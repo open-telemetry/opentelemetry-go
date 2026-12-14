@@ -118,3 +118,37 @@ func (i *float64UpDownCounter) Finish(_ context.Context, attrs ...attribute.KeyV
 		f(attrs, t)
 	}
 }
+
+type int64Histogram struct {
+	metric.Int64Histogram
+	finishers []Func
+}
+
+// NewInt64Histogram decorates histogram with Finish support.
+func NewInt64Histogram(histogram metric.Int64Histogram, finishers []Func) metric.Int64Histogram {
+	return &int64Histogram{Int64Histogram: histogram, finishers: finishers}
+}
+
+func (i *int64Histogram) Finish(_ context.Context, attrs ...attribute.KeyValue) {
+	t := time.Now()
+	for _, f := range i.finishers {
+		f(attrs, t)
+	}
+}
+
+type float64Histogram struct {
+	metric.Float64Histogram
+	finishers []Func
+}
+
+// NewFloat64Histogram decorates histogram with Finish support.
+func NewFloat64Histogram(histogram metric.Float64Histogram, finishers []Func) metric.Float64Histogram {
+	return &float64Histogram{Float64Histogram: histogram, finishers: finishers}
+}
+
+func (i *float64Histogram) Finish(_ context.Context, attrs ...attribute.KeyValue) {
+	t := time.Now()
+	for _, f := range i.finishers {
+		f(attrs, t)
+	}
+}

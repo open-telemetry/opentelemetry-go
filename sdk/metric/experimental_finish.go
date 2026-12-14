@@ -23,6 +23,8 @@ type factory struct {
 	float64UpDownCounters cacheWithErr[instID, metric.Float64UpDownCounter]
 	int64Gauges           cacheWithErr[instID, metric.Int64Gauge]
 	float64Gauges         cacheWithErr[instID, metric.Float64Gauge]
+	int64Histograms       cacheWithErr[instID, metric.Int64Histogram]
+	float64Histograms     cacheWithErr[instID, metric.Float64Histogram]
 }
 
 var _ finish.Factory = (*factory)(nil)
@@ -47,6 +49,7 @@ func (f *factory) Int64Counter(name string, options ...metric.Int64CounterOption
 			inst,
 			defaultAttributes(options),
 			isOptIn(options),
+			nil,
 			f.registry.Register,
 		)
 		return finish.NewInt64Counter(
@@ -80,6 +83,7 @@ func (f *factory) Float64Counter(name string, options ...metric.Float64CounterOp
 			inst,
 			defaultAttributes(options),
 			isOptIn(options),
+			nil,
 			f.registry.Register,
 		)
 		return finish.NewFloat64Counter(
@@ -116,6 +120,7 @@ func (f *factory) Int64UpDownCounter(
 			inst,
 			defaultAttributes(options),
 			isOptIn(options),
+			nil,
 			f.registry.Register,
 		)
 		return finish.NewInt64UpDownCounter(
@@ -152,6 +157,7 @@ func (f *factory) Float64UpDownCounter(
 			inst,
 			defaultAttributes(options),
 			isOptIn(options),
+			nil,
 			f.registry.Register,
 		)
 		return finish.NewFloat64UpDownCounter(
@@ -185,6 +191,7 @@ func (f *factory) Int64Gauge(name string, options ...metric.Int64GaugeOption) (m
 			inst,
 			defaultAttributes(options),
 			isOptIn(options),
+			nil,
 			f.registry.Register,
 		)
 		return finish.NewInt64Gauge(
@@ -218,6 +225,7 @@ func (f *factory) Float64Gauge(name string, options ...metric.Float64GaugeOption
 			inst,
 			defaultAttributes(options),
 			isOptIn(options),
+			nil,
 			f.registry.Register,
 		)
 		return finish.NewFloat64Gauge(
@@ -231,6 +239,89 @@ func (f *factory) Float64Gauge(name string, options ...metric.Float64GaugeOption
 	return gauge, validateInstrumentName(name)
 }
 
+func (f *factory) Int64Histogram(name string, options ...metric.Int64HistogramOption) (metric.Int64Histogram, error) {
+	cfg := metric.NewInt64HistogramConfig(options...)
+	histogram, err := f.int64Histograms.Lookup(instID{
+		Name:        name,
+		Description: cfg.Description(),
+		Unit:        cfg.Unit(),
+		Kind:        InstrumentKindHistogram,
+	}, func() (metric.Int64Histogram, error) {
+		boundaries := cfg.ExplicitBucketBoundaries()
+		aggError := AggregationExplicitBucketHistogram{Boundaries: boundaries}.err()
+		if aggError != nil {
+			// Match the stable SDK's fallback for invalid boundary advice.
+			boundaries = nil
+		}
+		inst := Instrument{
+			Name:        name,
+			Description: cfg.Description(),
+			Unit:        cfg.Unit(),
+			Kind:        InstrumentKindHistogram,
+			Scope:       f.meter.scope,
+		}
+		measures, finishers, err := finishAggregators(
+			f.meter.int64Resolver,
+			inst,
+			defaultAttributes(options),
+			isOptIn(options),
+			boundaries,
+			f.registry.Register,
+		)
+		return finish.NewInt64Histogram(
+			&int64Inst{measures: measures},
+			finishers,
+		), errors.Join(aggError, err)
+	})
+	if err != nil {
+		return histogram, err
+	}
+	return histogram, validateInstrumentName(name)
+}
+
+func (f *factory) Float64Histogram(
+	name string,
+	options ...metric.Float64HistogramOption,
+) (metric.Float64Histogram, error) {
+	cfg := metric.NewFloat64HistogramConfig(options...)
+	histogram, err := f.float64Histograms.Lookup(instID{
+		Name:        name,
+		Description: cfg.Description(),
+		Unit:        cfg.Unit(),
+		Kind:        InstrumentKindHistogram,
+	}, func() (metric.Float64Histogram, error) {
+		boundaries := cfg.ExplicitBucketBoundaries()
+		aggError := AggregationExplicitBucketHistogram{Boundaries: boundaries}.err()
+		if aggError != nil {
+			// Match the stable SDK's fallback for invalid boundary advice.
+			boundaries = nil
+		}
+		inst := Instrument{
+			Name:        name,
+			Description: cfg.Description(),
+			Unit:        cfg.Unit(),
+			Kind:        InstrumentKindHistogram,
+			Scope:       f.meter.scope,
+		}
+		measures, finishers, err := finishAggregators(
+			f.meter.float64Resolver,
+			inst,
+			defaultAttributes(options),
+			isOptIn(options),
+			boundaries,
+			f.registry.Register,
+		)
+		return finish.NewFloat64Histogram(
+			&float64Inst{measures: measures},
+			finishers,
+		), errors.Join(aggError, err)
+	})
+	if err != nil {
+		return histogram, err
+	}
+	return histogram, validateInstrumentName(name)
+}
+
 // finishAggregators adapts the SDK pipeline resolver to the
 // internal Finish implementation.
 func finishAggregators[N int64 | float64](
@@ -238,6 +329,7 @@ func finishAggregators[N int64 | float64](
 	id Instrument,
 	allowedKeys []attribute.Key,
 	optIn bool,
+	boundaries []float64,
 	registerShutdown func(func(), func(context.Context) error),
 ) ([]aggregate.Measure[N], []finish.Func, error) {
 	var (
@@ -251,9 +343,9 @@ func finishAggregators[N int64 | float64](
 			agg Aggregation,
 			kind InstrumentKind,
 		) (streamAggregation[N], error) {
-			if kind == InstrumentKindCounter || kind == InstrumentKindUpDownCounter {
+			if kind == InstrumentKindCounter || kind == InstrumentKindUpDownCounter || kind == InstrumentKindHistogram {
 				if _, ok := agg.(AggregationSum); ok {
-					sum := b.FinishSum(kind == InstrumentKindCounter)
+					sum := b.FinishSum(kind != InstrumentKindUpDownCounter)
 					registerShutdown(sum.Stop, sum.Wait)
 					return streamAggregation[N]{
 						measure: sum.Measure,
@@ -274,13 +366,28 @@ func finishAggregators[N int64 | float64](
 					}, nil
 				}
 			}
+			if histogram, ok := agg.(AggregationExplicitBucketHistogram); ok {
+				noSum := kind == InstrumentKindUpDownCounter || kind == InstrumentKindGauge
+				hist := b.FinishExplicitBucketHistogram(histogram.Boundaries, histogram.NoMinMax, noSum)
+				registerShutdown(hist.Stop, hist.Wait)
+				return streamAggregation[N]{
+					measure: hist.Measure,
+					compute: hist.ComputeAggregation,
+					finish:  hist.Finish,
+				}, nil
+			}
 			return i.newStreamAggregation(b, agg, kind)
+		}
+		readerAggregation := i.readerDefaultAggregation(id.Kind)
+		if histogram, ok := readerAggregation.(AggregationExplicitBucketHistogram); ok && boundaries != nil {
+			histogram.Boundaries = boundaries
+			readerAggregation = histogram
 		}
 		e := i.forEachStream(streamConfig[N]{
 			inst:              id,
 			allowedKeys:       allowedKeys,
 			optIn:             optIn,
-			readerAggregation: i.readerDefaultAggregation(id.Kind),
+			readerAggregation: readerAggregation,
 			newAggregation:    newAggregation,
 			yield: func(agg aggVal[N]) {
 				measures = append(measures, agg.Measure)

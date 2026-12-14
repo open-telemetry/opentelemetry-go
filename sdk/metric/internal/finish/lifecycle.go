@@ -47,7 +47,7 @@ type Lifecycle struct {
 
 // Measurement represents admission to update one metric-series lifetime. A
 // successful call to Lifecycle.AcquireMeasurement returns a Measurement, which
-// must be released exactly once after the aggregate and exemplars are updated.
+// must be released exactly once after the protected state is updated.
 type Measurement struct {
 	lifecycle *Lifecycle
 }
@@ -59,7 +59,7 @@ func (m Measurement) Release() {
 
 // Collection describes an exclusive collection phase for a metric-series
 // lifetime. A Collection returned with true by a Lifecycle collection method
-// must be completed exactly once after the aggregate and exemplars are read.
+// must be completed exactly once after the protected state is read.
 type Collection struct {
 	lifecycle *Lifecycle
 	time      time.Time
@@ -91,7 +91,7 @@ func (c Collection) Complete() {
 // AcquireMeasurement reserves this series lifetime for a measurement. It waits
 // for an in-progress collection and returns false only if the lifetime is
 // retired. A successful acquisition must be paired with exactly one call to
-// Measurement.Release after the aggregate and exemplars are updated.
+// Measurement.Release after the protected state is updated.
 func (l *Lifecycle) AcquireMeasurement() (Measurement, bool) {
 	for {
 		// Increment before checking state so a collection either waits for this
@@ -122,7 +122,7 @@ func (l *Lifecycle) AcquireMeasurement() (Measurement, bool) {
 // atomically makes the lifetime shared. A shared lifetime cannot be finished.
 // It waits for an in-progress collection and returns false only if the lifetime
 // is retired. A successful acquisition must be paired with exactly one call to
-// Measurement.Release after the aggregate and exemplars are updated.
+// Measurement.Release after the protected state is updated.
 func (l *Lifecycle) AcquireSharedMeasurement() (Measurement, bool) {
 	for {
 		// Increment before checking state so a collection either waits for this

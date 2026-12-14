@@ -14,9 +14,11 @@ import (
 //
 // The attributes passed to [Finisher.Finish] are matched as a complete
 // collection, not as a subset. Attribute order does not affect identity, and
-// duplicate keys use last-value-wins semantics. Calling Finish without
-// attributes identifies only the series recorded without attributes; it does
-// not select every series.
+// duplicate keys use last-value-wins semantics. Matching uses each stream's
+// exact attribute set after filtering. Recordings merged by an attribute filter
+// share one lifecycle. Calling Finish without attributes identifies the empty
+// filtered attribute set, including recordings whose attributes were all
+// filtered out; it does not select every series.
 //
 // Finishing an unknown, already-finished, dropped, or unsupported series is a
 // no-op. Finishing attributes mapped to a shared cardinality-overflow series

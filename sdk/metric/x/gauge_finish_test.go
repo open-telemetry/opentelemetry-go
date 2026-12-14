@@ -298,7 +298,7 @@ func testGaugeFinishOverflow[N int64 | float64](t *testing.T) {
 }
 
 func testGaugeFinishFallback[N int64 | float64](t *testing.T) {
-	for _, agg := range []sdkmetric.Aggregation{sdkmetric.AggregationDrop{}, sdkmetric.AggregationExplicitBucketHistogram{}, sdkmetric.AggregationBase2ExponentialHistogram{MaxSize: 160, MaxScale: 20}} {
+	for _, agg := range []sdkmetric.Aggregation{sdkmetric.AggregationDrop{}, sdkmetric.AggregationBase2ExponentialHistogram{MaxSize: 160, MaxScale: 20}} {
 		t.Run(fmt.Sprintf("%T", agg), func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			provider := sdkmetric.NewMeterProvider(
@@ -325,10 +325,6 @@ func testGaugeFinishFallback[N int64 | float64](t *testing.T) {
 			require.Len(t, rm.ScopeMetrics, 1)
 			require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
 			switch hist := rm.ScopeMetrics[0].Metrics[0].Data.(type) {
-			case metricdata.Histogram[N]:
-				require.Len(t, hist.DataPoints, 1)
-				assert.Equal(t, uint64(1), hist.DataPoints[0].Count)
-				assert.Zero(t, hist.DataPoints[0].Sum, "negative-capable instruments must omit the sum")
 			case metricdata.ExponentialHistogram[N]:
 				require.Len(t, hist.DataPoints, 1)
 				assert.Equal(t, uint64(1), hist.DataPoints[0].Count)

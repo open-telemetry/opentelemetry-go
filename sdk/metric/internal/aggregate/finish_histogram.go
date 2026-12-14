@@ -18,10 +18,9 @@ import (
 type finishHistogramPoint[N int64 | float64] struct {
 	lifecycle finish.Lifecycle
 	histogramPointCounters[N]
-	attrs         attribute.Set
-	start         time.Time
-	dropExemplars bool
-	reservoir     FilteredExemplarReservoir[N]
+	attrs     attribute.Set
+	start     time.Time
+	reservoir finishExemplarReservoir[N]
 }
 
 func newFinishHistogramPoint[N int64 | float64](
@@ -30,18 +29,19 @@ func newFinishHistogramPoint[N int64 | float64](
 	reservoir func(attribute.Set) FilteredExemplarReservoir[N],
 ) *finishHistogramPoint[N] {
 	r := reservoir(attrs)
-	_, drop := r.(*dropRes[N])
 	return &finishHistogramPoint[N]{
 		histogramPointCounters: histogramPointCounters[N]{counts: make([]atomic.Uint64, buckets)},
 		attrs:                  attrs,
 		start:                  now(),
-		dropExemplars:          drop,
-		reservoir:              r,
+		reservoir:              newFinishExemplarReservoir(r),
 	}
 }
 
 func (p *finishHistogramPoint[N]) shutdown(ctx context.Context) error {
-	return p.lifecycle.Retire(ctx)
+	if err := p.lifecycle.Retire(ctx); err != nil {
+		return err
+	}
+	return p.reservoir.shutdown(ctx)
 }
 
 // FinishExplicitBucketHistogram contains the operations of a Finish-aware
@@ -156,12 +156,7 @@ func (s *finishHistogram[N]) measureAcquired(
 	if !s.noSum {
 		point.total.add(value)
 	}
-	if point.dropExemplars {
-		measurement.Release()
-		return
-	}
-	defer measurement.Release()
-	point.reservoir.Offer(ctx, value, lazy)
+	point.reservoir.offer(ctx, value, lazy, measurement)
 }
 
 func (s *finishHistogram[N]) retireAndDelete(point *finishHistogramPoint[N]) {
@@ -245,9 +240,7 @@ func (s *finishHistogram[N]) collectPoint(
 	if !ok {
 		return false, false
 	}
-	defer collection.Complete()
-	// Lifecycle admission keeps the bucket counts, sum, extrema, and exemplars
-	// in one measurement snapshot without an additional hot/cold buffer.
+	// Copy numeric state before reopening admission for exemplar callbacks.
 	dest.Attributes = point.attrs
 	dest.StartTime = start
 	dest.Time = collection.Time()
@@ -263,8 +256,9 @@ func (s *finishHistogram[N]) collectPoint(
 		dest.Min = metricdata.NewExtrema(point.minMax.minimum.Load())
 		dest.Max = metricdata.NewExtrema(point.minMax.maximum.Load())
 	}
-	collectExemplars(&dest.Exemplars, point.reservoir.Collect)
-	return true, collection.ShouldRetire()
+	retire := collection.ShouldRetire()
+	point.reservoir.collect(&dest.Exemplars, collection)
+	return true, retire
 }
 
 // Snapshot before retiring series so newly reclaimed slots cannot expand this
