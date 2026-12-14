@@ -16,7 +16,7 @@ import (
 )
 
 type finishHistogramPoint[N int64 | float64] struct {
-	lifecycle finish.SnapshotLifecycle
+	lifecycle finish.Lifecycle
 	histogramPointCounters[N]
 	attrs         attribute.Set
 	start         time.Time
@@ -230,7 +230,7 @@ func (s *finishHistogram[N]) collectPoint(
 	start, at time.Time,
 	bounds []float64,
 ) (bool, bool) {
-	var collection finish.SnapshotCollection
+	var collection finish.Collection
 	var ok bool
 	if s.temporality == metricdata.DeltaTemporality {
 		collection, ok = point.lifecycle.BeginDeltaCollection(at)
@@ -245,8 +245,9 @@ func (s *finishHistogram[N]) collectPoint(
 	if !ok {
 		return false, false
 	}
-	// Close admission only while copying numeric state. Exemplar callbacks may
-	// synchronously record into this same stream.
+	defer collection.Complete()
+	// Lifecycle admission keeps the bucket counts, sum, extrema, and exemplars
+	// in one measurement snapshot without an additional hot/cold buffer.
 	dest.Attributes = point.attrs
 	dest.StartTime = start
 	dest.Time = collection.Time()
@@ -262,10 +263,8 @@ func (s *finishHistogram[N]) collectPoint(
 		dest.Min = metricdata.NewExtrema(point.minMax.minimum.Load())
 		dest.Max = metricdata.NewExtrema(point.minMax.maximum.Load())
 	}
-	retire := collection.ShouldRetire()
-	collection.Complete()
 	collectExemplars(&dest.Exemplars, point.reservoir.Collect)
-	return true, retire
+	return true, collection.ShouldRetire()
 }
 
 // Snapshot before retiring series so newly reclaimed slots cannot expand this
