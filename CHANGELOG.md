@@ -25,6 +25,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- Allow unused tracers to be garbage collected and remove stale cache entries during tracer creation in the `go.opentelemetry.io/otel/sdk` module. (#9781)
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
 - Cancel an in-flight export when the context passed to `Shutdown` is done in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`, instead of blocking until the export finishes. (#9718)
