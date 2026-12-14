@@ -5,6 +5,7 @@ package aggregate
 
 import (
 	"context"
+	"math"
 	"sort"
 	"sync/atomic"
 	"testing"
@@ -607,6 +608,43 @@ func TestHistogramMinMaxUnset(t *testing.T) {
 	assert.False(t, defined, "Min should be invalid when not set")
 	_, defined = eh.DataPoints[0].Max.Value()
 	assert.False(t, defined, "Max should be invalid when not set")
+}
+
+func TestHistogramMinMaxIgnoresNaN(t *testing.T) {
+	for _, temporality := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		t.Run(temporality.String(), func(t *testing.T) {
+			meas, comp := Builder[float64]{
+				Temporality: temporality,
+			}.ExplicitBucketHistogram(bounds, false, false)
+
+			collect := func() metricdata.HistogramDataPoint[float64] {
+				t.Helper()
+				var dest metricdata.Aggregation
+				require.Equal(t, 1, comp(&dest))
+				return dest.(metricdata.Histogram[float64]).DataPoints[0]
+			}
+
+			// NaN recorded first must not become the minimum or maximum.
+			for _, v := range []float64{math.NaN(), 3, 2} {
+				meas(t.Context(), v, alice)
+			}
+			dp := collect()
+			assert.Equal(t, metricdata.NewExtrema(2.0), dp.Min)
+			assert.Equal(t, metricdata.NewExtrema(3.0), dp.Max)
+
+			meas(t.Context(), 4, alice)
+			dp = collect()
+			wantMin := 2.0
+			if temporality == metricdata.DeltaTemporality {
+				wantMin = 4
+			}
+			assert.Equal(t, metricdata.NewExtrema(wantMin), dp.Min)
+			assert.Equal(t, metricdata.NewExtrema(4.0), dp.Max)
+		})
+	}
 }
 
 func BenchmarkHistogram(b *testing.B) {
