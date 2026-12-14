@@ -56,7 +56,7 @@ var ErrSchemaURLConflict = errors.New("conflicting Schema URL")
 // error is returned from one or more of the Detectors. It may also return a
 // merge-conflict Resource along with an error containing
 // [ErrSchemaURLConflict] if merging Resources from the opts results in a
-// schema URL conflict (see [Resource.Merge] for more information). It is up to
+// schema URL conflict (see [Merge] for more information). It is up to
 // the caller to determine if this returned Resource should be used or not
 // based on these errors.
 func New(ctx context.Context, opts ...Option) (*Resource, error) {
