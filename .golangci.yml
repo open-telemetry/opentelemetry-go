@@ -32,10 +32,13 @@ linters:
       rules:
         auto/sdk:
           files:
-            - '!internal/global/trace.go'
-            - ~internal/global/trace_test.go
+            - '!**/internal/global/trace.go'
+            - '!**/internal/global/trace_test.go'
+            - '!**/auto/sdk/**'
           deny:
             - pkg: go.opentelemetry.io/auto/sdk
+              desc: Use the SDK maintained in this repository.
+            - pkg: go.opentelemetry.io/otel/auto/sdk$
               desc: Do not use SDK from automatic instrumentation.
         non-tests:
           files:

@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	"google.golang.org/protobuf/proto"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -398,4 +399,47 @@ func newOTelArray(key string, arrayValues []*commonpb.AnyValue) *commonpb.KeyVal
 			},
 		},
 	}
+}
+
+func TestInvalidUTF8(t *testing.T) {
+	const invalid = "test-\xff"
+
+	attrs := []attribute.KeyValue{
+		attribute.String("string", invalid),
+		attribute.String("valid", "test-é"),
+		attribute.StringSlice("string slice", []string{"ok", invalid}),
+		attribute.Slice("slice", attribute.StringValue(invalid)),
+		attribute.Map("map", attribute.String("inner", invalid)),
+		attribute.String("key-\xff", "value"),
+	}
+	got := KeyValues(attrs)
+
+	bytesOf := func(s string) *commonpb.AnyValue {
+		return &commonpb.AnyValue{Value: &commonpb.AnyValue_BytesValue{BytesValue: []byte(s)}}
+	}
+	stringOf := func(s string) *commonpb.AnyValue {
+		return &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: s}}
+	}
+	arrayOf := func(vs ...*commonpb.AnyValue) *commonpb.AnyValue {
+		return &commonpb.AnyValue{Value: &commonpb.AnyValue_ArrayValue{
+			ArrayValue: &commonpb.ArrayValue{Values: vs},
+		}}
+	}
+	want := []*commonpb.KeyValue{
+		{Key: "string", Value: bytesOf(invalid)},
+		{Key: "valid", Value: stringOf("test-é")},
+		{Key: "string slice", Value: arrayOf(stringOf("ok"), bytesOf(invalid))},
+		{Key: "slice", Value: arrayOf(bytesOf(invalid))},
+		{Key: "map", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_KvlistValue{
+			KvlistValue: &commonpb.KeyValueList{Values: []*commonpb.KeyValue{
+				{Key: "inner", Value: bytesOf(invalid)},
+			}},
+		}}},
+		{Key: "key-�", Value: stringOf("value")},
+	}
+	assert.Equal(t, want, got)
+
+	// The exported request must be encodable.
+	_, err := proto.Marshal(&commonpb.KeyValueList{Values: got})
+	assert.NoError(t, err)
 }

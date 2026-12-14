@@ -1,0 +1,28 @@
+name: makefile
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/makefile.yml"
+      - ".markdownlint.yaml" 
+      - ".markdownlint-cli2.yaml"
+      - ".markdownlintignore"
+      - "dependencies.Dockerfile"
+      - "Makefile"
+# Declare default permissions as read only.
+permissions: read-all
+jobs:
+  makefile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Markdownlint
+        run: make lint-markdown
+      - run: make check-clean-work-tree

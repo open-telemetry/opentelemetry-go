@@ -25,7 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"go.opentelemetry.io/auto/sdk"
+	"go.opentelemetry.io/otel/auto/sdk"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"

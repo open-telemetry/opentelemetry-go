@@ -230,6 +230,52 @@ func TestThrottledRetryGreaterThanMaxElapsedTime(t *testing.T) {
 	}).Error(), "max retry time would elapse: ")
 }
 
+func TestRetryDelayGreaterThanMaxElapsedTime(t *testing.T) {
+	tests := []struct {
+		name     string
+		throttle time.Duration
+		backoff  time.Duration
+	}{
+		{
+			name:     "OverflowingThrottle",
+			throttle: math.MaxInt64,
+			backoff:  time.Nanosecond,
+		},
+		{
+			name:     "BackoffLongerThanThrottle",
+			throttle: time.Second,
+			backoff:  time.Hour,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			origWait := waitFunc
+			t.Cleanup(func() { waitFunc = origWait })
+			waitFunc = func(context.Context, time.Duration) error {
+				t.Error("retry waited beyond the maximum elapsed time")
+				return assert.AnError
+			}
+
+			reqFunc := Config{
+				Enabled:         true,
+				InitialInterval: test.backoff,
+				MaxInterval:     test.backoff,
+				MaxElapsedTime:  time.Minute,
+			}.RequestFunc(func(error) (bool, time.Duration) {
+				return true, test.throttle
+			})
+
+			requestErr := errors.New("request failed")
+			err := reqFunc(t.Context(), func(context.Context) error {
+				return requestErr
+			})
+			assert.ErrorIs(t, err, requestErr)
+			assert.Contains(t, err.Error(), "max retry time would elapse")
+		})
+	}
+}
+
 func TestMaxElapsedTime(t *testing.T) {
 	ev := func(error) (bool, time.Duration) { return true, 0 }
 	delay := time.Nanosecond
@@ -244,6 +290,92 @@ func TestMaxElapsedTime(t *testing.T) {
 	assert.Contains(t, reqFunc(ctx, func(context.Context) error {
 		return assert.AnError
 	}).Error(), "max retry time")
+}
+
+func TestMaxElapsedTimeIncludesBackoff(t *testing.T) {
+	// Throttle is zero, so the backoff alone determines the delay. It doesn't
+	// fit in the remaining budget, so the retry must be abandoned before
+	// waiting instead of waiting past `MaxElapsedTime` and retrying.
+	waitErr := errors.New("wait should not be called")
+	origWait := waitFunc
+	waitFunc = func(context.Context, time.Duration) error { return waitErr }
+	t.Cleanup(func() { waitFunc = origWait })
+
+	reqFunc := Config{
+		Enabled:         true,
+		InitialInterval: time.Second,
+		MaxInterval:     time.Second,
+		MaxElapsedTime:  10 * time.Millisecond,
+	}.RequestFunc(func(error) (bool, time.Duration) { return true, 0 })
+
+	count := 0
+	err := reqFunc(t.Context(), func(context.Context) error {
+		count++
+		return assert.AnError
+	})
+
+	assert.ErrorContains(t, err, "max retry time would elapse")
+	assert.NotErrorIs(t, err, waitErr)
+	assert.Equal(t, 1, count)
+}
+
+func TestMaxElapsedTimeIncludesThrottle(t *testing.T) {
+	// The backoff fits in the remaining budget, but the larger throttle does
+	// not. The delay is max(throttle, backoff), so the retry must be abandoned
+	// before waiting instead of waiting past `MaxElapsedTime` and retrying.
+	waitErr := errors.New("wait should not be called")
+	origWait := waitFunc
+	waitFunc = func(context.Context, time.Duration) error { return waitErr }
+	t.Cleanup(func() { waitFunc = origWait })
+
+	reqFunc := Config{
+		Enabled:         true,
+		InitialInterval: time.Millisecond,
+		MaxInterval:     time.Millisecond,
+		MaxElapsedTime:  10 * time.Millisecond,
+	}.RequestFunc(func(error) (bool, time.Duration) { return true, time.Second })
+
+	count := 0
+	err := reqFunc(t.Context(), func(context.Context) error {
+		count++
+		return assert.AnError
+	})
+
+	assert.ErrorContains(t, err, "max retry time would elapse")
+	assert.NotErrorIs(t, err, waitErr)
+	assert.Equal(t, 1, count)
+}
+
+func TestMaxElapsedTimeAllowsBackoffWithinBudget(t *testing.T) {
+	// A backoff delay that fits in the retry budget must still be waited for
+	// and the request retried.
+	var waited []time.Duration
+	origWait := waitFunc
+	waitFunc = func(_ context.Context, d time.Duration) error {
+		waited = append(waited, d)
+		return nil
+	}
+	t.Cleanup(func() { waitFunc = origWait })
+
+	reqFunc := Config{
+		Enabled:         true,
+		InitialInterval: time.Millisecond,
+		MaxInterval:     time.Millisecond,
+		MaxElapsedTime:  time.Hour,
+	}.RequestFunc(func(error) (bool, time.Duration) { return true, 0 })
+
+	count := 0
+	err := reqFunc(t.Context(), func(context.Context) error {
+		count++
+		if count < 3 {
+			return assert.AnError
+		}
+		return nil
+	})
+
+	assert.NoError(t, err)
+	assert.Equal(t, 3, count)
+	assert.Len(t, waited, 2)
 }
 
 func TestRetryNotEnabled(t *testing.T) {

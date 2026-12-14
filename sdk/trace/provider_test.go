@@ -753,7 +753,7 @@ func TestTracerProviderSamplerConfigFromEnv(t *testing.T) {
 		argOptional         bool
 		description         string
 		errorType           error
-		invalidArgErrorType any
+		invalidArgErrorType error
 	}
 
 	randFloat := rand.Float64()
@@ -763,8 +763,8 @@ func TestTracerProviderSamplerConfigFromEnv(t *testing.T) {
 			sampler:             "invalid-sampler",
 			argOptional:         true,
 			description:         ParentBased(AlwaysSample()).Description(),
-			errorType:           errUnsupportedSampler("invalid-sampler"),
-			invalidArgErrorType: func() *errUnsupportedSampler { e := errUnsupportedSampler("invalid-sampler"); return &e }(),
+			errorType:           errUnsupportedSampler,
+			invalidArgErrorType: errUnsupportedSampler,
 		},
 		{
 			sampler:     "always_on",
@@ -797,7 +797,7 @@ func TestTracerProviderSamplerConfigFromEnv(t *testing.T) {
 			sampler:             "traceidratio",
 			argOptional:         true,
 			description:         TraceIDRatioBased(1.0).Description(),
-			invalidArgErrorType: new(samplerArgParseError),
+			invalidArgErrorType: errInvalidSamplerArg,
 		},
 		{
 			sampler:     "parentbased_always_on",
@@ -830,7 +830,7 @@ func TestTracerProviderSamplerConfigFromEnv(t *testing.T) {
 			sampler:             "parentbased_traceidratio",
 			argOptional:         true,
 			description:         ParentBased(TraceIDRatioBased(1.0)).Description(),
-			invalidArgErrorType: new(samplerArgParseError),
+			invalidArgErrorType: errInvalidSamplerArg,
 		},
 	}
 
@@ -926,21 +926,12 @@ func TestTracerProviderSamplerConfigFromEnvEmptyValues(t *testing.T) {
 	}
 }
 
-func testStoredError(t *testing.T, target any) {
+func testStoredError(t *testing.T, target error) {
 	t.Helper()
 
-	if assert.Len(t, handler.errs, 1) && assert.Error(t, handler.errs[0]) {
-		err := handler.errs[0]
-
-		require.Implements(t, (*error)(nil), target)
-		require.Error(t, target.(error))
-
+	if assert.Len(t, handler.errs, 1) {
 		defer handler.Reset()
-		if errors.Is(err, target.(error)) {
-			return
-		}
-
-		assert.ErrorAs(t, err, target)
+		assert.ErrorIs(t, handler.errs[0], target)
 	}
 }
 

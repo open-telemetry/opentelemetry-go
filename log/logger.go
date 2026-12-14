@@ -190,8 +190,15 @@ func WithSchemaURL(schemaURL string) LoggerOption {
 	})
 }
 
-// EnabledParameters represents the payload for [Logger.Enabled].
+// EnabledParameters represents the payload for [Logger.Enabled]. It describes
+// a [Record] that may be emitted, before that Record is constructed. As
+// explained in [Logger.Enabled], it may hold only partial information about the
+// Record.
 type EnabledParameters struct {
-	Severity  Severity
+	// Severity is the severity the Record is expected to have. The zero value,
+	// [SeverityUndefined], means the severity is not provided.
+	Severity Severity
+	// EventName is the event name the Record is expected to have. The empty
+	// string means the event name is not provided.
 	EventName string
 }

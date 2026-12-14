@@ -6,8 +6,10 @@ package log
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -21,6 +23,8 @@ import (
 )
 
 const (
+	minLoggerCacheSweepInterval = 64
+
 	defaultAttrCntLim      = 128
 	defaultAttrValLenLim   = -1
 	defaultAttrValDepthLim = 64
@@ -88,8 +92,10 @@ type LoggerProvider struct {
 	attributeValueDepthLimit  int
 	allowDupKeys              bool
 
-	loggersMu sync.Mutex
-	loggers   map[instrumentation.Scope]*logger
+	loggersMu                   sync.Mutex
+	loggers                     map[instrumentation.Scope]weak.Pointer[logger]
+	loggerCacheMissesUntilSweep int
+	loggerCachePeakSize         int
 
 	stopped                   atomic.Bool
 	processorOperationsMu     sync.Mutex
@@ -158,19 +164,45 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 	p.loggersMu.Lock()
 	defer p.loggersMu.Unlock()
 
-	if p.loggers == nil {
-		l := newLogger(p, scope)
-		p.loggers = map[instrumentation.Scope]*logger{scope: l}
+	if l := p.loggers[scope].Value(); l != nil {
 		return l
 	}
 
-	l, ok := p.loggers[scope]
-	if !ok {
-		l = newLogger(p, scope)
-		p.loggers[scope] = l
+	if p.loggers == nil {
+		// Initialize the cache lazily so the zero-value provider can create loggers.
+		p.loggers = make(map[instrumentation.Scope]weak.Pointer[logger])
+		p.loggerCacheMissesUntilSweep = minLoggerCacheSweepInterval
+	}
+	p.loggerCacheMissesUntilSweep--
+	if p.loggerCacheMissesUntilSweep == 0 {
+		p.sweepLoggers()
 	}
 
+	l := newLogger(p, scope)
+	p.loggers[scope] = weak.Make(l)
 	return l
+}
+
+// sweepLoggers removes stale entries and resets the sweep interval.
+// The caller must hold loggersMu.
+func (p *LoggerProvider) sweepLoggers() {
+	// Sweeps delete entries, so the size before deletion captures any new peak.
+	p.loggerCachePeakSize = max(p.loggerCachePeakSize, len(p.loggers))
+	for scope, ptr := range p.loggers {
+		if ptr.Value() == nil {
+			delete(p.loggers, scope)
+		}
+	}
+	size := len(p.loggers)
+	if 4*size < p.loggerCachePeakSize {
+		// Rebuild below 25% occupancy to release the backing storage.
+		loggers := make(map[instrumentation.Scope]weak.Pointer[logger], size)
+		maps.Copy(loggers, p.loggers)
+		p.loggers = loggers
+		p.loggerCachePeakSize = size
+	}
+	// Space sweeps out by cache size to amortize the cost of the scan.
+	p.loggerCacheMissesUntilSweep = max(minLoggerCacheSweepInterval, size)
 }
 
 func (p *LoggerProvider) attrValueDepthLimit() int {

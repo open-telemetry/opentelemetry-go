@@ -4,6 +4,7 @@
 package metric
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -43,6 +44,20 @@ func TestAggregationErr(t *testing.T) {
 		assert.ErrorIs(t, AggregationExplicitBucketHistogram{
 			Boundaries: []float64{0, 1, 2, 1, 3, 4},
 		}.err(), errAgg)
+
+		for _, tc := range []struct {
+			name       string
+			boundaries []float64
+		}{
+			{name: "OnlyNaN", boundaries: []float64{math.NaN()}},
+			{name: "NaNFirst", boundaries: []float64{math.NaN(), 1}},
+			{name: "NaNMiddle", boundaries: []float64{1, math.NaN(), 10}},
+			{name: "NaNLast", boundaries: []float64{1, math.NaN()}},
+		} {
+			t.Run("NaNBoundary/"+tc.name, func(t *testing.T) {
+				assert.ErrorIs(t, AggregationExplicitBucketHistogram{Boundaries: tc.boundaries}.err(), errAgg)
+			})
+		}
 	})
 
 	t.Run("ExponentialHistogramOperation", func(t *testing.T) {
@@ -71,6 +86,23 @@ func TestAggregationErr(t *testing.T) {
 			MaxSize:  1,
 			MaxScale: 30,
 		}.err(), errAgg)
+
+		// MaxScale must be >=-10
+		assert.ErrorIs(t, AggregationBase2ExponentialHistogram{
+			MaxSize:  1,
+			MaxScale: -11,
+		}.err(), errAgg)
+
+		assert.NoError(t, AggregationBase2ExponentialHistogram{
+			MaxSize:  1,
+			MaxScale: -10,
+		}.err())
+
+		// The error reports the offending scale, not the size.
+		assert.ErrorContains(t, AggregationBase2ExponentialHistogram{
+			MaxSize:  160,
+			MaxScale: 21,
+		}.err(), "max scale 21 is greater than maximum scale 20")
 	})
 }
 

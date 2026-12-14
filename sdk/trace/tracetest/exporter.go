@@ -65,6 +65,12 @@ func (imsb *InMemoryExporter) Reset() {
 }
 
 // GetSpans returns the current in-memory stored spans.
+//
+// The returned SpanStubs is a new slice, so appending to or reordering it does
+// not affect the spans held by the exporter. The SpanStub values themselves
+// are not deeply copied: their attribute, event, and link slices are shared
+// with the stored spans, and mutating those nested slices will change the
+// exporter's state.
 func (imsb *InMemoryExporter) GetSpans() SpanStubs {
 	imsb.mu.Lock()
 	defer imsb.mu.Unlock()

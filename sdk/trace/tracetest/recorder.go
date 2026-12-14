@@ -58,7 +58,9 @@ func (*SpanRecorder) ForceFlush(context.Context) error {
 	return nil
 }
 
-// Started returns a copy of all started spans that have been recorded.
+// Started returns a copy of the slice of all started spans that have been
+// recorded. Modifying the returned slice does not affect the recorder, but its
+// elements still reference the recorded spans.
 //
 // This method is safe to be called concurrently.
 func (sr *SpanRecorder) Started() []sdktrace.ReadWriteSpan {
@@ -82,7 +84,9 @@ func (sr *SpanRecorder) Reset() {
 	sr.ended = nil
 }
 
-// Ended returns a copy of all ended spans that have been recorded.
+// Ended returns a copy of the slice of all ended spans that have been
+// recorded. Modifying the returned slice does not affect the recorder, but its
+// elements still reference the recorded spans.
 //
 // This method is safe to be called concurrently.
 func (sr *SpanRecorder) Ended() []sdktrace.ReadOnlySpan {

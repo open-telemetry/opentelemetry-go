@@ -6,21 +6,16 @@ package metric
 import (
 	"context"
 	"fmt"
-	"log"
-	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
-	"github.com/go-logr/stdr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
@@ -214,12 +209,9 @@ func TestLogConflictName(t *testing.T) {
 	}
 
 	var msg string
-	t.Cleanup(func(orig logr.Logger) func() {
-		otel.SetLogger(funcr.New(func(_, args string) {
-			msg = args
-		}, funcr.Options{Verbosity: 20}))
-		return func() { otel.SetLogger(orig) }
-	}(stdr.New(log.New(os.Stderr, "", log.LstdFlags|log.Lshortfile))))
+	setLogger(t, funcr.New(func(_, args string) {
+		msg = args
+	}, funcr.Options{Verbosity: 20}))
 
 	for _, tc := range testcases {
 		var vc cache[string, instID]
@@ -256,12 +248,9 @@ func TestLogConflictName(t *testing.T) {
 
 func TestLogConflictSuggestView(t *testing.T) {
 	var msg string
-	t.Cleanup(func(orig logr.Logger) func() {
-		otel.SetLogger(funcr.New(func(_, args string) {
-			msg = args
-		}, funcr.Options{Verbosity: 20}))
-		return func() { otel.SetLogger(orig) }
-	}(stdr.New(log.New(os.Stderr, "", log.LstdFlags|log.Lshortfile))))
+	setLogger(t, funcr.New(func(_, args string) {
+		msg = args
+	}, funcr.Options{Verbosity: 20}))
 
 	orig := instID{
 		Name:        "requestCount",

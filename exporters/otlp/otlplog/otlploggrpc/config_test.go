@@ -361,13 +361,13 @@ func TestNewConfig(t *testing.T) {
 				retryCfg: newSetting(defaultRetryCfg),
 			},
 			errs: []string{
-				`invalid OTEL_EXPORTER_OTLP_LOGS_ENDPOINT value %invalid: parse "%invalid": invalid URL escape "%in"`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: invalid URL`,
 				`failed to load TLS:`,
 				`certificate not added`,
 				`tls: failed to find any PEM data in certificate input`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_HEADERS value invalid key=value: invalid header key: invalid key`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_COMPRESSION value xz: unknown compression: xz`,
-				`invalid OTEL_EXPORTER_OTLP_LOGS_TIMEOUT value 100 seconds: strconv.Atoi: parsing "100 seconds": invalid syntax`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_HEADERS: invalid header key`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_COMPRESSION: unknown compression`,
+				`invalid value for OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: invalid duration: expected integer milliseconds`,
 			},
 		},
 		{
@@ -490,7 +490,7 @@ func TestNewConfig(t *testing.T) {
 			name: "with percent-encoded headers",
 			envars: map[string]string{
 				"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT":           "https://env.endpoint:8080/prefix",
-				"OTEL_EXPORTER_OTLP_LOGS_HEADERS":            "user%2Did=42,user%20name=alice%20smith",
+				"OTEL_EXPORTER_OTLP_LOGS_HEADERS":            "user-id=42,user-name=alice%20smith",
 				"OTEL_EXPORTER_OTLP_LOGS_COMPRESSION":        "gzip",
 				"OTEL_EXPORTER_OTLP_LOGS_TIMEOUT":            "15000",
 				"OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE":        "cert_path",
@@ -501,7 +501,7 @@ func TestNewConfig(t *testing.T) {
 				endpoint:    newSetting("env.endpoint:8080"),
 				insecure:    newSetting(false),
 				tlsCfg:      newSetting(tlsCfg),
-				headers:     newSetting(map[string]string{"user%2Did": "42", "user%20name": "alice smith"}),
+				headers:     newSetting(map[string]string{"user-id": "42", "user-name": "alice smith"}),
 				compression: newSetting(GzipCompression),
 				timeout:     newSetting(15 * time.Second),
 				retryCfg:    newSetting(defaultRetryCfg),
@@ -732,10 +732,9 @@ func TestConvHeaders(t *testing.T) {
 			name:  "invalid key",
 			value: "%XX=missing,userId=alice",
 			want: map[string]string{
-				"%XX":    "missing",
 				"userId": "alice",
 			},
-			wantErr: false,
+			wantErr: true,
 		},
 		{
 			name:  "invalid value",
@@ -761,6 +760,47 @@ func TestConvHeaders(t *testing.T) {
 	}
 }
 
+func TestConvHeadersPreservesEncodedWhitespace(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  map[string]string
+	}{
+		{
+			name:  "encoded surrounding spaces",
+			value: "a=%20one%20",
+			want:  map[string]string{"a": " one "},
+		},
+		{
+			name:  "encoded tab and non-ascii whitespace",
+			value: "b=%09tab%09,c=%C2%A0nbsp%C2%A0",
+			want:  map[string]string{"b": "\ttab\t", "c": "\u00a0nbsp\u00a0"},
+		},
+		{
+			name:  "raw surrounding whitespace is trimmed",
+			value: " d = raw ",
+			want:  map[string]string{"d": "raw"},
+		},
+		{
+			name:  "plus signs are preserved",
+			value: "e=a+b",
+			want:  map[string]string{"e": "a+b"},
+		},
+		{
+			name:  "empty value",
+			value: "f=",
+			want:  map[string]string{"f": ""},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := convHeaders(tt.value)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestConvCompressionIsCaseInsensitive(t *testing.T) {
 	tests := []struct {
 		in      string
@@ -774,8 +814,8 @@ func TestConvCompressionIsCaseInsensitive(t *testing.T) {
 		{in: "NONE", want: NoCompression},
 		{in: "NoNe", want: NoCompression},
 		{in: "", want: NoCompression},
-		{in: "xz", wantErr: "unknown compression: xz"},
-		{in: "GZIP ", wantErr: "unknown compression: GZIP "},
+		{in: "xz", wantErr: "unknown compression"},
+		{in: "GZIP ", wantErr: "unknown compression"},
 	}
 	for _, tc := range tests {
 		got, err := convCompression(tc.in)
@@ -799,4 +839,179 @@ func TestConvCompressionIsCaseInsensitive(t *testing.T) {
 			t.Errorf("convCompression(%q) = %v, want %v", tc.in, got, tc.want)
 		}
 	}
+}
+
+func TestLoadEnvTLSClientCertKeyResolvedIndependently(t *testing.T) {
+	orig := readFile
+	readFile = func(name string) ([]byte, error) {
+		index := map[string][]byte{
+			"cert_path":    []byte(weakCertificate),
+			"key_path":     []byte(weakPrivateKey),
+			"ca_path":      []byte(weakCertificate),
+			"invalid_cert": []byte("invalid certificate file."),
+			"invalid_key":  []byte("invalid key file."),
+		}
+		if b, ok := index[name]; ok {
+			return b, nil
+		}
+		return nil, fmt.Errorf("file does not exist: %s", name)
+	}
+	t.Cleanup(func() { readFile = orig })
+
+	crt, err := tls.X509KeyPair([]byte(weakCertificate), []byte(weakPrivateKey))
+	require.NoError(t, err, "testing TLS key pair")
+	wantTLS := &tls.Config{Certificates: []tls.Certificate{crt}}
+
+	testCases := []struct {
+		name    string
+		envars  map[string]string
+		wantSet bool
+		wantCA  bool
+		errs    []string
+	}{
+		{
+			name: "GenericCertificateWithLogsKey",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": "cert_path",
+				"OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY":    "key_path",
+			},
+			wantSet: true,
+		},
+		{
+			name: "LogsCertificateWithGenericKey",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE": "cert_path",
+				"OTEL_EXPORTER_OTLP_CLIENT_KEY":              "key_path",
+			},
+			wantSet: true,
+		},
+		{
+			name: "LogsCertificateOverridesGenericPair",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE": "invalid_cert",
+				"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE":      "cert_path",
+				"OTEL_EXPORTER_OTLP_CLIENT_KEY":              "key_path",
+			},
+			wantSet: false,
+			errs:    []string{"failed to load TLS"},
+		},
+		{
+			name: "LogsKeyOverridesGenericPair",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY":    "invalid_key",
+				"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": "cert_path",
+				"OTEL_EXPORTER_OTLP_CLIENT_KEY":         "key_path",
+			},
+			wantSet: false,
+			errs:    []string{"failed to load TLS"},
+		},
+		{
+			name: "MissingCertificateFile",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": "missing_cert",
+				"OTEL_EXPORTER_OTLP_CLIENT_KEY":         "key_path",
+			},
+			wantSet: false,
+			errs:    []string{"failed to load TLS"},
+		},
+		{
+			name: "LogsCertificateWithoutKey",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE": "cert_path",
+			},
+			wantSet: false,
+			errs:    []string{"both certificate and key are required"},
+		},
+		{
+			name: "GenericKeyWithoutCertificate",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_CLIENT_KEY": "key_path",
+			},
+			wantSet: false,
+			errs:    []string{"both certificate and key are required"},
+		},
+		{
+			name: "LoneKeyKeepsRootCA",
+			envars: map[string]string{
+				"OTEL_EXPORTER_OTLP_CERTIFICATE": "ca_path",
+				"OTEL_EXPORTER_OTLP_CLIENT_KEY":  "key_path",
+			},
+			wantSet: true,
+			wantCA:  true,
+			errs:    []string{"both certificate and key are required"},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.envars {
+				t.Setenv(k, v)
+			}
+
+			var got error
+			origHandler := otel.GetErrorHandler()
+			otel.SetErrorHandler(otel.ErrorHandlerFunc(func(e error) {
+				got = errors.Join(got, e)
+			}))
+			t.Cleanup(func() { otel.SetErrorHandler(origHandler) })
+
+			c := newConfig(nil)
+			assert.Equal(t, tc.wantSet, c.tlsCfg.Set)
+			switch {
+			case tc.wantCA:
+				require.NotNil(t, c.tlsCfg.Value)
+				assert.Empty(t, c.tlsCfg.Value.Certificates)
+				assert.NotNil(t, c.tlsCfg.Value.RootCAs)
+			case tc.wantSet:
+				assert.Equal(t, wantTLS, c.tlsCfg.Value)
+			}
+			if len(tc.errs) == 0 {
+				assert.NoError(t, got)
+			} else {
+				require.Error(t, got)
+			}
+			for _, e := range tc.errs {
+				assert.Contains(t, got.Error(), e)
+			}
+		})
+	}
+}
+
+func TestConvDurationRejectsInvalidTimeouts(t *testing.T) {
+	for _, s := range []string{"-1", "-1000", "9223372036855"} {
+		_, err := convDuration(s)
+		assert.Error(t, err, s)
+	}
+
+	d, err := convDuration("0")
+	require.NoError(t, err)
+	assert.Equal(t, time.Duration(0), d)
+
+	d, err = convDuration("1500")
+	require.NoError(t, err)
+	assert.Equal(t, 1500*time.Millisecond, d)
+
+	d, err = convDuration("9223372036854")
+	require.NoError(t, err)
+	assert.Equal(t, time.Duration(9223372036854)*time.Millisecond, d)
+}
+
+func TestWithTimeoutNegativeIgnored(t *testing.T) {
+	// Clear inherited timeout env vars so the default-timeout assertion
+	// below is not polluted by whatever the developer or CI may have exported.
+	t.Setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "")
+
+	var diags []error
+	prev := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { diags = append(diags, err) }))
+	defer otel.SetErrorHandler(prev)
+
+	c := newConfig([]Option{WithTimeout(-time.Second)})
+	assert.Equal(t, defaultTimeout, c.timeout.Value)
+	assert.Len(t, diags, 1)
+
+	diags = nil
+	c = newConfig([]Option{WithTimeout(5 * time.Second)})
+	assert.Equal(t, 5*time.Second, c.timeout.Value)
+	assert.Empty(t, diags)
 }

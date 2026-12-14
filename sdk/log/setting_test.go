@@ -7,6 +7,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"go.opentelemetry.io/otel"
 )
 
 func TestNewSetting(t *testing.T) {
@@ -42,6 +45,27 @@ func TestSettingResolve(t *testing.T) {
 		t.Setenv(key, "20")
 		s = s.Resolve(getenv[int](key))
 		assert.Equal(t, 10, s.Value, "set setting overridden")
+	})
+
+	t.Run("getenv invalid value redaction", func(t *testing.T) {
+		const key = "OTEL_TEST_INVALID_INTEGER"
+		const secret = "sentinel-credential"
+		t.Setenv(key, secret)
+
+		var handled []error
+		original := otel.GetErrorHandler()
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+		t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+		var s setting[int]
+		s = s.Resolve(getenv[int](key))
+		assert.False(t, s.Set)
+
+		require.NotEmpty(t, handled)
+		for _, err := range handled {
+			assert.Contains(t, err.Error(), key)
+			assert.NotContains(t, err.Error(), secret)
+		}
 	})
 
 	t.Run("fallback", func(t *testing.T) {

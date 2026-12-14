@@ -10,17 +10,18 @@ import (
 	"go.opentelemetry.io/otel/schema/v1.1/types"
 )
 
-// Schema represents a Schema file in FileFormat 1.1.0 as defined in
-// https://github.com/open-telemetry/oteps/blob/main/text/0152-telemetry-schemas.md
+// Schema represents a Schema file in FileFormat 1.1.0 as defined in [OTEP 0152-telemetry-schemas]
+//
+// [OTEP 0152-telemetry-schemas]: https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0152-telemetry-schemas.md
 type Schema struct {
 	// Schema file format. SHOULD be 1.1.0 for the current specification version.
-	// See https://github.com/open-telemetry/oteps/blob/main/text/0152-telemetry-schemas.md#schema-file-format-number
+	// See https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0152-telemetry-schemas.md#schema-file-format-number
 	FileFormat string `yaml:"file_format"`
 
 	// Schema URL is an identifier of a Schema. The URL specifies a location of this
 	// Schema File that can be retrieved (so it is a URL and not just a URI) using HTTP
 	// or HTTPS protocol.
-	// See https://github.com/open-telemetry/oteps/blob/main/text/0152-telemetry-schemas.md#schema-url
+	// See https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0152-telemetry-schemas.md#schema-url
 	SchemaURL string `yaml:"schema_url"`
 
 	// Versions section that lists changes that happened in each particular version.

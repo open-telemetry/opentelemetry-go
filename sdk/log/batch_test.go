@@ -267,9 +267,9 @@ func TestNewBatchConfigDurationEnvironment(t *testing.T) {
 			if tc.wantErr {
 				require.Len(t, errs, 2)
 				assert.ErrorContains(t, errs[0], envarExpInterval)
-				assert.ErrorContains(t, errs[0], tc.value)
+				assert.NotContains(t, errs[0].Error(), tc.value)
 				assert.ErrorContains(t, errs[1], envarExpTimeout)
-				assert.ErrorContains(t, errs[1], tc.value)
+				assert.NotContains(t, errs[1].Error(), tc.value)
 			} else {
 				assert.Empty(t, errs)
 			}
@@ -1151,8 +1151,6 @@ func TestBatchProcessorMetrics(t *testing.T) {
 	origID := counter.SetExporterID(blpComponentID)
 	t.Cleanup(func() { counter.SetExporterID(origID) })
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	origLogger := global.GetLogger()
 	origVerbosity := stdr.SetVerbosity(1)
 	t.Cleanup(func() {
@@ -1165,9 +1163,13 @@ func TestBatchProcessorMetrics(t *testing.T) {
 	orig := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(orig) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	e := &testExporter{}
 	e.ExportTrigger = make(chan struct{})
@@ -1239,14 +1241,16 @@ func TestBatchProcessorShutdownRecordsQueueFullMetrics(t *testing.T) {
 	origID := counter.SetExporterID(blpComponentID)
 	t.Cleanup(func() { counter.SetExporterID(origID) })
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	orig := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(orig) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	e := &testExporter{}
 	e.ExportTrigger = make(chan struct{})

@@ -16,7 +16,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -144,17 +143,12 @@ func TestManualReaderCollect(t *testing.T) {
 func TestManualReaderInstrumentation(t *testing.T) {
 	// Set up a global MeterProvider to collect the instrumentation metrics.
 	// The ManualReader's instrumentation emits metrics to the global MeterProvider.
-	orig := otel.GetMeterProvider()
-	t.Cleanup(func() {
-		otel.SetMeterProvider(orig)
-	})
-
 	instrumentationReader := NewManualReader()
 	instrumentationMP := NewMeterProvider(WithReader(instrumentationReader))
-	otel.SetMeterProvider(instrumentationMP)
 	t.Cleanup(func() {
 		assert.NoError(t, instrumentationMP.Shutdown(t.Context()))
 	})
+	setMeterProvider(t, instrumentationMP)
 
 	// Enable SDK observability and reset the reader ID counter immediately
 	// before creating the ManualReader under test.
@@ -367,33 +361,20 @@ func createMetricDataTestProducerForManual() testSDKProducer {
 
 func BenchmarkManualReaderInstrumentation(b *testing.B) {
 	run := func(b *testing.B, withInstrumentationMP bool) {
-		// Save and restore the original global meter provider
-		orig := otel.GetMeterProvider()
-		defer otel.SetMeterProvider(orig)
-
 		// Suppress internal logging messages for cleaner benchmark output
-		global.SetLogger(logr.Discard())
-		b.Cleanup(func() {
-			// Logger will be reset by test cleanup naturally
-		})
+		setLogger(b, logr.Discard())
 
 		// Suppress error handler messages for cleaner benchmark output
-		origErrorHandler := otel.GetErrorHandler()
-		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {}))
-		b.Cleanup(func() {
-			otel.SetErrorHandler(origErrorHandler)
-		})
+		setErrorHandler(b, otel.ErrorHandlerFunc(func(error) {}))
 
 		if withInstrumentationMP {
-			// Set up a meter provider for instrumentation to use
+			// Set up and register a meter provider for instrumentation to use.
 			instrumentationReader := NewManualReader()
 			instrumentationMP := NewMeterProvider(WithReader(instrumentationReader))
-			otel.SetMeterProvider(instrumentationMP)
-
-			// Clean up the instrumentation meter provider
 			b.Cleanup(func() {
 				_ = instrumentationMP.Shutdown(b.Context())
 			})
+			setMeterProvider(b, instrumentationMP)
 		}
 
 		r := NewManualReader()

@@ -106,13 +106,8 @@ func getOptionsFromEnv() []GenericOption {
 		envconfig.WithCertPool("CERTIFICATE", func(p *x509.CertPool) { tlsConf.RootCAs = p }),
 		envconfig.WithCertPool("TRACES_CERTIFICATE", func(p *x509.CertPool) { tlsConf.RootCAs = p }),
 		envconfig.WithClientCert(
-			"CLIENT_CERTIFICATE",
-			"CLIENT_KEY",
-			func(c tls.Certificate) { tlsConf.Certificates = []tls.Certificate{c} },
-		),
-		envconfig.WithClientCert(
-			"TRACES_CLIENT_CERTIFICATE",
-			"TRACES_CLIENT_KEY",
+			[]string{"TRACES_CLIENT_CERTIFICATE", "CLIENT_CERTIFICATE"},
+			[]string{"TRACES_CLIENT_KEY", "CLIENT_KEY"},
 			func(c tls.Certificate) { tlsConf.Certificates = []tls.Certificate{c} },
 		),
 		withTLSConfig(tlsConf, func(c *tls.Config) { opts = append(opts, WithTLSClientConfig(c)) }),
@@ -162,9 +157,7 @@ func WithEnvCompression(n string, fn func(Compression)) func(e *envconfig.EnvOpt
 				cp = NoCompression
 			default:
 				global.Warn(
-					e.Namespace+"_"+n+" is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
-					"value",
-					v,
+					e.Namespace + "_" + n + " is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
 				)
 				return
 			}
