@@ -15,7 +15,8 @@ import (
 // callbackPool is a shared set of worker goroutines that execute observable
 // callbacks across collections. Workers start lazily on the first dispatched
 // batch, so a provider that is never collected has none running. The
-// MeterProvider owns one pool and shares it across its pipelines.
+// MeterProvider owns one pool and shares it across its pipelines; workers
+// run until MeterProvider.Shutdown tears them down.
 type callbackPool struct {
 	jobs      chan *callbackBatch
 	done      <-chan struct{}
@@ -64,9 +65,9 @@ func (p *callbackPool) runBatch(ctx context.Context, cbs *list.List) error {
 		case p.jobs <- b:
 			// A worker received b and will call b.runOne().
 		case <-p.done:
-			// Pool stopped before this callback reached a worker. Run it
-			// here so Shutdown stays non-blocking for the caller.
-			b.runOne()
+			// Pool stopped; run on a helper so a callback's runtime.Goexit
+			// unwinds only the helper, letting the dispatcher reach wait.
+			go b.runOne()
 		}
 	}
 	return b.wait()
@@ -181,6 +182,9 @@ func (b *callbackBatch) wait() error {
 	b.mu.Lock()
 	panicVal, goexited, err := b.panicVal, b.goexited, b.err
 	b.ctx, b.panicVal, b.goexited, b.err = nil, nil, false, nil
+	// Clear before truncating so unregistered callbacks past a smaller
+	// reuse's prefix don't stay reachable through the backing array.
+	clear(b.cbs)
 	b.cbs = b.cbs[:0]
 	b.mu.Unlock()
 
