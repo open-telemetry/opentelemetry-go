@@ -463,12 +463,17 @@ func truncate(limit int, s string) string {
 }
 
 func (s *autoSpan) End(opts ...SpanEndOption) {
-	if s == nil || !s.sampled.Swap(false) {
+	if s == nil {
 		return
 	}
 
-	// s.end exists so the lock (s.mu) is not held while s.ended is called.
-	s.ended(s.end(opts))
+	if s.sampled.Swap(false) {
+		s.ended(s.end(opts))
+	}
+
+	s.mu.Lock()
+	s.hookCtx = nil
+	s.mu.Unlock()
 }
 
 func (s *autoSpan) end(opts []SpanEndOption) []byte {
