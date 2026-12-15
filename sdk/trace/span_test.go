@@ -6,6 +6,7 @@ package trace
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
@@ -433,6 +434,84 @@ func BenchmarkRecordingSpanRecordError(b *testing.B) {
 				}(start, end)
 			}
 			wg.Wait()
+		})
+	}
+}
+
+func TestDropInvalidAttrs(t *testing.T) {
+	invalid := attribute.KeyValue{Value: attribute.StringValue("invalid")}
+	a, b := attribute.String("a", "1"), attribute.String("b", "2")
+
+	t.Run("AllValidReturnsInputWithoutAllocating", func(t *testing.T) {
+		in := []attribute.KeyValue{a, b}
+		var got []attribute.KeyValue
+		var dropped int
+		allocs := testing.AllocsPerRun(100, func() {
+			got, dropped = dropInvalidAttrs(in)
+		})
+		if allocs != 0 {
+			t.Errorf("allocations = %v, want 0", allocs)
+		}
+		if dropped != 0 || len(got) != len(in) || &got[0] != &in[0] {
+			t.Errorf("dropInvalidAttrs(%v) = %v, %d; want the input slice and 0", in, got, dropped)
+		}
+	})
+
+	t.Run("NilAndEmpty", func(t *testing.T) {
+		for _, in := range [][]attribute.KeyValue{nil, {}} {
+			if got, dropped := dropInvalidAttrs(in); len(got) != 0 || dropped != 0 {
+				t.Errorf("dropInvalidAttrs(%#v) = %v, %d; want empty and 0", in, got, dropped)
+			}
+		}
+	})
+
+	t.Run("DoesNotModifyInput", func(t *testing.T) {
+		in := []attribute.KeyValue{invalid, a, invalid, b, invalid}
+		orig := slices.Clone(in)
+		got, dropped := dropInvalidAttrs(in)
+		if want := []attribute.KeyValue{a, b}; !slices.Equal(got, want) || dropped != 3 {
+			t.Errorf("dropInvalidAttrs = %v, %d; want %v, 3", got, dropped, want)
+		}
+		if !slices.Equal(in, orig) {
+			t.Errorf("input modified: got %v, want %v", in, orig)
+		}
+	})
+
+	t.Run("AllInvalid", func(t *testing.T) {
+		got, dropped := dropInvalidAttrs([]attribute.KeyValue{invalid, invalid})
+		if got != nil || dropped != 2 {
+			t.Errorf("dropInvalidAttrs = %v, %d; want nil, 2", got, dropped)
+		}
+	})
+}
+
+func BenchmarkDropInvalidAttrs(b *testing.B) {
+	valid := []attribute.KeyValue{
+		attribute.String("k1", "v1"),
+		attribute.Int("k2", 2),
+		attribute.Bool("k3", true),
+		attribute.Float64("k4", 4.5),
+	}
+	mixed := []attribute.KeyValue{
+		valid[0],
+		{Value: attribute.StringValue("invalid")},
+		valid[1],
+		valid[2],
+		{Value: attribute.StringValue("invalid")},
+		valid[3],
+	}
+	for _, bb := range []struct {
+		name  string
+		attrs []attribute.KeyValue
+	}{
+		{name: "valid", attrs: valid},
+		{name: "mixed", attrs: mixed},
+	} {
+		b.Run(bb.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = dropInvalidAttrs(bb.attrs)
+			}
 		})
 	}
 }

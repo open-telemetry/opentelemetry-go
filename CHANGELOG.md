@@ -43,6 +43,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)
 - Reject `AggregationExplicitBucketHistogram` boundaries containing NaN in `go.opentelemetry.io/otel/sdk/metric`. (#9647)
+- Drop attributes with an invalid (empty) key from span events and links in `go.opentelemetry.io/otel/sdk/trace`, and count them in the `DroppedAttributeCount` of the event or link, as is already done for span attributes. (#XXXX)
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->

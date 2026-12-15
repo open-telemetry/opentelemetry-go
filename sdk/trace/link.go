@@ -18,6 +18,7 @@ type Link struct {
 	Attributes []attribute.KeyValue
 
 	// DroppedAttributeCount is the number of attributes that were not
-	// recorded due to configured limits being reached.
+	// recorded due to configured limits being reached or because they were
+	// invalid (had an empty key).
 	DroppedAttributeCount int
 }

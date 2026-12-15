@@ -569,25 +569,54 @@ func (s *recordingSpan) AddEvent(name string, o ...trace.EventOption) {
 // This method assumes s.mu.Lock is held by the caller.
 func (s *recordingSpan) addEvent(name string, o ...trace.EventOption) {
 	c := trace.NewEventConfig(o...)
-	attrs, _, _ := attrnorm.KeyValuesDedupLimitDepth(
-		c.Attributes(),
+	// Drop invalid attributes first, like SetAttributes does, so they are
+	// counted as dropped and do not take up room under the count limit.
+	attrs, invalid := dropInvalidAttrs(c.Attributes())
+	attrs, _, _ = attrnorm.KeyValuesDedupLimitDepth(
+		attrs,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
 	)
-	e := Event{Name: name, Attributes: attrs, Time: c.Timestamp()}
+	e := Event{Name: name, Attributes: attrs, DroppedAttributeCount: invalid, Time: c.Timestamp()}
 
 	// Discard attributes over limit.
 	limit := s.tracer.provider.spanLimits.AttributePerEventCountLimit
 	if limit == 0 {
 		// Drop all attributes.
-		e.DroppedAttributeCount = len(e.Attributes)
+		e.DroppedAttributeCount += len(e.Attributes)
 		e.Attributes = nil
 	} else if limit > 0 && len(e.Attributes) > limit {
 		// Drop over capacity.
-		e.DroppedAttributeCount = len(e.Attributes) - limit
+		e.DroppedAttributeCount += len(e.Attributes) - limit
 		e.Attributes = e.Attributes[:limit]
 	}
 
 	s.events.add(e)
+}
+
+// dropInvalidAttrs returns attrs without its invalid attributes, and the
+// number of attributes it dropped.
+//
+// When every attribute is valid, attrs itself is returned and nothing is
+// allocated. Otherwise the result is a new slice and attrs is not modified,
+// so it is safe to call with a slice the caller still owns.
+func dropInvalidAttrs(attrs []attribute.KeyValue) ([]attribute.KeyValue, int) {
+	first := slices.IndexFunc(attrs, func(kv attribute.KeyValue) bool { return !kv.Valid() })
+	if first < 0 {
+		return attrs, 0
+	}
+
+	kept := make([]attribute.KeyValue, first, len(attrs)-1)
+	copy(kept, attrs[:first])
+	for _, kv := range attrs[first+1:] {
+		if kv.Valid() {
+			kept = append(kept, kv)
+		}
+	}
+	dropped := len(attrs) - len(kept)
+	if len(kept) == 0 {
+		return nil, dropped
+	}
+	return kept, dropped
 }
 
 // SetName sets the name of this span. If this span is not being recorded than
@@ -759,18 +788,35 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 		return
 	}
 
-	// Apply the per-link attribute count limit before normalizing, so that
-	// normalization only looks at the attributes that will be kept and the
-	// recorded slice does not retain a larger backing array.
 	attributes := link.Attributes
 	limit := s.tracer.provider.spanLimits.AttributePerLinkCountLimit
 	dropped := 0
-	switch {
-	case limit == 0:
+	// owned reports whether attributes is a slice made here rather than the
+	// caller's.
+	owned := false
+	if limit == 0 {
+		// The count limit drops every attribute, so there is no need to look
+		// at them.
 		dropped = len(attributes)
 		attributes = nil
-	case limit > 0 && len(attributes) > limit:
-		dropped = len(attributes) - limit
+	} else {
+		// Drop invalid attributes first, like SetAttributes does, so they are
+		// counted as dropped and do not take up room under the count limit.
+		attributes, dropped = dropInvalidAttrs(attributes)
+		owned = dropped > 0
+		if owned && len(attributes) == 0 && !link.SpanContext.IsValid() &&
+			link.SpanContext.TraceState().Len() == 0 {
+			// Invalid attributes were all this link had; same as the early
+			// return above for a link with nothing to record.
+			return
+		}
+	}
+
+	// Apply the per-link attribute count limit before normalizing, so that
+	// normalization only looks at the attributes that will be kept and the
+	// recorded slice does not retain a larger backing array.
+	if limit > 0 && len(attributes) > limit {
+		dropped += len(attributes) - limit
 		attributes = attributes[:limit]
 	}
 
@@ -785,8 +831,9 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 	// The caller owns link.Attributes and is free to reuse or modify it after
 	// this call, so record a copy of what was kept. The copy is only needed
 	// when the kept attributes are still the caller's slice: when
-	// normalization replaced the slice there is nothing to copy.
-	if len(attrs) > 0 && &attrs[0] == &attributes[0] {
+	// invalid attributes were dropped or normalization replaced the slice
+	// there is nothing to copy.
+	if !owned && len(attrs) > 0 && &attrs[0] == &attributes[0] {
 		l.Attributes = slices.Clone(attrs)
 	}
 
