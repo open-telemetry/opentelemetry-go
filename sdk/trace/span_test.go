@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -447,7 +448,7 @@ func TestDropInvalidAttrs(t *testing.T) {
 		var got []attribute.KeyValue
 		var dropped int
 		allocs := testing.AllocsPerRun(100, func() {
-			got, dropped = dropInvalidAttrs(in)
+			got, dropped = dropInvalidAttrs(in, -1)
 		})
 		if allocs != 0 {
 			t.Errorf("allocations = %v, want 0", allocs)
@@ -459,7 +460,7 @@ func TestDropInvalidAttrs(t *testing.T) {
 
 	t.Run("NilAndEmpty", func(t *testing.T) {
 		for _, in := range [][]attribute.KeyValue{nil, {}} {
-			if got, dropped := dropInvalidAttrs(in); len(got) != 0 || dropped != 0 {
+			if got, dropped := dropInvalidAttrs(in, -1); len(got) != 0 || dropped != 0 {
 				t.Errorf("dropInvalidAttrs(%#v) = %v, %d; want empty and 0", in, got, dropped)
 			}
 		}
@@ -468,7 +469,7 @@ func TestDropInvalidAttrs(t *testing.T) {
 	t.Run("DoesNotModifyInput", func(t *testing.T) {
 		in := []attribute.KeyValue{invalid, a, invalid, b, invalid}
 		orig := slices.Clone(in)
-		got, dropped := dropInvalidAttrs(in)
+		got, dropped := dropInvalidAttrs(in, -1)
 		if want := []attribute.KeyValue{a, b}; !slices.Equal(got, want) || dropped != 3 {
 			t.Errorf("dropInvalidAttrs = %v, %d; want %v, 3", got, dropped, want)
 		}
@@ -477,8 +478,46 @@ func TestDropInvalidAttrs(t *testing.T) {
 		}
 	})
 
+	t.Run("LimitBoundsTheNewSlice", func(t *testing.T) {
+		// A long slice with one invalid attribute must not give a result with
+		// room for all of it when only limit attributes are kept.
+		in := make([]attribute.KeyValue, 0, 1000)
+		for i := range 1000 {
+			in = append(in, attribute.Int("k"+strconv.Itoa(i), i))
+		}
+		in[500] = invalid
+		got, dropped := dropInvalidAttrs(in, 128)
+		if want := slices.Clone(in[:128]); !slices.Equal(got, want) || dropped != 1000-128 {
+			t.Errorf("dropInvalidAttrs: len = %d, dropped = %d; want the first 128 attributes and %d",
+				len(got), dropped, 1000-128)
+		}
+		if cap(got) > 128 {
+			t.Errorf("cap = %d, want at most 128", cap(got))
+		}
+	})
+
+	t.Run("LimitCountsInvalidAndOverLimitAsDropped", func(t *testing.T) {
+		in := []attribute.KeyValue{invalid, a, b, invalid, a}
+		for _, tc := range []struct {
+			limit int
+			want  []attribute.KeyValue
+		}{
+			{limit: 0, want: nil},
+			{limit: 1, want: []attribute.KeyValue{a}},
+			{limit: 2, want: []attribute.KeyValue{a, b}},
+			{limit: 3, want: []attribute.KeyValue{a, b, a}},
+			{limit: 10, want: []attribute.KeyValue{a, b, a}},
+			{limit: -1, want: []attribute.KeyValue{a, b, a}},
+		} {
+			got, dropped := dropInvalidAttrs(in, tc.limit)
+			if !slices.Equal(got, tc.want) || dropped != len(in)-len(tc.want) {
+				t.Errorf("limit %d: got %v, %d; want %v, %d", tc.limit, got, dropped, tc.want, len(in)-len(tc.want))
+			}
+		}
+	})
+
 	t.Run("AllInvalid", func(t *testing.T) {
-		got, dropped := dropInvalidAttrs([]attribute.KeyValue{invalid, invalid})
+		got, dropped := dropInvalidAttrs([]attribute.KeyValue{invalid, invalid}, -1)
 		if got != nil || dropped != 2 {
 			t.Errorf("dropInvalidAttrs = %v, %d; want nil, 2", got, dropped)
 		}
@@ -510,7 +549,7 @@ func BenchmarkDropInvalidAttrs(b *testing.B) {
 		b.Run(bb.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				_, _ = dropInvalidAttrs(bb.attrs)
+				_, _ = dropInvalidAttrs(bb.attrs, -1)
 			}
 		})
 	}

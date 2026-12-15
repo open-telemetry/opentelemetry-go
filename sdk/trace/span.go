@@ -571,7 +571,7 @@ func (s *recordingSpan) addEvent(name string, o ...trace.EventOption) {
 	c := trace.NewEventConfig(o...)
 	// Drop invalid attributes first, like SetAttributes does, so they are
 	// counted as dropped and do not take up room under the count limit.
-	attrs, invalid := dropInvalidAttrs(c.Attributes())
+	attrs, invalid := dropInvalidAttrs(c.Attributes(), -1)
 	attrs, _, _ = attrnorm.KeyValuesDedupLimitDepth(
 		attrs,
 		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
@@ -599,15 +599,28 @@ func (s *recordingSpan) addEvent(name string, o ...trace.EventOption) {
 // When every attribute is valid, attrs itself is returned and nothing is
 // allocated. Otherwise the result is a new slice and attrs is not modified,
 // so it is safe to call with a slice the caller still owns.
-func dropInvalidAttrs(attrs []attribute.KeyValue) ([]attribute.KeyValue, int) {
+//
+// A negative limit keeps every valid attribute. Otherwise at most limit
+// attributes are kept, and the new slice is never larger than that, so it does
+// not retain more memory than it uses. The attributes over the limit are
+// counted in the returned number, as dropped. The limit is only applied when
+// a new slice is made: when every attribute is valid, attrs is returned in
+// full.
+func dropInvalidAttrs(attrs []attribute.KeyValue, limit int) ([]attribute.KeyValue, int) {
 	first := slices.IndexFunc(attrs, func(kv attribute.KeyValue) bool { return !kv.Valid() })
 	if first < 0 {
 		return attrs, 0
 	}
 
-	kept := make([]attribute.KeyValue, first, len(attrs)-1)
-	copy(kept, attrs[:first])
-	for _, kv := range attrs[first+1:] {
+	size := len(attrs) - 1
+	if limit >= 0 {
+		size = min(size, limit)
+	}
+	kept := make([]attribute.KeyValue, 0, size)
+	for _, kv := range attrs {
+		if len(kept) == size {
+			break
+		}
 		if kv.Valid() {
 			kept = append(kept, kv)
 		}
@@ -802,14 +815,10 @@ func (s *recordingSpan) AddLink(link trace.Link) {
 	} else {
 		// Drop invalid attributes first, like SetAttributes does, so they are
 		// counted as dropped and do not take up room under the count limit.
-		attributes, dropped = dropInvalidAttrs(attributes)
+		// The limit is passed along so the new slice is not larger than the
+		// attributes that are kept.
+		attributes, dropped = dropInvalidAttrs(attributes, limit)
 		owned = dropped > 0
-		if owned && len(attributes) == 0 && !link.SpanContext.IsValid() &&
-			link.SpanContext.TraceState().Len() == 0 {
-			// Invalid attributes were all this link had; same as the early
-			// return above for a link with nothing to record.
-			return
-		}
 	}
 
 	// Apply the per-link attribute count limit before normalizing, so that
