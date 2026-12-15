@@ -43,6 +43,8 @@ with further details in the [versioning policy](VERSIONING.md).
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)
 - Reject `AggregationExplicitBucketHistogram` boundaries containing NaN in `go.opentelemetry.io/otel/sdk/metric`. (#9647)
+- Warn about and ignore an unsupported `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` value in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, and interpret these variables case-insensitively in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9769)
+  Previously, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp` used `http/protobuf` for an unsupported value, so a misspelled `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` overrode a valid `OTEL_EXPORTER_OTLP_PROTOCOL`.
 - Use the general `OTEL_ATTRIBUTE_COUNT_LIMIT` and `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` environment variables in `go.opentelemetry.io/otel/sdk/log` when `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` or `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT` is not set, as the specification requires. (#9785)
   If you set only `OTEL_ATTRIBUTE_COUNT_LIMIT` or `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`, log record attributes are now dropped or truncated by that limit.
 
