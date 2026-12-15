@@ -702,6 +702,22 @@ force flushing telemetry, shutting down a signal provider) the context cancellat
 should be honored. This means all work done on behalf of the user provided context
 should be canceled.
 
+### Panics
+
+Code must not panic on a value a user can build with the exported API.
+Report the problem instead: return an error, or pass it to `otel.Handle` and
+fall back to a documented default, following the specification's
+[error handling principles](https://opentelemetry.io/docs/specs/otel/error-handling/).
+
+A branch that the exported API cannot reach should panic, for example the
+`default` case of a `switch` over an unexported type. Reaching it means an
+internal bug, such as a new `attribute.Type` without its hashing
+implementation. A silent fallback hides that bug, and it can merge values
+that must stay distinct.
+
+Adding or removing a panic needs agreement from the maintainers and
+approvers on the pull request.
+
 ### Observability
 
 OpenTelemetry Go SDK components should be instrumented to enable users observability for the health and performance of the telemetry pipeline itself.
