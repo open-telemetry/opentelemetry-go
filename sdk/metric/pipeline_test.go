@@ -639,9 +639,7 @@ func TestPipelineProduceErrors(t *testing.T) {
 		// Callback 1: cancels the context during execution but continues to populate data
 		func(ctx context.Context) error {
 			callbackCounts[0]++
-			for _, m := range pipe.int64Measures[testObsID] {
-				m(ctx, 123, *attribute.EmptySet())
-			}
+			pipe.observeInt64(ctx, testObsID, 123, *attribute.EmptySet())
 			return nil
 		},
 		// Callback 2: populates int64 observable data

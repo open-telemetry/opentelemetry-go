@@ -158,6 +158,50 @@ func TestNoopCallbackUnregisterConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+// Observing from callbacks must be safe while other goroutines register and
+// unregister callbacks, create observables, and collect.
+func TestObserveConcurrentWithRegisterUnregisterCollect(t *testing.T) {
+	reader := NewManualReader()
+	provider := NewMeterProvider(WithReader(reader))
+	meter := provider.Meter("observe-concurrency")
+
+	ictr, err := meter.Int64ObservableCounter("int-counter")
+	require.NoError(t, err)
+	fctr, err := meter.Float64ObservableCounter("float-counter")
+	require.NoError(t, err)
+
+	const goroutines = 4
+	const iterations = 50
+
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() {
+			for range iterations {
+				reg, regErr := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+					o.ObserveInt64(ictr, 1)
+					o.ObserveFloat64(fctr, 1)
+					return nil
+				}, ictr, fctr)
+				assert.NoError(t, regErr)
+				assert.NoError(t, reg.Unregister())
+			}
+		})
+		wg.Go(func() {
+			for i := range iterations {
+				_, newErr := meter.Int64ObservableGauge(fmt.Sprintf("gauge-%d", i))
+				assert.NoError(t, newErr)
+			}
+		})
+		wg.Go(func() {
+			var rm metricdata.ResourceMetrics
+			for range iterations {
+				assert.NoError(t, reader.Collect(t.Context(), &rm))
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func TestCallbackUnregisterConcurrency(t *testing.T) {
 	reader := NewManualReader()
 	provider := NewMeterProvider(WithReader(reader))
