@@ -140,3 +140,29 @@ func TestTracerConcurrentSafe(t *testing.T) {
 		<-done1
 	})
 }
+
+func BenchmarkTracerStart(b *testing.B) {
+	tr := TracerProvider().Tracer(tName)
+
+	b.Run("Recording", func(b *testing.B) {
+		ctx := b.Context()
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = tr.Start(ctx, "span.name")
+		}
+	})
+
+	b.Run("Dropped", func(b *testing.B) {
+		originalStart := start
+		b.Cleanup(func() { start = originalStart })
+		start = func(_ context.Context, _ *span, _ *trace.SpanContext, sampled *bool, _ *trace.SpanContext) {
+			*sampled = false
+		}
+
+		ctx := b.Context()
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = tr.Start(ctx, "span.name")
+		}
+	})
+}
