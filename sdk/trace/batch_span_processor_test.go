@@ -640,6 +640,92 @@ func TestBatchSpanProcessorForceFlushUnblocksOnShutdownWhenQueueFull(t *testing.
 	}
 }
 
+func TestBatchSpanProcessorForceFlushUnblocksOnShutdownWhileWaitingForFlush(t *testing.T) {
+	exporter := newControlledExporter()
+	bsp := NewBatchSpanProcessor(
+		exporter,
+		WithBatchTimeout(time.Hour),
+		WithExportTimeout(0),
+		WithMaxQueueSize(1),
+		WithMaxExportBatchSize(1),
+	).(*batchSpanProcessor)
+	var flushWG sync.WaitGroup
+	t.Cleanup(func() {
+		exporter.releaseExports()
+		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+		assert.NoError(t, bsp.Shutdown(context.Background()))
+		exporter.waitForShutdown(t)
+		flushWG.Wait()
+	})
+
+	tr := basicTracerProvider(t).Tracer(t.Name())
+	bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
+	exporter.waitForExport(t)
+
+	flushErr := make(chan error, 1)
+	flushWG.Go(func() {
+		flushErr <- bsp.ForceFlush(t.Context())
+	})
+	require.Eventually(t, func() bool {
+		return len(bsp.queue) == 1
+	}, 3*time.Second, time.Millisecond, "ForceFlush did not enqueue flush marker")
+
+	shutdownCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, bsp.Shutdown(shutdownCtx), context.DeadlineExceeded)
+
+	select {
+	case err := <-flushErr:
+		assert.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("ForceFlush remained blocked waiting for flush after Shutdown")
+	}
+}
+
+func TestBatchSpanProcessorForceFlushCancelsWhileWaitingForFlush(t *testing.T) {
+	exporter := newControlledExporter()
+	bsp := NewBatchSpanProcessor(
+		exporter,
+		WithBatchTimeout(time.Hour),
+		WithExportTimeout(0),
+		WithMaxQueueSize(1),
+		WithMaxExportBatchSize(1),
+	).(*batchSpanProcessor)
+	var flushWG sync.WaitGroup
+	t.Cleanup(func() {
+		exporter.releaseExports()
+		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+		assert.NoError(t, bsp.Shutdown(context.Background()))
+		exporter.waitForShutdown(t)
+		flushWG.Wait()
+	})
+
+	tr := basicTracerProvider(t).Tracer(t.Name())
+	bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
+	exporter.waitForExport(t)
+
+	flushCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	flushErr := make(chan error, 1)
+	flushWG.Go(func() {
+		flushErr <- bsp.ForceFlush(flushCtx)
+	})
+	require.Eventually(t, func() bool {
+		return len(bsp.queue) == 1
+	}, 3*time.Second, time.Millisecond, "ForceFlush did not enqueue flush marker")
+
+	cancel()
+
+	select {
+	case err := <-flushErr:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(3 * time.Second):
+		t.Fatal("ForceFlush remained blocked waiting for flush after context cancellation")
+	}
+	assert.Zero(t, exporter.canceledExport.Load(), "canceled ForceFlush triggered an export")
+	assert.Equal(t, int32(1), exporter.exportCalls.Load())
+}
+
 func TestBatchSpanProcessorForceFlushEnqueueTimeoutDoesNotDropBufferedSpans(t *testing.T) {
 	processorIDCounter.Store(componentID)
 
