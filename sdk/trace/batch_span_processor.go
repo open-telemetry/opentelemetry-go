@@ -424,10 +424,14 @@ func (bsp *batchSpanProcessor) enqueueBlocking(sd ReadOnlySpan) {
 		return
 	}
 
-	// Prioritize a closed stopCh over an available queue slot because select
-	// chooses uniformly at random when multiple cases are ready.
+	// Fast path: Shutdown sets stopped before closing stopCh. Check stopped
+	// and attempt a non-blocking send so the common non-full path avoids
+	// runtime.selectgo contending on stopCh.
+	if bsp.stopped.Load() {
+		return
+	}
 	select {
-	case <-bsp.stopCh:
+	case bsp.queue <- sd:
 		return
 	default:
 	}
