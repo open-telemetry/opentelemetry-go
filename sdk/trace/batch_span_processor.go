@@ -15,7 +15,6 @@ import (
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/sdk/trace/internal/env"
 	"go.opentelemetry.io/otel/sdk/trace/internal/observ"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // Defaults for BatchSpanProcessorOptions.
@@ -163,12 +162,12 @@ func (bsp *batchSpanProcessor) Shutdown(ctx context.Context) error {
 	var err error
 	bsp.stopOnce.Do(func() {
 		bsp.stopped.Store(true)
+		close(bsp.stopCh)
 		wait := make(chan struct{})
 		// exportErr is written by the goroutine before closing wait.
 		// It is only read in the <-wait case, so there is no race.
 		var exportErr error
 		go func() {
-			close(bsp.stopCh)
 			bsp.stopWait.Wait()
 			if bsp.e != nil {
 				exportErr = bsp.e.Shutdown(ctx)
@@ -194,10 +193,6 @@ type forceFlushSpan struct {
 	flushed chan struct{}
 }
 
-func (forceFlushSpan) SpanContext() trace.SpanContext {
-	return trace.NewSpanContext(trace.SpanContextConfig{TraceFlags: trace.FlagsSampled})
-}
-
 // ForceFlush exports all ended spans that have not yet been exported.
 func (bsp *batchSpanProcessor) ForceFlush(ctx context.Context) error {
 	// Interrupt if context is already canceled.
@@ -210,33 +205,59 @@ func (bsp *batchSpanProcessor) ForceFlush(ctx context.Context) error {
 		return nil
 	}
 
-	var err error
-	if bsp.e != nil {
-		flushCh := make(chan struct{})
-		if bsp.enqueueBlockOnQueueFull(ctx, forceFlushSpan{flushed: flushCh}) {
-			select {
-			case <-bsp.stopCh:
-				// The batchSpanProcessor is Shutdown.
-				return nil
-			case <-flushCh:
-				// Processed any items in queue prior to ForceFlush being called
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
+	if bsp.e == nil {
+		return nil
+	}
 
-		wait := make(chan error, 1)
-		go func() {
-			wait <- bsp.exportSpans(ctx)
-		}()
-		// Wait until the export is finished or the context is cancelled/timed out
-		select {
-		case err = <-wait:
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
+	flushCh := make(chan struct{})
+	enqueued, err := bsp.enqueueForceFlush(ctx, flushCh)
+	if err != nil {
+		return err
+	}
+	if !enqueued {
+		return nil
+	}
+
+	select {
+	case <-bsp.stopCh:
+		// The batchSpanProcessor is Shutdown.
+		return nil
+	case <-flushCh:
+		// Processed any items in queue prior to ForceFlush being called
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	wait := make(chan error, 1)
+	go func() {
+		wait <- bsp.exportSpans(ctx)
+	}()
+	// Wait until the export is finished or the context is cancelled/timed out
+	select {
+	case err = <-wait:
+	case <-ctx.Done():
+		err = ctx.Err()
 	}
 	return err
+}
+
+func (bsp *batchSpanProcessor) enqueueForceFlush(ctx context.Context, flushCh chan struct{}) (bool, error) {
+	// Prioritize a closed stopCh over an available queue slot because select
+	// chooses uniformly at random when multiple cases are ready.
+	select {
+	case <-bsp.stopCh:
+		return false, nil
+	default:
+	}
+
+	select {
+	case bsp.queue <- forceFlushSpan{flushed: flushCh}:
+		return true, nil
+	case <-bsp.stopCh:
+		return false, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 }
 
 // WithMaxQueueSize returns a BatchSpanProcessorOption that configures the
@@ -391,24 +412,29 @@ func (bsp *batchSpanProcessor) drainQueue() {
 }
 
 func (bsp *batchSpanProcessor) enqueue(sd ReadOnlySpan) {
-	ctx := context.TODO()
 	if bsp.o.BlockOnQueueFull {
-		bsp.enqueueBlockOnQueueFull(ctx, sd)
+		bsp.enqueueBlocking(sd)
 	} else {
-		bsp.enqueueDrop(ctx, sd)
+		bsp.enqueueDrop(context.TODO(), sd)
 	}
 }
 
-func (bsp *batchSpanProcessor) enqueueBlockOnQueueFull(ctx context.Context, sd ReadOnlySpan) bool {
+func (bsp *batchSpanProcessor) enqueueBlocking(sd ReadOnlySpan) {
 	if !sd.SpanContext().IsSampled() {
-		return false
+		return
+	}
+
+	// Prioritize a closed stopCh over an available queue slot because select
+	// chooses uniformly at random when multiple cases are ready.
+	select {
+	case <-bsp.stopCh:
+		return
+	default:
 	}
 
 	select {
 	case bsp.queue <- sd:
-		return true
-	case <-ctx.Done():
-		return false
+	case <-bsp.stopCh:
 	}
 }
 
