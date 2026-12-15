@@ -627,6 +627,13 @@ func TestHistogramMinMaxIgnoresNaN(t *testing.T) {
 				return dest.(metricdata.Histogram[float64]).DataPoints[0]
 			}
 
+			// An all-NaN interval has observations but no extrema.
+			meas(t.Context(), math.NaN(), alice)
+			onlyNaN := collect()
+			assert.Equal(t, uint64(1), onlyNaN.Count)
+			assert.Zero(t, onlyNaN.Min)
+			assert.Zero(t, onlyNaN.Max)
+
 			// NaN recorded first must not become the minimum or maximum.
 			for _, v := range []float64{math.NaN(), 3, 2} {
 				meas(t.Context(), v, alice)
@@ -635,6 +642,9 @@ func TestHistogramMinMaxIgnoresNaN(t *testing.T) {
 			assert.Equal(t, metricdata.NewExtrema(2.0), dp.Min)
 			assert.Equal(t, metricdata.NewExtrema(3.0), dp.Max)
 
+			// Start the next delta interval with NaN, or add it to existing
+			// cumulative extrema.
+			meas(t.Context(), math.NaN(), alice)
 			meas(t.Context(), 4, alice)
 			dp = collect()
 			wantMin := 2.0
