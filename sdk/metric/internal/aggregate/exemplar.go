@@ -11,14 +11,6 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-// synchronousCumulativeExemplarSince is the cutoff for exemplars exported by a
-// synchronous cumulative aggregation. Reservoir Collect keeps stored exemplars
-// and only resets sampling state, so exemplars recorded before lastCollect are
-// omitted. Precomputed cumulative aggregations already filter the same way.
-func synchronousCumulativeExemplarSince(lastCollect time.Time) time.Time {
-	return lastCollect
-}
-
 var exemplarPool = sync.Pool{
 	New: func() any { return new([]exemplar.Exemplar) },
 }

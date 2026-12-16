@@ -254,12 +254,11 @@ func (s *deltaHistogram[N]) collect(
 type cumulativeHistogram[N int64 | float64] struct {
 	values limitedSyncMap[*hotColdHistogramPoint[N]]
 
-	start       time.Time
-	lastCollect time.Time
-	noMinMax    bool
-	noSum       bool
-	bounds      []float64
-	newRes      func(attribute.Set) FilteredExemplarReservoir[N]
+	start    time.Time
+	noMinMax bool
+	noSum    bool
+	bounds   []float64
+	newRes   func(attribute.Set) FilteredExemplarReservoir[N]
 }
 
 // newCumulativeHistogram returns a histogram that accumulates measurements
@@ -278,13 +277,12 @@ func newCumulativeHistogram[N int64 | float64](
 	slices.Sort(b)
 	start := now()
 	return &cumulativeHistogram[N]{
-		start:       start,
-		lastCollect: start,
-		noMinMax:    noMinMax,
-		noSum:       noSum,
-		bounds:      b,
-		newRes:      r,
-		values:      limitedSyncMap[*hotColdHistogramPoint[N]]{aggLimit: limit},
+		start:    start,
+		noMinMax: noMinMax,
+		noSum:    noSum,
+		bounds:   b,
+		newRes:   r,
+		values:   limitedSyncMap[*hotColdHistogramPoint[N]]{aggLimit: limit},
 	}
 }
 
@@ -367,7 +365,6 @@ func (s *cumulativeHistogram[N]) collect(
 	hDPts := reset(h.DataPoints, n, n)
 
 	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
-	exemplarSince := synchronousCumulativeExemplarSince(s.lastCollect)
 
 	var i int
 	s.values.Range(func(_, value any) bool {
@@ -413,7 +410,7 @@ func (s *cumulativeHistogram[N]) collect(
 		hotIdx := hotIdx((readIdx + 1) % 2)
 		val.hotColdPoint[readIdx].mergeIntoAndReset(&val.hotColdPoint[hotIdx], s.noMinMax, s.noSum)
 
-		collectExemplarsAfter(&dp.Exemplars, exemplarSince, val.res.Collect)
+		collectExemplars(&dp.Exemplars, val.res.Collect)
 
 		i++
 		// TODO (#3006): This will use an unbounded amount of memory if there
@@ -422,7 +419,6 @@ func (s *cumulativeHistogram[N]) collect(
 		// overload the system.
 		return true
 	})
-	s.lastCollect = t
 
 	h.DataPoints = hDPts
 	*dest = h

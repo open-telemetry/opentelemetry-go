@@ -5,9 +5,11 @@ package aggregate
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/internal/reservoir"
 )
@@ -25,7 +27,9 @@ type FilteredExemplarReservoir[N int64 | float64] interface {
 	// The lazy parameter provides filtered attribute details when sampled,
 	// allowing dropped attributes to be computed only if the measurement is sampled.
 	Offer(ctx context.Context, val N, lazy lazyFilteredAttributes)
-	// Collect returns all the held exemplars in the reservoir.
+	// Collect returns held exemplars that this reservoir has not already
+	// exported. The returned samples are recorded, so a later call omits
+	// them even if the underlying reservoir still stores them.
 	Collect(dest *[]exemplar.Exemplar)
 }
 
@@ -38,6 +42,22 @@ type filteredExemplarReservoir[N int64 | float64] struct {
 	// reservoir.ConcurrentSafe in order to improve performance.
 	reservoirMux   sync.Mutex
 	concurrentSafe bool
+	// exported is the snapshot returned by the previous Collect. Dedup uses
+	// this identity, not the exemplar timestamp: an offer can take its
+	// timestamp and then pause until after Collect has copied the reservoir.
+	exported []exportedExemplar
+}
+
+// exportedExemplar identifies a sample that a collection already returned.
+// Time is part of the identity so a new offer that reuses a reservoir slot is
+// distinct, including when that offer's timestamp is older than the collection
+// that missed it.
+type exportedExemplar struct {
+	time    time.Time
+	val     exemplar.Value
+	traceID [16]byte
+	spanID  [8]byte
+	attrs   string
 }
 
 // NewFilteredExemplarReservoir creates a [FilteredExemplarReservoir] which only offers values
@@ -73,4 +93,53 @@ func (f *filteredExemplarReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
 		defer f.reservoirMux.Unlock()
 	}
 	f.reservoir.Collect(dest)
+
+	prior := f.exported
+	next := make([]exportedExemplar, len(*dest))
+	for i, e := range *dest {
+		next[i] = snapshotExemplar(e)
+	}
+	n := 0
+	for i, e := range *dest {
+		if exportedContains(prior, next[i]) {
+			continue
+		}
+		(*dest)[n] = e
+		n++
+	}
+	*dest = (*dest)[:n]
+	f.exported = next
+}
+
+func snapshotExemplar(e exemplar.Exemplar) exportedExemplar {
+	var id exportedExemplar
+	id.time = e.Time
+	id.val = e.Value
+	copy(id.traceID[:], e.TraceID)
+	copy(id.spanID[:], e.SpanID)
+	id.attrs = exportedAttrs(e.FilteredAttributes)
+	return id
+}
+
+func exportedAttrs(kvs []attribute.KeyValue) string {
+	if len(kvs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, kv := range kvs {
+		b.WriteString(string(kv.Key))
+		b.WriteByte('=')
+		b.WriteString(kv.Value.Emit())
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
+func exportedContains(prior []exportedExemplar, id exportedExemplar) bool {
+	for _, old := range prior {
+		if old.time.Equal(id.time) && old.val == id.val && old.traceID == id.traceID && old.spanID == id.spanID && old.attrs == id.attrs {
+			return true
+		}
+	}
+	return false
 }

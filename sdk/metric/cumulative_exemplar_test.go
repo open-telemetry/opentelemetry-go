@@ -85,10 +85,8 @@ func testSynchronousCumulativeExemplars(t *testing.T, idleAfterFirst, idleAfterS
 	}
 	collect := func() map[string][]float64 {
 		t.Helper()
-		// collectExemplarsAfter keeps an exemplar whose timestamp is not
-		// strictly before the previous collection time. Back-to-back
-		// time.Now calls can return the same instant, so wait until the
-		// clock moves before collecting.
+		// Back-to-back collections can share a clock instant. Wait until the
+		// clock moves so a following measurement is ordered after this one.
 		mark := time.Now()
 		deadline := mark.Add(time.Second)
 		for !time.Now().After(mark) {

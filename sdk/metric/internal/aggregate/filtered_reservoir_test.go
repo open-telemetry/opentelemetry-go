@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/internal/reservoir"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 func TestConcurrentSafeFilteredReservoir(t *testing.T) {
@@ -41,11 +43,9 @@ func TestConcurrentSafeFilteredReservoir(t *testing.T) {
 					reservoir.Offer(t.Context(), 25, lazyFilteredAttributes{})
 				})
 			}
-			into := []exemplar.Exemplar{}
-			for range 2 {
-				reservoir.Collect(&into)
-			}
 			wg.Wait()
+			into := []exemplar.Exemplar{}
+			reservoir.Collect(&into)
 			assert.Len(t, into, 1)
 			assert.Equal(t, reservoir.(*filteredExemplarReservoir[int64]).concurrentSafe, tc.expectConcurrentSafe)
 		})
@@ -196,4 +196,120 @@ func (r *concurrentSafeReservoir) Collect(dest *[]exemplar.Exemplar) {
 	r.Lock()
 	defer r.Unlock()
 	r.base.Collect(dest)
+}
+
+// pausingReservoir stores one exemplar. The first Offer waits until release is
+// closed, after the caller has been told that the offer has captured its
+// timestamp and entered the reservoir.
+type pausingReservoir struct {
+	reservoir.ConcurrentSafe
+
+	mu      sync.Mutex
+	stored  []exemplar.Exemplar
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *pausingReservoir) Offer(_ context.Context, t time.Time, val exemplar.Value, attr []attribute.KeyValue) {
+	if r.release != nil {
+		r.once.Do(func() {
+			close(r.entered)
+			<-r.release
+		})
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stored = []exemplar.Exemplar{{
+		FilteredAttributes: append([]attribute.KeyValue(nil), attr...),
+		Time:               t,
+		Value:              val,
+	}}
+}
+
+func (r *pausingReservoir) Collect(dest *[]exemplar.Exemplar) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]exemplar.Exemplar, len(r.stored))
+	copy(out, r.stored)
+	*dest = out
+}
+
+func TestFilteredReservoirDoesNotDropExemplarOfferedAcrossCollection(t *testing.T) {
+	inner := &pausingReservoir{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	res := NewFilteredExemplarReservoir[int64](exemplar.AlwaysOnFilter, inner)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		res.Offer(t.Context(), 7, lazyFilteredAttributes{})
+	}()
+	<-inner.entered
+
+	// The offer has already captured its timestamp and is paused before the
+	// sample is stored. This collection must not record that sample as exported.
+	var missed []exemplar.Exemplar
+	res.Collect(&missed)
+	assert.Empty(t, missed)
+
+	close(inner.release)
+	wg.Wait()
+
+	var exported []exemplar.Exemplar
+	res.Collect(&exported)
+	require.Len(t, exported, 1)
+	assert.Equal(t, int64(7), exported[0].Value.Int64())
+
+	// The reservoir still holds the sample, and its timestamp is before this
+	// collection. It was exported once and must not be returned again.
+	var again []exemplar.Exemplar
+	res.Collect(&again)
+	assert.Empty(t, again)
+	var held []exemplar.Exemplar
+	inner.Collect(&held)
+	require.Len(t, held, 1)
+}
+
+func TestCumulativeSumExportsExemplarOfferedAcrossCollectionOnce(t *testing.T) {
+	inner := &pausingReservoir{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	measure, compute := Builder[int64]{
+		Temporality: metricdata.CumulativeTemporality,
+		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+			return NewFilteredExemplarReservoir[int64](exemplar.AlwaysOnFilter, inner)
+		},
+	}.Sum(true)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		measure(t.Context(), 7, attribute.NewSet())
+	}()
+	<-inner.entered
+
+	exemplars := func() []metricdata.Exemplar[int64] {
+		t.Helper()
+		var dest metricdata.Aggregation
+		require.Equal(t, 1, compute(&dest))
+		sum, ok := dest.(metricdata.Sum[int64])
+		require.True(t, ok)
+		require.Len(t, sum.DataPoints, 1)
+		return sum.DataPoints[0].Exemplars
+	}
+
+	assert.Empty(t, exemplars())
+	close(inner.release)
+	wg.Wait()
+
+	got := exemplars()
+	require.Len(t, got, 1)
+	assert.Equal(t, int64(7), got[0].Value)
+	assert.Empty(t, exemplars())
 }
