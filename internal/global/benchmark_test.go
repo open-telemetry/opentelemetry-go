@@ -5,7 +5,18 @@ package global
 
 import (
 	"testing"
+
+	"go.opentelemetry.io/otel/log/noop"
 )
+
+func BenchmarkLoggerProviderDelegatedLogger(b *testing.B) {
+	p := new(loggerProvider)
+	p.setDelegate(noop.NewLoggerProvider())
+	b.ReportAllocs()
+	for b.Loop() {
+		p.Logger("benchmark")
+	}
+}
 
 func BenchmarkStartEndSpanNoSDK(b *testing.B) {
 	// Compare with BenchmarkStartEndSpan() in
