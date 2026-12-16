@@ -442,9 +442,9 @@ func (bsp *batchSpanProcessor) enqueueBlocking(sd ReadOnlySpan) {
 		return
 	}
 
-	// Fast path: Shutdown sets stopped before closing stopCh. Check stopped
-	// and attempt a non-blocking send so the common non-full path avoids
-	// runtime.selectgo contending on stopCh.
+	// Fast path: Shutdown sets stopped before enqueueStopCh can close. Check
+	// stopped and attempt a non-blocking send so the common non-full path
+	// avoids runtime.selectgo contending on enqueueStopCh.
 	if bsp.stopped.Load() {
 		return
 	}
