@@ -27,7 +27,7 @@ with further details in the [versioning policy](VERSIONING.md).
 ### Changed
 
 - Sign `go.opentelemetry.io/otel` source archives and their SHA-256 checksum file with keyless Cosign.
-  See [Verify release archives](RELEASING.md#verify-release-archives) for download and verification instructions.
+  See [Verify release archives](RELEASING.md#verify-release-archives) for download and verification instructions. (#9865)
 
 ### Fixed
 
