@@ -334,10 +334,16 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 
 		// Multiple Views may produce the same Prometheus metric name. Track
 		// their label sets so a duplicate series cannot invalidate the scrape.
-		nameCounts := make(map[string]int, len(scopeMetrics.Metrics))
-		for _, m := range scopeMetrics.Metrics {
-			if name, e := c.getName(m); e == nil {
-				nameCounts[name]++
+		var names []string
+		var nameCounts map[string]int
+		if len(scopeMetrics.Metrics) > 1 {
+			names = make([]string, len(scopeMetrics.Metrics))
+			nameCounts = make(map[string]int, len(scopeMetrics.Metrics))
+			for i, m := range scopeMetrics.Metrics {
+				if name, e := c.getName(m); e == nil {
+					names[i] = name
+					nameCounts[name]++
+				}
 			}
 		}
 		var series seriesTracker
@@ -348,7 +354,14 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 				exportErr = errors.Join(exportErr, errInvalidMetricType)
 				continue
 			}
-			name, e := c.getName(m)
+			var name string
+			var e error
+			if names != nil {
+				name = names[k]
+			}
+			if name == "" {
+				name, e = c.getName(m)
+			}
 			if e != nil {
 				reportError(ch, nil, e)
 				exportErr = errors.Join(

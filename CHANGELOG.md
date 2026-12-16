@@ -25,8 +25,8 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
-- Skip duplicate Prometheus series from overlapping metric streams, with a warning, so they do not invalidate a scrape in `go.opentelemetry.io/otel/exporters/prometheus`.
-- Apply every matching independent View that produces a stream with the same name in `go.opentelemetry.io/otel/sdk/metric`, and warn when those Views create conflicting stream identities.
+- Skip duplicate Prometheus series from overlapping metric streams, with a warning, so they do not invalidate a scrape in `go.opentelemetry.io/otel/exporters/prometheus`. (#9861)
+- Apply every matching independent View that produces a stream with the same name in `go.opentelemetry.io/otel/sdk/metric`, and warn when those Views create conflicting stream identities. (#9861)
 - Prevent deadlocks in `go.opentelemetry.io/otel` when a delegate's `Logger` method requests another logger through the global provider during delegate installation or logger lookup. (#9794)
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
