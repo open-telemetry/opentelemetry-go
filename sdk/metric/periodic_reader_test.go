@@ -485,6 +485,8 @@ func TestPeriodicReaderShutdownCancelsInFlightExportOnTimeout(t *testing.T) {
 		var (
 			calls    atomic.Int64
 			canceled atomic.Bool
+			flushErr atomic.Value
+			flushDL  atomic.Int64
 		)
 		exp := &fnExporter{
 			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
@@ -494,6 +496,11 @@ func TestPeriodicReaderShutdownCancelsInFlightExportOnTimeout(t *testing.T) {
 					canceled.Store(true)
 					return ctx.Err()
 				}
+				err := ctx.Err()
+				flushErr.Store(&err)
+				if dl, ok := ctx.Deadline(); ok {
+					flushDL.Store(int64(time.Until(dl)))
+				}
 				return nil
 			},
 		}
@@ -502,14 +509,17 @@ func TestPeriodicReaderShutdownCancelsInFlightExportOnTimeout(t *testing.T) {
 		r.register(testSDKProducer{})
 		<-started
 
-		// The export never finishes on its own, so the Shutdown deadline has
-		// to cancel it instead of blocking forever.
+		// The export never finishes on its own, so Shutdown has to cancel it
+		// instead of blocking forever, and it has to do so early enough that
+		// the final flush still has time left.
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		start := time.Now()
 		_ = r.Shutdown(ctx)
-		assert.Equal(t, time.Second, time.Since(start), "Shutdown returns at the caller's deadline")
-		assert.True(t, canceled.Load(), "the in-flight export is canceled when ctx is done")
+		assert.Equal(t, time.Second/2, time.Since(start), "the in-flight export is canceled at half of the caller's deadline")
+		assert.True(t, canceled.Load(), "the in-flight export is canceled when the wait is over")
+		assert.Nil(t, *flushErr.Load().(*error), "the final flush gets a live context")
+		assert.Equal(t, int64(time.Second/2), flushDL.Load(), "the final flush keeps the other half of the deadline")
 	})
 }
 
