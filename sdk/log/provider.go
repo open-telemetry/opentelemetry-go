@@ -91,7 +91,6 @@ type LoggerProvider struct {
 	attributeValueLengthLimit int
 	attributeValueDepthLimit  int
 	allowDupKeys              bool
-	instOnce                  sync.Once
 	instState                 atomic.Uint32
 	inst                      atomic.Pointer[loggerInstrumentation]
 
@@ -150,7 +149,10 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 	// LoggerProvider. Register on first use to keep the constructor from
 	// triggering recursive diagnostics or reentering the meter forwarding lock
 	// during SetMeterProvider.
-	if state := p.instState.Load(); state != loggerInstrumentationDone {
+	// Skip registration already in progress so a callback can also request a
+	// logger from this provider.
+	switch state := p.instState.Load(); state {
+	case loggerInstrumentationUninitialized, loggerInstrumentationRetry:
 		p.initInstrumentation(state)
 	}
 

@@ -26,6 +26,11 @@ through the default forwarding provider follows the first `SetMeterProvider`
 call. After binding to an installed provider, the counter stays with that
 provider through later global replacements.
 
+Concurrent `Logger` calls and reentrant `Logger` calls from registration
+callbacks can proceed while registration is in progress. The SDK processes
+emitted records as usual. Records emitted before the counter is available may
+be omitted from `otel.sdk.log.created`.
+
 When enabled, the SDK will create the following metrics using the global `MeterProvider`:
 
 - `otel.sdk.log.created`

@@ -20,30 +20,21 @@ type loggerInstrumentation struct {
 }
 
 const (
-	loggerInstrumentationPending uint32 = iota
+	loggerInstrumentationUninitialized uint32 = iota
+	loggerInstrumentationInProgress
 	loggerInstrumentationRetry
 	loggerInstrumentationDone
 )
 
 func (p *LoggerProvider) initInstrumentation(state uint32) {
-	var err error
-	switch state {
-	case loggerInstrumentationPending:
-		p.instOnce.Do(func() {
-			if x.Observability.Enabled() {
-				err = p.registerInstrumentation()
-			} else {
-				p.instState.Store(loggerInstrumentationDone)
-			}
-		})
-	case loggerInstrumentationRetry:
-		// Concurrent and reentrant callers can use their loggers during a
-		// retry. The initial attempt's Once has already completed.
-		if p.instState.CompareAndSwap(loggerInstrumentationRetry, loggerInstrumentationPending) {
-			err = p.registerInstrumentation()
-		}
+	if !p.instState.CompareAndSwap(state, loggerInstrumentationInProgress) {
+		return
 	}
-	if err != nil {
+	if state == loggerInstrumentationUninitialized && !x.Observability.Enabled() {
+		p.instState.Store(loggerInstrumentationDone)
+		return
+	}
+	if err := p.registerInstrumentation(); err != nil {
 		// Error handlers may request a logger. Allow a retry only after the
 		// handler returns.
 		defer p.instState.Store(loggerInstrumentationRetry)

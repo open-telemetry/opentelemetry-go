@@ -771,6 +771,53 @@ func TestLoggerProviderMeterHandoffAfterGC(t *testing.T) {
 	require.True(t, called, "meter handoff did not invoke the logger")
 }
 
+func TestLoggerProviderInitialRegistrationDiagnosticReentrancy(t *testing.T) {
+	const childEnv = "OTEL_GO_TEST_LOGGER_INITIAL_REGISTRATION"
+	if os.Getenv(childEnv) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(
+			ctx,
+			os.Args[0],
+			"-test.run=^TestLoggerProviderInitialRegistrationDiagnosticReentrancy$",
+		)
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+		return
+	}
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
+	reader := sdkmetric.NewManualReader()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
+	proc := newProcessor("processor")
+	p := NewLoggerProvider(WithProcessor(proc))
+	var diagnostics log.Logger
+	var calls int
+	global.SetLogger(funcr.New(func(_, msg string) {
+		if strings.Contains(msg, "Meter created") {
+			calls++
+			if calls == 1 {
+				diagnostics = p.Logger("diagnostics")
+				diagnostics.Emit(t.Context(), log.Record{})
+				require.Len(t, proc.records, 1)
+			}
+		}
+	}, funcr.Options{Verbosity: 4}))
+
+	p.Logger("first")
+	require.Equal(t, 1, calls)
+	require.NotNil(t, diagnostics)
+	require.Equal(t, "diagnostics", proc.records[0].InstrumentationScope().Name)
+	require.Zero(t, collectLogCreatedCount(t, reader))
+
+	diagnostics.Emit(t.Context(), log.Record{})
+	require.Len(t, proc.records, 2)
+	require.Equal(t, int64(1), collectLogCreatedCount(t, reader))
+}
+
 func TestLoggerProviderConstructionDoesNotCreateMeter(t *testing.T) {
 	const childEnv = "OTEL_GO_TEST_LOGGER_CONSTRUCTION_METER"
 	if mode := os.Getenv(childEnv); mode != "" {
