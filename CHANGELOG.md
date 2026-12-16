@@ -25,7 +25,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
-- Encode defined `metricdata.Extrema` values as JSON numbers and undefined values as JSON `null` when marshaled as values or struct fields in `go.opentelemetry.io/otel/sdk/metric/metricdata`, matching the documentation.
+- Encode defined `metricdata.Extrema` values as JSON numbers and undefined values as JSON `null` when marshaled as values or struct fields in `go.opentelemetry.io/otel/sdk/metric/metricdata`, matching the documentation. (#9862)
 - Prevent deadlocks in `go.opentelemetry.io/otel` when a delegate's `Logger` method requests another logger through the global provider during delegate installation or logger lookup. (#9794)
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
