@@ -75,13 +75,6 @@ func (p *callbackPool) runBatch(ctx context.Context, cbs *list.List) error {
 
 func (p *callbackPool) ensureStarted() {
 	p.startOnce.Do(func() {
-		// Skip if stop ran before any batch arrived; runBatch then runs every
-		// callback on the sequential fallback.
-		select {
-		case <-p.done:
-			return
-		default:
-		}
 		for range p.workers {
 			go p.worker()
 		}

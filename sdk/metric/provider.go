@@ -271,9 +271,8 @@ func (mp *MeterProvider) Shutdown(ctx context.Context) error {
 	// runtime.Goexit. stop never waits on an in-flight collection and is
 	// idempotent.
 	defer mp.pool.stop()
-	var err error
 	if mp.shutdown != nil {
-		err = mp.shutdown(ctx)
+		return mp.shutdown(ctx)
 	}
-	return err
+	return nil
 }
