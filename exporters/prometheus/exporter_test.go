@@ -2185,6 +2185,7 @@ func TestExponentialHistogramScaleValidation(t *testing.T) {
 			"test_histogram",
 			keyVals{},
 			labelNamer{},
+			nil,
 		)
 		assert.Zero(t, n)
 		require.ErrorIs(t, err, errEHScaleBelowMin)
@@ -2428,6 +2429,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_high_scale_histogram",
 			keyVals{},
 			labelNamer{},
+			nil,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
@@ -2492,6 +2494,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_very_high_scale_histogram",
 			keyVals{},
 			labelNamer{},
+			nil,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
@@ -2556,6 +2559,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_histogram_with_negative_buckets",
 			keyVals{},
 			labelNamer{},
+			nil,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
@@ -2614,6 +2618,7 @@ func TestExponentialHistogramHighScaleDownscaling(t *testing.T) {
 			"test_int64_exponential_histogram",
 			keyVals{},
 			labelNamer{},
+			nil,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), n)
