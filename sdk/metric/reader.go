@@ -29,16 +29,13 @@ var errNonPositiveDuration = errors.New("non-positive duration")
 // Reader is the interface used between the SDK and an
 // exporter.  Control flow is bi-directional through the
 // Reader, since the SDK initiates ForceFlush and Shutdown
-// while the exporter initiates collection.  The Register() method here
-// informs the Reader that it can begin reading, signaling the
-// start of bi-directional control flow.
+// while the exporter initiates collection.
 //
-// Typically, push-based exporters that are periodic will
-// implement PeriodicExporter themselves and construct a
-// PeriodicReader to satisfy this interface.
-//
-// Pull-based exporters will typically implement Register
-// themselves, since they read on demand.
+// A Reader is registered with a MeterProvider using the [WithReader] option,
+// which informs the Reader that it can begin reading. Push-based exporters
+// that are periodic typically implement [Exporter] and are wrapped in a
+// [PeriodicReader]. Pull-based exporters typically use a [ManualReader],
+// since they read on demand.
 //
 // Warning: methods may be added to this interface in minor releases.
 type Reader interface {
