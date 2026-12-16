@@ -266,12 +266,14 @@ func (mp *MeterProvider) Shutdown(ctx context.Context) error {
 	if mp.configuratorUnregister != nil {
 		mp.configuratorUnregister()
 	}
+	// Deferred so the pool stops after the readers' final collections, which
+	// still run in parallel, even if one of their callbacks panics or calls
+	// runtime.Goexit. stop never waits on an in-flight collection and is
+	// idempotent.
+	defer mp.pool.stop()
 	var err error
 	if mp.shutdown != nil {
 		err = mp.shutdown(ctx)
 	}
-	// Stop the pool after the readers so their final collections still run in
-	// parallel. stop never waits on an in-flight collection and is idempotent.
-	mp.pool.stop()
 	return err
 }

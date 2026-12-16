@@ -40,39 +40,34 @@ func newCallbackPool(workers int) *callbackPool {
 	return p
 }
 
-// runBatch dispatches every callback in cbs to a worker, then blocks until
-// all have returned. A callback panic or runtime.Goexit is re-raised on the
-// caller.
+// runBatch runs every callback in cbs on a worker or the collection's
+// sequential fallback, then blocks until all have returned. A callback panic or
+// runtime.Goexit is re-raised on the caller.
 //
-// Each send on p.jobs pairs atomically with one worker receive, and runOne
-// claims an index via the batch's atomic cursor, so one iteration executes
-// exactly one callback. If the pool is stopped mid-dispatch, remaining
-// iterations run inline on the caller through the same runOne path, as in
-// sequential mode.
+// Each iteration starts exactly one callback, on a worker (a send pairs with
+// one receive) or on the fallback.
 func (p *callbackPool) runBatch(ctx context.Context, cbs *list.List) error {
 	b := p.batches.Get().(*callbackBatch)
-	defer func() {
-		// An inline callback's runtime.Goexit skips wait while workers may
-		// still hold b; leave such a batch to the GC.
-		if b.drained() {
-			p.batches.Put(b)
-		}
-	}()
+	defer p.batches.Put(b)
 
 	p.ensureStarted()
+	b.begin(ctx, cbs)
 
-	for e := cbs.Front(); e != nil; e = e.Next() {
-		b.cbs = append(b.cbs, e.Value.(func(context.Context) error))
-	}
-	b.ctx = ctx
-	b.next.Store(-1)
-	b.wg.Add(len(b.cbs))
+	// fallback is a one-slot semaphore for this collection's own sequential
+	// lane, so one reader can't block another even when every worker is busy.
+	// It acts as one extra worker for this collection only.
+	fallback := make(chan struct{}, 1)
 	for range b.cbs {
+		// No ctx.Done case, as in sequential mode: callbacks get ctx and must
+		// honor it, and this only waits on a worker or our own fallback.
 		select {
 		case p.jobs <- b:
 			// A worker received b and will call b.runOne().
-		case <-p.done:
-			b.runOne()
+		case fallback <- struct{}{}:
+			go func() {
+				defer func() { <-fallback }()
+				b.runOne()
+			}()
 		}
 	}
 	return b.wait()
@@ -80,8 +75,8 @@ func (p *callbackPool) runBatch(ctx context.Context, cbs *list.List) error {
 
 func (p *callbackPool) ensureStarted() {
 	p.startOnce.Do(func() {
-		// Skip if stop ran before any batch arrived; runBatch's done-channel
-		// select then runs the callbacks inline on the caller.
+		// Skip if stop ran before any batch arrived; runBatch then runs every
+		// callback on the sequential fallback.
 		select {
 		case <-p.done:
 			return
@@ -126,7 +121,7 @@ func (p *callbackPool) stop() {
 
 // callbackBatch is one collection's work and accounting on a shared pool,
 // reused across collections to avoid per-collection allocations. cbs is the
-// flat view runBatch materializes from its list.List source (left truncated
+// flat view begin materializes from its list.List source (left truncated
 // by wait so appends reuse the backing array); next is the atomic cursor
 // workers claim through.
 type callbackBatch struct {
@@ -135,14 +130,23 @@ type callbackBatch struct {
 
 	wg sync.WaitGroup
 
-	// mu guards err, panicVal, and goexited. ctx and cbs are published by
-	// runBatch, which happens-before any worker's receive through the
-	// unbuffered jobs channel.
+	// mu guards err, panicVal, and goexited. ctx and cbs are set by begin,
+	// before runBatch hands b to any worker or fallback.
 	mu       sync.Mutex
 	err      error
 	panicVal any
 	goexited bool
 	ctx      context.Context
+}
+
+// begin loads cbs for one collection under ctx; wait resets b for reuse.
+func (b *callbackBatch) begin(ctx context.Context, cbs *list.List) {
+	for e := cbs.Front(); e != nil; e = e.Next() {
+		b.cbs = append(b.cbs, e.Value.(func(context.Context) error))
+	}
+	b.ctx = ctx
+	b.next.Store(-1)
+	b.wg.Add(len(b.cbs))
 }
 
 // runOne claims the next callback via the atomic cursor and runs it, recording
@@ -174,13 +178,6 @@ func (b *callbackBatch) runOne() {
 		b.err = errors.Join(b.err, e)
 		b.mu.Unlock()
 	}
-}
-
-// drained reports whether b holds no callbacks. runBatch fills b.cbs and only
-// wait empties it, after every callback has returned, so a drained batch is
-// safe to reuse.
-func (b *callbackBatch) drained() bool {
-	return len(b.cbs) == 0
 }
 
 // wait blocks until every submitted callback has returned, resets the batch,

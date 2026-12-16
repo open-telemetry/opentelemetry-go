@@ -43,18 +43,20 @@ func TestParallelCallbacksRunConcurrently(t *testing.T) {
 	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
 	m := mp.Meter("test")
 
-	var started sync.WaitGroup
-	started.Add(n)
-	release := make(chan struct{})
+	// all is closed once every callback has arrived.
+	var (
+		arrived atomic.Int32
+		all     = make(chan struct{})
+	)
 	for i := range n {
 		_, err := m.Int64ObservableCounter(
 			fmt.Sprintf("ctr%d", i),
 			mapi.WithInt64Callback(func(ctx context.Context, o mapi.Int64Observer) error {
-				started.Done()
-				// Wait for all callbacks to start. Once they have, the release
-				// channel is closed, signaling that it is time to observe.
+				if arrived.Add(1) == n {
+					close(all)
+				}
 				select {
-				case <-release:
+				case <-all:
 				case <-ctx.Done():
 					return ctx.Err()
 				}
@@ -64,12 +66,6 @@ func TestParallelCallbacksRunConcurrently(t *testing.T) {
 		)
 		require.NoError(t, err)
 	}
-
-	go func() {
-		started.Wait()
-		// All the callbacks have started, it's time to let them know that they can observe values.
-		close(release)
-	}()
 
 	var rm metricdata.ResourceMetrics
 	// An out-of-band watchdog, rather than a context deadline, fails fast with a
@@ -204,12 +200,12 @@ func TestParallelCallbacksErrorNotRetained(t *testing.T) {
 	require.NoError(t, reader.Collect(t.Context(), &rm))
 }
 
-// TestParallelCallbacksMoreCallbacksThanWorkers exercises the job-queueing path
+// TestParallelCallbacksMoreCallbacksThanWorkers exercises the overflow path
 // where the number of callbacks exceeds the pool worker count, the common shape
 // in single-CPU containers. All observations must still be recorded.
 func TestParallelCallbacksMoreCallbacksThanWorkers(t *testing.T) {
-	// One worker, many callbacks: every callback is queued through the single
-	// worker rather than running on its own goroutine.
+	// One worker, many callbacks: those that find it busy run on the caller's
+	// helper.
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	t.Setenv("OTEL_GO_X_PARALLEL_CALLBACKS", "true")
 
@@ -277,7 +273,7 @@ func TestCallbackPanicRecoverableByCaller(t *testing.T) {
 
 // TestCallbackGoexitEndsCollectingGoroutine ensures runtime.Goexit in a
 // callback ends the goroutine calling Collect in both modes, and that later
-// collections still run; in parallel mode the exited worker must be replaced.
+// collections still run, whether the callback ran on a worker or a helper.
 func TestCallbackGoexitEndsCollectingGoroutine(t *testing.T) {
 	for _, parallel := range []bool{false, true} {
 		name := "Sequential"
@@ -347,7 +343,6 @@ func TestParallelCallbacksShutdownStopsWorkers(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			base := baselineWorkers(t)
 			defer assertNoWorkers(t)()
 			reader := tt.newReader()
 			mp := metric.NewMeterProvider(metric.WithReader(reader))
@@ -360,9 +355,11 @@ func TestParallelCallbacksShutdownStopsWorkers(t *testing.T) {
 			// Workers start lazily on the first collection, so trigger one.
 			var rm metricdata.ResourceMetrics
 			require.NoError(t, reader.Collect(t.Context(), &rm))
-			// Eventually: a worker not yet scheduled has no worker frame.
+			// Eventually: a worker not yet scheduled has no worker frame. Not
+			// relative to a baseline, which may still count a previous test's
+			// exiting workers.
 			require.Eventually(t, func() bool {
-				return countGoroutines(t, poolWorkerFunc) > base
+				return countGoroutines(t, poolWorkerFunc) >= runtime.GOMAXPROCS(0)
 			}, time.Second, time.Millisecond, "a collection should start worker goroutines")
 
 			require.NoError(t, mp.Shutdown(t.Context()))
@@ -639,8 +636,7 @@ func benchCollectCallbacks(b *testing.B, n int) {
 
 	var rm metricdata.ResourceMetrics
 	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
+	for b.Loop() {
 		if err := reader.Collect(b.Context(), &rm); err != nil {
 			b.Fatal(err)
 		}
