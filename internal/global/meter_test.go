@@ -94,15 +94,6 @@ func TestMeterReentrantInstrumentCreationDuringDelegateInstallation(t *testing.T
 	assert.True(t, counter.Enabled(t.Context()), "instrument created during installation was not delegated")
 }
 
-func BenchmarkMeterProviderDelegatedMeter(b *testing.B) {
-	provider := new(meterProvider)
-	provider.setDelegate(noop.NewMeterProvider())
-	b.ReportAllocs()
-	for b.Loop() {
-		provider.Meter("benchmark")
-	}
-}
-
 var zeroCallback metric.Callback = func(context.Context, metric.Observer) error {
 	return nil
 }
