@@ -601,7 +601,6 @@ func Parse(bStr string) (Baggage, error) {
 	}
 
 	b := make(baggage.List)
-	sizes := make(map[string]int) // Track per-key byte sizes
 	var totalBytes int
 	var parseErrors int
 	var truncateErr error
@@ -622,12 +621,11 @@ func Parse(bStr string) (Baggage, error) {
 		}
 
 		// Check byte size limit.
-		// sizes tracks each key's encoded length excluding comma separators.
-		memberBytes := len(m.String())
+		memberBytes := encodedMemberLen(m.key, m.value, m.metadata)
 		var newTotalBytes int
-		if oldSize, exists := sizes[m.key]; exists {
+		if oldItem, exists := b[m.key]; exists {
 			// Overwriting existing key: subtract old size, add new size.
-			newTotalBytes = totalBytes - oldSize + memberBytes
+			newTotalBytes = totalBytes - encodedMemberLen(m.key, oldItem.Value(), oldItem.Metadata()) + memberBytes
 		} else {
 			// New key: account for comma separator when baggage is non-empty.
 			newTotalBytes = totalBytes + memberBytes
@@ -643,7 +641,6 @@ func Parse(bStr string) (Baggage, error) {
 
 		// OpenTelemetry resolves duplicates by last-one-wins.
 		b[m.key] = itemFromMember(m)
-		sizes[m.key] = memberBytes
 		totalBytes = newTotalBytes
 	}
 
@@ -754,16 +751,27 @@ func (b Baggage) Len() int {
 // specification. This could happen for a UTF-8 key, as it may contain
 // invalid characters.
 func (b Baggage) String() string {
-	members := make([]string, 0, len(b.list))
+	var sb strings.Builder
 	for k, v := range b.list {
-		s := memberFromItem(k, v).String()
-
-		// Ignored empty members.
-		if s != "" {
-			members = append(members, s)
+		// Ignore members that can not be encoded.
+		if !validateKey(k) {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString(listDelimiter)
+		}
+		sb.WriteString(k)
+		sb.WriteString(keyValueDelimiter)
+		sb.WriteString(valueEscape(v.Value()))
+		if md := v.Metadata(); md != "" {
+			sb.WriteString(propertyDelimiter)
+			sb.WriteString(md)
+		} else if props := v.Properties(); len(props) > 0 {
+			sb.WriteString(propertyDelimiter)
+			sb.WriteString(fromInternalProperties(props).String())
 		}
 	}
-	return strings.Join(members, listDelimiter)
+	return sb.String()
 }
 
 type propertyFields struct {
@@ -1138,6 +1146,21 @@ var safeValueCharset = [utf8.RuneSelf]bool{
 
 func validateValueChar(c int32) bool {
 	return c >= 0 && c < int32(utf8.RuneSelf) && safeValueCharset[c]
+}
+
+// encodedMemberLen returns the length of the member once encoded by
+// [Member.String], without building the string.
+func encodedMemberLen(key, value, metadata string) int {
+	n := len(key) + 1 + len(value)
+	for i := 0; i < len(value); i++ {
+		if shouldEscape(value[i]) {
+			n += 2
+		}
+	}
+	if metadata != "" {
+		n += 1 + len(metadata)
+	}
+	return n
 }
 
 // valueEscape escapes the string so it can be safely placed inside a baggage value,
