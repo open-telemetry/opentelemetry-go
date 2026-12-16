@@ -56,6 +56,8 @@ jobs:
         run: make generate
       - name: Run linters
         run: make toolchain-check license-check lint verify-readmes verify-mods
+      - name: Test release draft metadata
+        run: bash .github/scripts/prerelease-metadata-test.sh
       - name: Build
         run: make build
       - name: Check clean repository
