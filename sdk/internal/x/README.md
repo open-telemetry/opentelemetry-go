@@ -96,38 +96,6 @@ Disable per-series start timestamps.
 unset OTEL_GO_X_PER_SERIES_START_TIMESTAMPS
 ```
 
-### Cumulative Exemplar Deduplication
-
-Synchronous cumulative aggregations keep the exemplars stored in a reservoir
-after collection. By default, those exemplars are attached again on every
-later collection until a new measurement overwrites the reservoir slot.
-Asynchronous cumulative aggregations already export an exemplar only in the
-collection that follows the measurement.
-
-To give synchronous cumulative sums, explicit-bucket histograms, exponential
-histograms, and last-value aggregations that same behavior, set the
-`OTEL_GO_X_CUMULATIVE_EXEMPLAR_DEDUPLICATION` environment variable.
-The value set must be the case-insensitive string value of `"true"` to enable
-the feature. All other values are ignored.
-Delta aggregations do not use this flag.
-When the flag is unset, exemplars continue to be replayed. Pull exporters,
-such as Prometheus, can rely on that replay so a missed scrape still observes
-the latest exemplar.
-
-#### Examples
-
-Export each synchronous cumulative exemplar only once.
-
-```console
-export OTEL_GO_X_CUMULATIVE_EXEMPLAR_DEDUPLICATION=true
-```
-
-Keep re-exporting synchronous cumulative exemplars.
-
-```console
-unset OTEL_GO_X_CUMULATIVE_EXEMPLAR_DEDUPLICATION
-```
-
 ## Compatibility and Stability
 
 Experimental features do not fall within the scope of the OpenTelemetry Go versioning and stability [policy](../../../VERSIONING.md).

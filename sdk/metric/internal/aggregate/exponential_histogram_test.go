@@ -1760,13 +1760,12 @@ func TestExponentialHistogramCumulativeExemplarPreservedAcrossCollections(t *tes
 	require.Len(t, eh.DataPoints[0].Exemplars, 1)
 	assert.Equal(t, int64(42), eh.DataPoints[0].Exemplars[0].Value)
 
-	// Second collection without new measurements: the exemplar should STILL be reported
-	// because cumulative series preserve their reservoir state across collections.
+	// The reservoir still holds the exemplar, but export omits exemplars recorded
+	// before the previous collection, matching precomputed cumulative aggregations.
 	collect(&dest)
 	eh = dest.(metricdata.ExponentialHistogram[int64])
 	require.Len(t, eh.DataPoints, 1)
-	require.Len(t, eh.DataPoints[0].Exemplars, 1)
-	assert.Equal(t, int64(42), eh.DataPoints[0].Exemplars[0].Value)
+	require.Empty(t, eh.DataPoints[0].Exemplars)
 }
 
 func TestExpoHistogramDataPointMerge(t *testing.T) {

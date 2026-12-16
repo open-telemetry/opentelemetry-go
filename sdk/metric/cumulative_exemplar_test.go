@@ -16,16 +16,8 @@ import (
 )
 
 func TestSynchronousCumulativeExemplarsNotReexported(t *testing.T) {
-	t.Run("Deduplicated", func(t *testing.T) {
-		t.Setenv("OTEL_GO_X_CUMULATIVE_EXEMPLAR_DEDUPLICATION", "true")
-		// Later collections omit exemplars recorded before the previous one.
-		testSynchronousCumulativeExemplars(t, nil, nil)
-	})
-	t.Run("DefaultReexports", func(t *testing.T) {
-		// Reservoirs keep stored exemplars, so each one is attached again
-		// until a new measurement overwrites its slot.
-		testSynchronousCumulativeExemplars(t, []float64{1}, []float64{2})
-	})
+	// Later collections omit exemplars recorded before the previous one.
+	testSynchronousCumulativeExemplars(t, nil, nil)
 }
 
 // testSynchronousCumulativeExemplars records one measurement, collects three
@@ -33,8 +25,8 @@ func TestSynchronousCumulativeExemplarsNotReexported(t *testing.T) {
 //
 // idleAfterFirst is the exemplar values expected on collections that record
 // nothing after the first measurement. idleAfterSecond is the same expectation
-// after the second measurement. Reservoir Collect keeps stored exemplars, so
-// the default is to report them again.
+// after the second measurement. Reservoir Collect keeps stored exemplars, and
+// synchronous cumulative export omits any recorded before the previous collection.
 func testSynchronousCumulativeExemplars(t *testing.T, idleAfterFirst, idleAfterSecond []float64) {
 	t.Helper()
 

@@ -431,8 +431,9 @@ type boundCumulativeSumValue[N int64 | float64] struct {
 }
 
 type boundCumulativeSum[N int64 | float64] struct {
-	monotonic bool
-	start     time.Time
+	monotonic   bool
+	start       time.Time
+	lastCollect time.Time
 
 	values boundLimitedSyncMap[boundCumulativeSumValue[N]]
 	newRes func(attribute.Set) FilteredExemplarReservoir[N]
@@ -443,9 +444,11 @@ func newBoundCumulativeSum[N int64 | float64](
 	limit int,
 	r func(attribute.Set) FilteredExemplarReservoir[N],
 ) *boundCumulativeSum[N] {
+	start := now()
 	return &boundCumulativeSum[N]{
-		monotonic: monotonic,
-		start:     now(),
+		monotonic:   monotonic,
+		start:       start,
+		lastCollect: start,
 		values: boundLimitedSyncMap[boundCumulativeSumValue[N]]{
 			limitedSyncMap: limitedSyncMap[*boundEntry[boundCumulativeSumValue[N]]]{aggLimit: limit},
 		},
@@ -524,11 +527,12 @@ func (s *boundCumulativeSum[N]) collect(
 			Time:       t,
 			Value:      e.val.n.load(),
 		}
-		collectExemplars(&newPt.Exemplars, e.val.res.Collect)
+		collectExemplarsAfter(&newPt.Exemplars, s.lastCollect, e.val.res.Collect)
 		dPts = append(dPts, newPt)
 		i++
 		return true
 	})
+	s.lastCollect = t
 
 	sData.DataPoints = dPts
 	*dest = sData

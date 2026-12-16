@@ -7,23 +7,15 @@ import (
 	"sync"
 	"time"
 
-	"go.opentelemetry.io/otel/sdk/internal/x"
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // synchronousCumulativeExemplarSince is the cutoff for exemplars exported by a
 // synchronous cumulative aggregation. Reservoir Collect keeps stored exemplars
-// and only resets sampling state, so the same exemplar is attached to every
-// later collection unless it is filtered here.
-//
-// A zero time exports every stored exemplar. That is the default. When
-// OTEL_GO_X_CUMULATIVE_EXEMPLAR_DEDUPLICATION is enabled, exemplars recorded
-// before lastCollect are omitted, matching precomputed cumulative aggregations.
+// and only resets sampling state, so exemplars recorded before lastCollect are
+// omitted. Precomputed cumulative aggregations already filter the same way.
 func synchronousCumulativeExemplarSince(lastCollect time.Time) time.Time {
-	if !x.CumulativeExemplarDeduplication.Enabled() {
-		return time.Time{}
-	}
 	return lastCollect
 }
 
