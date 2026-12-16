@@ -214,7 +214,7 @@ func (e Extrema[N]) MarshalText() ([]byte, error) {
 
 // MarshalJSON encodes a defined Extrema as a JSON number and an undefined
 // zero-value Extrema as JSON null.
-func (e *Extrema[N]) MarshalJSON() ([]byte, error) {
+func (e Extrema[N]) MarshalJSON() ([]byte, error) {
 	return e.MarshalText()
 }
 

@@ -185,6 +185,33 @@ func TestExtremaMarshalJSON(t *testing.T) {
 		assert.JSONEq(t, `{"min":-1.5,"max":null}`, string(b))
 	})
 
+	t.Run("value fields encode as JSON numbers and null", func(t *testing.T) {
+		type valueWrapperInt struct {
+			Min metricdata.Extrema[int64] `json:"min"`
+			Max metricdata.Extrema[int64] `json:"max"`
+		}
+		type valueWrapperFloat struct {
+			Min metricdata.Extrema[float64] `json:"min"`
+			Max metricdata.Extrema[float64] `json:"max"`
+		}
+
+		b, err := json.Marshal(valueWrapperInt{
+			Max: metricdata.NewExtrema[int64](50),
+		})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"min":null,"max":50}`, string(b))
+
+		b, err = json.Marshal(valueWrapperFloat{
+			Min: metricdata.NewExtrema[float64](-1.5),
+		})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"min":-1.5,"max":null}`, string(b))
+
+		b, err = json.Marshal(metricdata.NewExtrema[int64](7))
+		require.NoError(t, err)
+		assert.Equal(t, "7", string(b))
+	})
+
 	t.Run("pointer receiver direct MarshalJSON", func(t *testing.T) {
 		testCases := []struct {
 			name    string
