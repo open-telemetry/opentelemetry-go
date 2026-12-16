@@ -52,3 +52,23 @@ var PerSeriesStartTimestamps = newFeature(
 		return false, false
 	},
 )
+
+// CumulativeExemplarDeduplication is an experimental feature flag that
+// determines if synchronous cumulative aggregations export each exemplar only
+// in the collection that follows the measurement that recorded it.
+//
+// Reservoirs retain exemplars after collection. Without this feature, a
+// synchronous cumulative series attaches those same exemplars to every later
+// collection until a new measurement overwrites the reservoir slot.
+//
+// To enable this feature set the OTEL_GO_X_CUMULATIVE_EXEMPLAR_DEDUPLICATION
+// environment variable to the case-insensitive string value of "true".
+var CumulativeExemplarDeduplication = newFeature(
+	[]string{"CUMULATIVE_EXEMPLAR_DEDUPLICATION"},
+	func(v string) (bool, bool) {
+		if strings.EqualFold(v, "true") {
+			return true, true
+		}
+		return false, false
+	},
+)

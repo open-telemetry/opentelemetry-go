@@ -119,18 +119,21 @@ func newCumulativeSum[N int64 | float64](
 	limit int,
 	r func(attribute.Set) FilteredExemplarReservoir[N],
 ) *cumulativeSum[N] {
+	start := now()
 	return &cumulativeSum[N]{
-		monotonic: monotonic,
-		start:     now(),
-		values:    limitedSyncMap[*sumValue[N]]{aggLimit: limit},
-		newRes:    r,
+		monotonic:   monotonic,
+		start:       start,
+		lastCollect: start,
+		values:      limitedSyncMap[*sumValue[N]]{aggLimit: limit},
+		newRes:      r,
 	}
 }
 
 // cumulativeSum is the storage for sums which never reset.
 type cumulativeSum[N int64 | float64] struct {
-	monotonic bool
-	start     time.Time
+	monotonic   bool
+	start       time.Time
+	lastCollect time.Time
 
 	values limitedSyncMap[*sumValue[N]]
 	newRes func(attribute.Set) FilteredExemplarReservoir[N]
@@ -172,6 +175,7 @@ func (s *cumulativeSum[N]) collect(
 	dPts := reset(sData.DataPoints, 0, s.values.Len())
 
 	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
+	exemplarSince := synchronousCumulativeExemplarSince(s.lastCollect)
 
 	var i int
 	s.values.Range(func(_, value any) bool {
@@ -187,7 +191,7 @@ func (s *cumulativeSum[N]) collect(
 			Time:       t,
 			Value:      val.n.load(),
 		}
-		collectExemplars[N](&newPt.Exemplars, val.res.Collect)
+		collectExemplarsAfter[N](&newPt.Exemplars, exemplarSince, val.res.Collect)
 		dPts = append(dPts, newPt)
 		// TODO (#3006): This will use an unbounded amount of memory if there
 		// are unbounded number of attribute sets being aggregated. Attribute
@@ -196,6 +200,7 @@ func (s *cumulativeSum[N]) collect(
 		i++
 		return true
 	})
+	s.lastCollect = t
 
 	sData.DataPoints = dPts
 	*dest = sData

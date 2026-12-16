@@ -125,19 +125,22 @@ func (s *deltaLastValue[N]) copyAndClearDpts(
 
 // cumulativeLastValue summarizes a set of measurements as the last one made.
 type cumulativeLastValue[N int64 | float64] struct {
-	values limitedSyncMap[*lastValuePoint[N]]
-	newRes func(attribute.Set) FilteredExemplarReservoir[N]
-	start  time.Time
+	values      limitedSyncMap[*lastValuePoint[N]]
+	newRes      func(attribute.Set) FilteredExemplarReservoir[N]
+	start       time.Time
+	lastCollect time.Time
 }
 
 func newCumulativeLastValue[N int64 | float64](
 	limit int,
 	r func(attribute.Set) FilteredExemplarReservoir[N],
 ) *cumulativeLastValue[N] {
+	start := now()
 	return &cumulativeLastValue[N]{
-		values: limitedSyncMap[*lastValuePoint[N]]{aggLimit: limit},
-		newRes: r,
-		start:  now(),
+		values:      limitedSyncMap[*lastValuePoint[N]]{aggLimit: limit},
+		newRes:      r,
+		start:       start,
+		lastCollect: start,
 	}
 }
 
@@ -178,6 +181,7 @@ func (s *cumulativeLastValue[N]) collect(
 	dPts := reset(gData.DataPoints, 0, s.values.Len())
 
 	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
+	exemplarSince := synchronousCumulativeExemplarSince(s.lastCollect)
 
 	var i int
 	s.values.Range(func(_, value any) bool {
@@ -193,11 +197,12 @@ func (s *cumulativeLastValue[N]) collect(
 			Time:       t,
 			Value:      v.value.Load(),
 		}
-		collectExemplars[N](&newPt.Exemplars, v.res.Collect)
+		collectExemplarsAfter[N](&newPt.Exemplars, exemplarSince, v.res.Collect)
 		dPts = append(dPts, newPt)
 		i++
 		return true
 	})
+	s.lastCollect = t
 	gData.DataPoints = dPts
 	// TODO (#3006): This will use an unbounded amount of memory if there
 	// are unbounded number of attribute sets being aggregated. Attribute

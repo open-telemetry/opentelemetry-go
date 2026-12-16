@@ -717,26 +717,30 @@ func newCumulativeExpoHistogram[N int64 | float64](
 	// during merge while reserving doubleBufferedCumulativeExpoHistogram for high-performance
 	// concurrent aggregation at larger max sizes.
 	if maxSize <= 2 {
+		start := now()
 		h := &lockedCumulativeExpoHistogram[N]{
-			noSum:    noSum,
-			noMinMax: noMinMax,
-			maxSize:  int(maxSize),
-			maxScale: maxScale,
-			newRes:   r,
-			values:   limitedSyncMap[*expoHistogramDataPoint[N]]{aggLimit: limit},
-			start:    now(),
+			noSum:       noSum,
+			noMinMax:    noMinMax,
+			maxSize:     int(maxSize),
+			maxScale:    maxScale,
+			newRes:      r,
+			values:      limitedSyncMap[*expoHistogramDataPoint[N]]{aggLimit: limit},
+			start:       start,
+			lastCollect: start,
 		}
 		return h.measure, h.collect
 	}
 
+	start := now()
 	h := &doubleBufferedCumulativeExpoHistogram[N]{
-		noSum:    noSum,
-		noMinMax: noMinMax,
-		maxSize:  int(maxSize),
-		maxScale: maxScale,
-		newRes:   r,
-		values:   limitedSyncMap[*doubleBufferedCumulativePoint[N]]{aggLimit: limit},
-		start:    now(),
+		noSum:       noSum,
+		noMinMax:    noMinMax,
+		maxSize:     int(maxSize),
+		maxScale:    maxScale,
+		newRes:      r,
+		values:      limitedSyncMap[*doubleBufferedCumulativePoint[N]]{aggLimit: limit},
+		start:       start,
+		lastCollect: start,
 	}
 	return h.measure, h.collect
 }
@@ -766,7 +770,7 @@ func (cp *doubleBufferedCumulativePoint[N]) measure(ctx context.Context, value N
 
 func (cp *doubleBufferedCumulativePoint[N]) collect(
 	dp *metricdata.ExponentialHistogramDataPoint[N],
-	t, startTime time.Time,
+	t, startTime, exemplarSince time.Time,
 ) {
 	val := cp.cumulative
 	// swapHotAndWait makes sure all active writes to coldIdx are done before merge runs,
@@ -782,7 +786,7 @@ func (cp *doubleBufferedCumulativePoint[N]) collect(
 	val.uploadTo(dp, startTime, t)
 
 	if val.res != nil && !val.dropExemplars {
-		collectExemplars(&dp.Exemplars, val.res.Collect)
+		collectExemplarsAfter(&dp.Exemplars, exemplarSince, val.res.Collect)
 	} else {
 		dp.Exemplars = dp.Exemplars[:0]
 	}
@@ -796,9 +800,10 @@ type doubleBufferedCumulativeExpoHistogram[N int64 | float64] struct {
 	maxSize  int
 	maxScale int32
 
-	newRes func(attribute.Set) FilteredExemplarReservoir[N]
-	values limitedSyncMap[*doubleBufferedCumulativePoint[N]]
-	start  time.Time
+	newRes      func(attribute.Set) FilteredExemplarReservoir[N]
+	values      limitedSyncMap[*doubleBufferedCumulativePoint[N]]
+	start       time.Time
+	lastCollect time.Time
 }
 
 func (e *doubleBufferedCumulativeExpoHistogram[N]) measure(
@@ -839,6 +844,7 @@ func (e *doubleBufferedCumulativeExpoHistogram[N]) collect(
 	hDPts := reset(h.DataPoints, n, n)
 
 	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
+	exemplarSince := synchronousCumulativeExemplarSince(e.lastCollect)
 
 	var i int
 	e.values.Range(func(_, value any) bool {
@@ -854,10 +860,11 @@ func (e *doubleBufferedCumulativeExpoHistogram[N]) collect(
 			startTime = cp.cumulative.startTime
 		}
 
-		cp.collect(dp, t, startTime)
+		cp.collect(dp, t, startTime, exemplarSince)
 		i++
 		return true
 	})
+	e.lastCollect = t
 
 	// TODO (#3006): This will use an unbounded amount of memory if there
 	// are unbounded number of attribute sets being aggregated. Attribute
@@ -878,9 +885,10 @@ type lockedCumulativeExpoHistogram[N int64 | float64] struct {
 	maxSize  int
 	maxScale int32
 
-	newRes func(attribute.Set) FilteredExemplarReservoir[N]
-	values limitedSyncMap[*expoHistogramDataPoint[N]]
-	start  time.Time
+	newRes      func(attribute.Set) FilteredExemplarReservoir[N]
+	values      limitedSyncMap[*expoHistogramDataPoint[N]]
+	start       time.Time
+	lastCollect time.Time
 }
 
 func (e *lockedCumulativeExpoHistogram[N]) measure(
@@ -916,6 +924,7 @@ func (e *lockedCumulativeExpoHistogram[N]) collect(
 	hDPts := reset(h.DataPoints, n, n)
 
 	perSeriesStartTimeEnabled := x.PerSeriesStartTimestamps.Enabled()
+	exemplarSince := synchronousCumulativeExemplarSince(e.lastCollect)
 
 	var i int
 	e.values.Range(func(_, value any) bool {
@@ -934,7 +943,7 @@ func (e *lockedCumulativeExpoHistogram[N]) collect(
 		val.uploadTo(dp, startTime, t)
 
 		if val.res != nil && !val.dropExemplars {
-			collectExemplars(&dp.Exemplars, val.res.Collect)
+			collectExemplarsAfter(&dp.Exemplars, exemplarSince, val.res.Collect)
 		} else {
 			dp.Exemplars = dp.Exemplars[:0]
 		}
@@ -942,6 +951,7 @@ func (e *lockedCumulativeExpoHistogram[N]) collect(
 		i++
 		return true
 	})
+	e.lastCollect = t
 
 	// TODO (#3006): This will use an unbounded amount of memory if there
 	// are unbounded number of attribute sets being aggregated. Attribute
