@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -480,6 +481,85 @@ func TestBatchSpanProcessorPostShutdown(t *testing.T) {
 	assert.Equal(t, lenJustAfterShutdown, be.len(), "OnEnd and ForceFlush should have no effect after Shutdown")
 }
 
+func TestBatchSpanProcessorBlockingOnEndDrainsOnHealthyShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		queueSize int
+	}{
+		{name: "Queue0", queueSize: 0},
+		{name: "Queue1", queueSize: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				exporter := newControlledExporter()
+				bsp := NewBatchSpanProcessor(
+					exporter,
+					WithBlocking(),
+					WithBatchTimeout(time.Hour),
+					WithExportTimeout(0),
+					WithMaxQueueSize(tc.queueSize),
+					WithMaxExportBatchSize(1),
+				)
+				var wg sync.WaitGroup
+				defer func() {
+					exporter.releaseExports()
+					//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+					assert.NoError(t, bsp.Shutdown(context.Background()))
+					<-exporter.shutdownDone
+					wg.Wait()
+				}()
+
+				tr := basicTracerProvider(t).Tracer(t.Name())
+				const totalSpans = 6
+				wantNames := make([]string, totalSpans)
+				spans := make([]ReadOnlySpan, totalSpans)
+				for i := range totalSpans {
+					name := fmt.Sprintf("span-%d", i)
+					wantNames[i] = name
+					spans[i] = newReadOnlySpan(t, tr, name)
+				}
+
+				bsp.OnEnd(spans[0])
+				<-exporter.exportStarted
+				for i := 1; i <= tc.queueSize; i++ {
+					bsp.OnEnd(spans[i])
+				}
+
+				for i := 1 + tc.queueSize; i < totalSpans; i++ {
+					span := spans[i]
+					wg.Go(func() {
+						bsp.OnEnd(span)
+					})
+				}
+				// Wait until all excess OnEnd calls are durably blocked on the full queue.
+				synctest.Wait()
+
+				shutdownErr := make(chan error, 1)
+				wg.Go(func() {
+					shutdownErr <- bsp.Shutdown(t.Context())
+				})
+				// Wait until Shutdown has signaled stop and is waiting for the in-flight export.
+				synctest.Wait()
+
+				// New OnEnd calls after Shutdown starts should return immediately without blocking or being exported.
+				bsp.OnEnd(newReadOnlySpan(t, tr, "post-shutdown"))
+
+				exporter.releaseExports()
+				synctest.Wait()
+
+				select {
+				case err := <-shutdownErr:
+					assert.NoError(t, err)
+				default:
+					t.Fatal("Shutdown did not finish after exporter was released")
+				}
+				wg.Wait()
+				assert.ElementsMatch(t, wantNames, exporter.exportedSpans())
+			})
+		})
+	}
+}
+
 func TestBatchSpanProcessorBlockingOnEndUnblocksOnShutdown(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -504,226 +584,231 @@ func TestBatchSpanProcessorBlockingOnEndUnblocksOnShutdown(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			exporter := newControlledExporter()
-			bsp := NewBatchSpanProcessor(
-				exporter,
-				WithBlocking(),
-				WithBatchTimeout(time.Hour),
-				WithExportTimeout(0),
-				WithMaxQueueSize(1),
-				WithMaxExportBatchSize(1),
-			)
-			var onEndWG sync.WaitGroup
-			t.Cleanup(func() {
-				exporter.releaseExports()
-				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
-				assert.NoError(t, bsp.Shutdown(context.Background()))
-				exporter.waitForShutdown(t)
-				onEndWG.Wait()
+			synctest.Test(t, func(t *testing.T) {
+				exporter := newControlledExporter()
+				bsp := NewBatchSpanProcessor(
+					exporter,
+					WithBlocking(),
+					WithBatchTimeout(time.Hour),
+					WithExportTimeout(0),
+					WithMaxQueueSize(1),
+					WithMaxExportBatchSize(1),
+				)
+				var onEndWG sync.WaitGroup
+				defer func() {
+					exporter.releaseExports()
+					//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+					assert.NoError(t, bsp.Shutdown(context.Background()))
+					<-exporter.shutdownDone
+					onEndWG.Wait()
+				}()
+
+				tr := basicTracerProvider(t).Tracer(t.Name())
+				bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
+				<-exporter.exportStarted
+				bsp.OnEnd(newReadOnlySpan(t, tr, "queued"))
+
+				onEndDone := make(chan struct{})
+				onEndWG.Go(func() {
+					defer close(onEndDone)
+					bsp.OnEnd(newReadOnlySpan(t, tr, "blocked"))
+				})
+				synctest.Wait()
+
+				shutdownCtx, cancel := tc.shutdown(t)
+				defer cancel()
+				assert.ErrorIs(t, bsp.Shutdown(shutdownCtx), tc.wantErr)
+				synctest.Wait()
+
+				select {
+				case <-onEndDone:
+				default:
+					t.Fatal("OnEnd remained blocked after Shutdown")
+				}
 			})
-
-			tr := basicTracerProvider(t).Tracer(t.Name())
-			bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
-			exporter.waitForExport(t)
-			bsp.OnEnd(newReadOnlySpan(t, tr, "queued"))
-
-			entered := make(chan struct{})
-			blockedSpan := &signalingSpan{
-				ReadOnlySpan: newReadOnlySpan(t, tr, "blocked"),
-				entered:      entered,
-			}
-			onEndDone := make(chan struct{})
-			onEndWG.Go(func() {
-				defer close(onEndDone)
-				bsp.OnEnd(blockedSpan)
-			})
-			waitForSignal(t, entered, "OnEnd did not enter the blocking enqueue path")
-			// Give OnEnd a moment to advance past SpanContext() and park on the full queue.
-			time.Sleep(5 * time.Millisecond)
-
-			shutdownCtx, cancel := tc.shutdown(t)
-			defer cancel()
-			assert.ErrorIs(t, bsp.Shutdown(shutdownCtx), tc.wantErr)
-
-			select {
-			case <-onEndDone:
-			case <-time.After(3 * time.Second):
-				t.Fatal("OnEnd remained blocked after Shutdown")
-			}
 		})
 	}
 }
 
 func TestBatchSpanProcessorBlockingOnEndIgnoresUnsampledWhenQueueFull(t *testing.T) {
-	exporter := newControlledExporter()
-	bsp := NewBatchSpanProcessor(
-		exporter,
-		WithBlocking(),
-		WithBatchTimeout(time.Hour),
-		WithExportTimeout(0),
-		WithMaxQueueSize(1),
-		WithMaxExportBatchSize(1),
-	)
-	var onEndWG sync.WaitGroup
-	t.Cleanup(func() {
-		exporter.releaseExports()
-		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
-		assert.NoError(t, bsp.Shutdown(context.Background()))
-		exporter.waitForShutdown(t)
-		onEndWG.Wait()
-	})
+	synctest.Test(t, func(t *testing.T) {
+		exporter := newControlledExporter()
+		bsp := NewBatchSpanProcessor(
+			exporter,
+			WithBlocking(),
+			WithBatchTimeout(time.Hour),
+			WithExportTimeout(0),
+			WithMaxQueueSize(1),
+			WithMaxExportBatchSize(1),
+		)
+		var onEndWG sync.WaitGroup
+		defer func() {
+			exporter.releaseExports()
+			//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+			assert.NoError(t, bsp.Shutdown(context.Background()))
+			<-exporter.shutdownDone
+			onEndWG.Wait()
+		}()
 
-	tr := basicTracerProvider(t).Tracer(t.Name())
-	bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
-	exporter.waitForExport(t)
-	bsp.OnEnd(newReadOnlySpan(t, tr, "queued"))
+		tr := basicTracerProvider(t).Tracer(t.Name())
+		bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
+		<-exporter.exportStarted
+		bsp.OnEnd(newReadOnlySpan(t, tr, "queued"))
 
-	unsampledTP := NewTracerProvider(WithSampler(RecordingOnly()))
-	t.Cleanup(func() {
-		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
-		assert.NoError(t, unsampledTP.Shutdown(context.Background()))
-	})
-	unsampledSpan := newReadOnlySpan(t, unsampledTP.Tracer(t.Name()), "unsampled")
-	require.False(t, unsampledSpan.SpanContext().IsSampled())
+		unsampledTP := NewTracerProvider(WithSampler(RecordingOnly()))
+		defer func() {
+			//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+			assert.NoError(t, unsampledTP.Shutdown(context.Background()))
+		}()
+		unsampledSpan := newReadOnlySpan(t, unsampledTP.Tracer(t.Name()), "unsampled")
+		require.False(t, unsampledSpan.SpanContext().IsSampled())
 
-	done := make(chan struct{})
-	onEndWG.Go(func() {
-		defer close(done)
-		bsp.OnEnd(unsampledSpan)
+		done := make(chan struct{})
+		onEndWG.Go(func() {
+			defer close(done)
+			bsp.OnEnd(unsampledSpan)
+		})
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("OnEnd blocked for unsampled span when queue was full")
+		}
 	})
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("OnEnd blocked for unsampled span when queue was full")
-	}
 }
 
 func TestBatchSpanProcessorForceFlushUnblocksOnShutdownWhenQueueFull(t *testing.T) {
-	exporter := newControlledExporter()
-	bsp := NewBatchSpanProcessor(
-		exporter,
-		WithBatchTimeout(time.Hour),
-		WithExportTimeout(0),
-		WithMaxQueueSize(1),
-		WithMaxExportBatchSize(1),
-	)
-	var flushWG sync.WaitGroup
-	t.Cleanup(func() {
-		exporter.releaseExports()
-		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
-		assert.NoError(t, bsp.Shutdown(context.Background()))
-		exporter.waitForShutdown(t)
-		flushWG.Wait()
+	synctest.Test(t, func(t *testing.T) {
+		exporter := newControlledExporter()
+		bsp := NewBatchSpanProcessor(
+			exporter,
+			WithBatchTimeout(time.Hour),
+			WithExportTimeout(0),
+			WithMaxQueueSize(1),
+			WithMaxExportBatchSize(1),
+		)
+		var flushWG sync.WaitGroup
+		defer func() {
+			exporter.releaseExports()
+			//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+			assert.NoError(t, bsp.Shutdown(context.Background()))
+			<-exporter.shutdownDone
+			flushWG.Wait()
+		}()
+
+		tr := basicTracerProvider(t).Tracer(t.Name())
+		bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
+		<-exporter.exportStarted
+		bsp.OnEnd(newReadOnlySpan(t, tr, "queued"))
+
+		flushErr := make(chan error, 1)
+		flushWG.Go(func() {
+			flushErr <- bsp.ForceFlush(t.Context())
+		})
+		synctest.Wait()
+
+		shutdownCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		assert.ErrorIs(t, bsp.Shutdown(shutdownCtx), context.DeadlineExceeded)
+		synctest.Wait()
+
+		select {
+		case err := <-flushErr:
+			assert.NoError(t, err)
+		default:
+			t.Fatal("ForceFlush remained blocked after Shutdown")
+		}
 	})
-
-	tr := basicTracerProvider(t).Tracer(t.Name())
-	bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
-	exporter.waitForExport(t)
-	bsp.OnEnd(newReadOnlySpan(t, tr, "queued"))
-
-	flushCtx := newSignalingContext(t.Context())
-	flushErr := make(chan error, 1)
-	flushWG.Go(func() {
-		flushErr <- bsp.ForceFlush(flushCtx)
-	})
-	waitForSignal(t, flushCtx.doneCalled, "ForceFlush did not enter the enqueue wait")
-
-	shutdownCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancel()
-	assert.ErrorIs(t, bsp.Shutdown(shutdownCtx), context.DeadlineExceeded)
-
-	select {
-	case err := <-flushErr:
-		assert.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("ForceFlush remained blocked after Shutdown")
-	}
 }
 
 func TestBatchSpanProcessorForceFlushUnblocksOnShutdownWhileWaitingForFlush(t *testing.T) {
-	exporter := newControlledExporter()
-	bsp := NewBatchSpanProcessor(
-		exporter,
-		WithBatchTimeout(time.Hour),
-		WithExportTimeout(0),
-		WithMaxQueueSize(1),
-		WithMaxExportBatchSize(1),
-	).(*batchSpanProcessor)
-	var flushWG sync.WaitGroup
-	t.Cleanup(func() {
-		exporter.releaseExports()
-		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
-		assert.NoError(t, bsp.Shutdown(context.Background()))
-		exporter.waitForShutdown(t)
-		flushWG.Wait()
+	synctest.Test(t, func(t *testing.T) {
+		exporter := newControlledExporter()
+		bsp := NewBatchSpanProcessor(
+			exporter,
+			WithBatchTimeout(time.Hour),
+			WithExportTimeout(0),
+			WithMaxQueueSize(1),
+			WithMaxExportBatchSize(1),
+		)
+		var flushWG sync.WaitGroup
+		defer func() {
+			exporter.releaseExports()
+			//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+			assert.NoError(t, bsp.Shutdown(context.Background()))
+			<-exporter.shutdownDone
+			flushWG.Wait()
+		}()
+
+		tr := basicTracerProvider(t).Tracer(t.Name())
+		bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
+		<-exporter.exportStarted
+
+		flushErr := make(chan error, 1)
+		flushWG.Go(func() {
+			flushErr <- bsp.ForceFlush(t.Context())
+		})
+		// With an empty 1-slot queue, ForceFlush enqueues its flush marker and blocks waiting for flushCh.
+		synctest.Wait()
+
+		shutdownCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		assert.ErrorIs(t, bsp.Shutdown(shutdownCtx), context.DeadlineExceeded)
+		synctest.Wait()
+
+		select {
+		case err := <-flushErr:
+			assert.NoError(t, err)
+		default:
+			t.Fatal("ForceFlush remained blocked waiting for flush after Shutdown")
+		}
 	})
-
-	tr := basicTracerProvider(t).Tracer(t.Name())
-	bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
-	exporter.waitForExport(t)
-
-	flushErr := make(chan error, 1)
-	flushWG.Go(func() {
-		flushErr <- bsp.ForceFlush(t.Context())
-	})
-	require.Eventually(t, func() bool {
-		return len(bsp.queue) == 1
-	}, 3*time.Second, time.Millisecond, "ForceFlush did not enqueue flush marker")
-
-	shutdownCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancel()
-	assert.ErrorIs(t, bsp.Shutdown(shutdownCtx), context.DeadlineExceeded)
-
-	select {
-	case err := <-flushErr:
-		assert.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("ForceFlush remained blocked waiting for flush after Shutdown")
-	}
 }
 
 func TestBatchSpanProcessorForceFlushCancelsWhileWaitingForFlush(t *testing.T) {
-	exporter := newControlledExporter()
-	bsp := NewBatchSpanProcessor(
-		exporter,
-		WithBatchTimeout(time.Hour),
-		WithExportTimeout(0),
-		WithMaxQueueSize(1),
-		WithMaxExportBatchSize(1),
-	).(*batchSpanProcessor)
-	var flushWG sync.WaitGroup
-	t.Cleanup(func() {
-		exporter.releaseExports()
-		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
-		assert.NoError(t, bsp.Shutdown(context.Background()))
-		exporter.waitForShutdown(t)
-		flushWG.Wait()
+	synctest.Test(t, func(t *testing.T) {
+		exporter := newControlledExporter()
+		bsp := NewBatchSpanProcessor(
+			exporter,
+			WithBatchTimeout(time.Hour),
+			WithExportTimeout(0),
+			WithMaxQueueSize(1),
+			WithMaxExportBatchSize(1),
+		)
+		var flushWG sync.WaitGroup
+		defer func() {
+			exporter.releaseExports()
+			//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+			assert.NoError(t, bsp.Shutdown(context.Background()))
+			<-exporter.shutdownDone
+			flushWG.Wait()
+		}()
+
+		tr := basicTracerProvider(t).Tracer(t.Name())
+		bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
+		<-exporter.exportStarted
+
+		flushCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		flushErr := make(chan error, 1)
+		flushWG.Go(func() {
+			flushErr <- bsp.ForceFlush(flushCtx)
+		})
+		synctest.Wait()
+
+		cancel()
+		synctest.Wait()
+
+		select {
+		case err := <-flushErr:
+			assert.ErrorIs(t, err, context.Canceled)
+		default:
+			t.Fatal("ForceFlush remained blocked waiting for flush after context cancellation")
+		}
+		assert.Zero(t, exporter.canceledExport.Load(), "canceled ForceFlush triggered an export")
+		assert.Equal(t, int32(1), exporter.exportCalls.Load())
 	})
-
-	tr := basicTracerProvider(t).Tracer(t.Name())
-	bsp.OnEnd(newReadOnlySpan(t, tr, "exporting"))
-	exporter.waitForExport(t)
-
-	flushCtx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	flushErr := make(chan error, 1)
-	flushWG.Go(func() {
-		flushErr <- bsp.ForceFlush(flushCtx)
-	})
-	require.Eventually(t, func() bool {
-		return len(bsp.queue) == 1
-	}, 3*time.Second, time.Millisecond, "ForceFlush did not enqueue flush marker")
-
-	cancel()
-
-	select {
-	case err := <-flushErr:
-		assert.ErrorIs(t, err, context.Canceled)
-	case <-time.After(3 * time.Second):
-		t.Fatal("ForceFlush remained blocked waiting for flush after context cancellation")
-	}
-	assert.Zero(t, exporter.canceledExport.Load(), "canceled ForceFlush triggered an export")
-	assert.Equal(t, int32(1), exporter.exportCalls.Load())
 }
 
 func TestBatchSpanProcessorForceFlushEnqueueTimeoutDoesNotDropBufferedSpans(t *testing.T) {
@@ -740,57 +825,60 @@ func TestBatchSpanProcessorForceFlushEnqueueTimeoutDoesNotDropBufferedSpans(t *t
 	otel.SetMeterProvider(meterProvider)
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
-	exporter := newControlledExporter()
-	bsp := NewBatchSpanProcessor(
-		exporter,
-		WithBlocking(),
-		WithBatchTimeout(time.Hour),
-		WithExportTimeout(0),
-		WithMaxQueueSize(1),
-		WithMaxExportBatchSize(2),
-	)
-	t.Cleanup(func() {
+	synctest.Test(t, func(t *testing.T) {
+		exporter := newControlledExporter()
+		bsp := NewBatchSpanProcessor(
+			exporter,
+			WithBlocking(),
+			WithBatchTimeout(time.Hour),
+			WithExportTimeout(0),
+			WithMaxQueueSize(1),
+			WithMaxExportBatchSize(2),
+		)
+		defer func() {
+			exporter.releaseExports()
+			//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+			assert.NoError(t, bsp.Shutdown(context.Background()))
+			<-exporter.shutdownDone
+		}()
+
+		tr := basicTracerProvider(t).Tracer(t.Name())
+		bsp.OnEnd(newReadOnlySpan(t, tr, "exporting-1"))
+		bsp.OnEnd(newReadOnlySpan(t, tr, "exporting-2"))
+		<-exporter.exportStarted
+		bsp.OnEnd(newReadOnlySpan(t, tr, "queued"))
+
+		for range 16 {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+			assert.ErrorIs(t, bsp.ForceFlush(ctx), context.DeadlineExceeded)
+			cancel()
+		}
+		assert.Zero(t, exporter.canceledExport.Load(), "canceled ForceFlush triggered an export")
+		assert.Equal(t, int32(1), exporter.exportCalls.Load())
+		assertObsScopeMetrics(t, reader, expectMetrics{
+			queueCapacity:    1,
+			queueSize:        1,
+			successProcessed: 2,
+		})
+
+		// Release the first batch so "queued" is moved into the partial batch (size 1 < 2).
+		// No canceled ForceFlush goroutine should export or clear this buffered span.
 		exporter.releaseExports()
-		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
-		assert.NoError(t, bsp.Shutdown(context.Background()))
-		exporter.waitForShutdown(t)
+		synctest.Wait()
+		assert.ElementsMatch(t, []string{"exporting-1", "exporting-2"}, exporter.exportedSpans())
+		require.NoError(t, bsp.ForceFlush(t.Context()))
+		assert.ElementsMatch(t, []string{"exporting-1", "exporting-2", "queued"}, exporter.exportedSpans())
+		assert.Zero(t, exporter.canceledExport.Load(), "canceled ForceFlush triggered an export")
+		assert.Equal(t, int32(2), exporter.exportCalls.Load())
+		assertObsScopeMetrics(t, reader, expectMetrics{
+			queueCapacity:    1,
+			queueSize:        0,
+			successProcessed: 3,
+		})
+		require.NoError(t, bsp.Shutdown(t.Context()))
+		<-exporter.shutdownDone
+		assert.Zero(t, exporter.canceledExport.Load(), "canceled ForceFlush triggered an export")
 	})
-
-	tr := basicTracerProvider(t).Tracer(t.Name())
-	bsp.OnEnd(newReadOnlySpan(t, tr, "exporting-1"))
-	bsp.OnEnd(newReadOnlySpan(t, tr, "exporting-2"))
-	exporter.waitForExport(t)
-	bsp.OnEnd(newReadOnlySpan(t, tr, "queued"))
-
-	for range 16 {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
-		assert.ErrorIs(t, bsp.ForceFlush(ctx), context.DeadlineExceeded)
-		cancel()
-	}
-	assert.Zero(t, exporter.canceledExport.Load(), "canceled ForceFlush triggered an export")
-	assert.Equal(t, int32(1), exporter.exportCalls.Load())
-	assertObsScopeMetrics(t, reader, expectMetrics{
-		queueCapacity:    1,
-		queueSize:        1,
-		successProcessed: 2,
-	})
-
-	// Release the first batch so "queued" is moved into the partial batch (size 1 < 2).
-	// No canceled ForceFlush goroutine should export or clear this buffered span.
-	exporter.releaseExports()
-	assert.ElementsMatch(t, []string{"exporting-1", "exporting-2"}, exporter.waitForExportedSpans(t, 2))
-	require.NoError(t, bsp.ForceFlush(t.Context()))
-	assert.ElementsMatch(t, []string{"exporting-1", "exporting-2", "queued"}, exporter.exportedSpans())
-	assert.Zero(t, exporter.canceledExport.Load(), "canceled ForceFlush triggered an export")
-	assert.Equal(t, int32(2), exporter.exportCalls.Load())
-	assertObsScopeMetrics(t, reader, expectMetrics{
-		queueCapacity:    1,
-		queueSize:        0,
-		successProcessed: 3,
-	})
-	require.NoError(t, bsp.Shutdown(t.Context()))
-	exporter.waitForShutdown(t)
-	assert.Zero(t, exporter.canceledExport.Load(), "canceled ForceFlush triggered an export")
 }
 
 func TestBatchSpanProcessorEnqueueAfterShutdown(t *testing.T) {
@@ -799,18 +887,18 @@ func TestBatchSpanProcessorEnqueueAfterShutdown(t *testing.T) {
 
 	enqueue := []struct {
 		name string
-		fn   func(*batchSpanProcessor) (bool, error)
+		fn   func(*testing.T, *batchSpanProcessor) (bool, error)
 	}{
 		{
 			name: "Blocking",
-			fn: func(bsp *batchSpanProcessor) (bool, error) {
+			fn: func(_ *testing.T, bsp *batchSpanProcessor) (bool, error) {
 				bsp.enqueueBlocking(span)
 				return false, nil
 			},
 		},
 		{
 			name: "ForceFlush",
-			fn: func(bsp *batchSpanProcessor) (bool, error) {
+			fn: func(t *testing.T, bsp *batchSpanProcessor) (bool, error) {
 				return bsp.enqueueForceFlush(t.Context(), make(chan struct{}))
 			},
 		},
@@ -819,27 +907,30 @@ func TestBatchSpanProcessorEnqueueAfterShutdown(t *testing.T) {
 	t.Run("UnbufferedQueue", func(t *testing.T) {
 		for _, tc := range enqueue {
 			t.Run(tc.name, func(t *testing.T) {
-				bsp := NewBatchSpanProcessor(
-					&testBatchExporter{},
-					WithBlocking(),
-					WithBatchTimeout(time.Hour),
-					WithMaxQueueSize(0),
-					WithMaxExportBatchSize(1),
-				).(*batchSpanProcessor)
-				require.NoError(t, bsp.Shutdown(t.Context()))
+				synctest.Test(t, func(t *testing.T) {
+					bsp := NewBatchSpanProcessor(
+						&testBatchExporter{},
+						WithBlocking(),
+						WithBatchTimeout(time.Hour),
+						WithMaxQueueSize(0),
+						WithMaxExportBatchSize(1),
+					).(*batchSpanProcessor)
+					require.NoError(t, bsp.Shutdown(t.Context()))
 
-				result := make(chan error, 1)
-				go func() {
-					_, err := tc.fn(bsp)
-					result <- err
-				}()
+					result := make(chan error, 1)
+					go func() {
+						_, err := tc.fn(t, bsp)
+						result <- err
+					}()
+					synctest.Wait()
 
-				select {
-				case err := <-result:
-					assert.NoError(t, err)
-				case <-time.After(3 * time.Second):
-					t.Fatal("enqueue deadlocked after Shutdown")
-				}
+					select {
+					case err := <-result:
+						assert.NoError(t, err)
+					default:
+						t.Fatal("enqueue deadlocked after Shutdown")
+					}
+				})
 			})
 		}
 	})
@@ -857,7 +948,7 @@ func TestBatchSpanProcessorEnqueueAfterShutdown(t *testing.T) {
 				require.NoError(t, bsp.Shutdown(t.Context()))
 
 				for range 100 {
-					enqueued, err := tc.fn(bsp)
+					enqueued, err := tc.fn(t, bsp)
 					assert.NoError(t, err)
 					assert.False(t, enqueued)
 					assert.Empty(t, bsp.queue, "enqueue accepted data after Shutdown")
@@ -867,6 +958,9 @@ func TestBatchSpanProcessorEnqueueAfterShutdown(t *testing.T) {
 	})
 }
 
+// TestBatchSpanProcessorForceFlushWaitsForExportDuringShutdown does not use
+// testing/synctest because drainQueue blocks on batchMutex while ForceFlush
+// holds it across ExportSpans, and sync.Mutex.Lock is not durably blocking.
 func TestBatchSpanProcessorForceFlushWaitsForExportDuringShutdown(t *testing.T) {
 	exporter := newControlledExporter()
 	bsp := NewBatchSpanProcessor(
@@ -881,7 +975,11 @@ func TestBatchSpanProcessorForceFlushWaitsForExportDuringShutdown(t *testing.T) 
 		exporter.releaseExports()
 		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
 		assert.NoError(t, bsp.Shutdown(context.Background()))
-		exporter.waitForShutdown(t)
+		select {
+		case <-exporter.shutdownDone:
+		case <-time.After(3 * time.Second):
+			t.Error("timed out waiting for exporter shutdown")
+		}
 		work.Wait()
 	})
 
@@ -892,14 +990,22 @@ func TestBatchSpanProcessorForceFlushWaitsForExportDuringShutdown(t *testing.T) 
 	work.Go(func() {
 		flushErr <- bsp.ForceFlush(t.Context())
 	})
-	exporter.waitForExport(t)
+	select {
+	case <-exporter.exportStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for export to start")
+	}
 
 	shutdownErr := make(chan error, 1)
 	shutdownCtx := newSignalingContext(t.Context())
 	work.Go(func() {
 		shutdownErr <- bsp.Shutdown(shutdownCtx)
 	})
-	waitForSignal(t, shutdownCtx.doneCalled, "Shutdown did not start")
+	select {
+	case <-shutdownCtx.doneCalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Shutdown did not start")
+	}
 
 	select {
 	case err := <-flushErr:
@@ -920,7 +1026,11 @@ func TestBatchSpanProcessorForceFlushWaitsForExportDuringShutdown(t *testing.T) 
 	case <-time.After(3 * time.Second):
 		t.Fatal("Shutdown remained blocked after export completed")
 	}
-	exporter.waitForShutdown(t)
+	select {
+	case <-exporter.shutdownDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for exporter shutdown")
+	}
 }
 
 func TestBatchSpanProcessorForceFlushSucceeds(t *testing.T) {
@@ -1207,7 +1317,7 @@ func TestBatchSpanProcessorShutdownConcurrentSafe(t *testing.T) {
 			for range shutdownWorkers {
 				wg.Go(func() {
 					<-start
-					time.Sleep(100 * time.Microsecond)
+					runtime.Gosched()
 					if err := bsp.Shutdown(t.Context()); err != nil {
 						errCh <- err
 					}
@@ -1612,54 +1722,10 @@ func (e *controlledExporter) releaseExports() {
 	e.releaseOnce.Do(func() { close(e.release) })
 }
 
-func (e *controlledExporter) waitForExport(t *testing.T) {
-	t.Helper()
-	select {
-	case <-e.exportStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for export to start")
-	}
-}
-
-func (e *controlledExporter) waitForShutdown(t *testing.T) {
-	t.Helper()
-	select {
-	case <-e.shutdownDone:
-	case <-time.After(3 * time.Second):
-		t.Error("timed out waiting for exporter shutdown")
-	}
-}
-
 func (e *controlledExporter) exportedSpans() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return append([]string(nil), e.exported...)
-}
-
-func (e *controlledExporter) waitForExportedSpans(t *testing.T, want int) []string {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		spans := e.exportedSpans()
-		if len(spans) >= want {
-			return spans
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d exported spans, got %d", want, len(spans))
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-type signalingSpan struct {
-	ReadOnlySpan
-	entered chan struct{}
-	once    sync.Once
-}
-
-func (s *signalingSpan) SpanContext() trace.SpanContext {
-	s.once.Do(func() { close(s.entered) })
-	return s.ReadOnlySpan.SpanContext()
 }
 
 type signalingContext struct {
@@ -1678,15 +1744,6 @@ func newSignalingContext(parent context.Context) *signalingContext {
 func (c *signalingContext) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.doneCalled) })
 	return c.Context.Done()
-}
-
-func waitForSignal(t *testing.T, ch <-chan struct{}, failure string) {
-	t.Helper()
-	select {
-	case <-ch:
-	case <-time.After(3 * time.Second):
-		t.Fatal(failure)
-	}
 }
 
 func newReadOnlySpan(t *testing.T, tr trace.Tracer, name string) ReadOnlySpan {
