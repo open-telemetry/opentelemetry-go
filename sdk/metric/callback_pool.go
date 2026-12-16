@@ -47,10 +47,17 @@ func newCallbackPool(workers int) *callbackPool {
 // Each send on p.jobs pairs atomically with one worker receive, and runOne
 // claims an index via the batch's atomic cursor, so one iteration executes
 // exactly one callback. If the pool is stopped mid-dispatch, remaining
-// iterations run inline on the caller through the same runOne path.
+// iterations run inline on the caller through the same runOne path, as in
+// sequential mode.
 func (p *callbackPool) runBatch(ctx context.Context, cbs *list.List) error {
 	b := p.batches.Get().(*callbackBatch)
-	defer p.batches.Put(b)
+	defer func() {
+		// An inline callback's runtime.Goexit skips wait while workers may
+		// still hold b; leave such a batch to the GC.
+		if b.drained() {
+			p.batches.Put(b)
+		}
+	}()
 
 	p.ensureStarted()
 
@@ -65,9 +72,7 @@ func (p *callbackPool) runBatch(ctx context.Context, cbs *list.List) error {
 		case p.jobs <- b:
 			// A worker received b and will call b.runOne().
 		case <-p.done:
-			// Pool stopped; run on a helper so a callback's runtime.Goexit
-			// unwinds only the helper, letting the dispatcher reach wait.
-			go b.runOne()
+			b.runOne()
 		}
 	}
 	return b.wait()
@@ -169,6 +174,13 @@ func (b *callbackBatch) runOne() {
 		b.err = errors.Join(b.err, e)
 		b.mu.Unlock()
 	}
+}
+
+// drained reports whether b holds no callbacks. runBatch fills b.cbs and only
+// wait empties it, after every callback has returned, so a drained batch is
+// safe to reuse.
+func (b *callbackBatch) drained() bool {
+	return len(b.cbs) == 0
 }
 
 // wait blocks until every submitted callback has returned, resets the batch,
