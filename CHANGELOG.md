@@ -25,7 +25,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Changed
 
-- Reduce allocations in `Parse` and `Baggage.String` in `go.opentelemetry.io/otel/baggage`.
+- Reduce allocations in `Parse` and `Baggage.String` in `go.opentelemetry.io/otel/baggage`. (#9863)
 
 ### Fixed
 
