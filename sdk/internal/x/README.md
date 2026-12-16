@@ -11,7 +11,6 @@ See the [Compatibility and Stability](#compatibility-and-stability) section for 
 - [Resource](#resource)
 - [Observability](#observability)
 - [Per-Series Start Timestamps](#per-series-start-timestamps)
-- [Cumulative Exemplar Deduplication](#cumulative-exemplar-deduplication)
 
 ### Resource
 
