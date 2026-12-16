@@ -160,7 +160,7 @@ func TestNoopCallbackUnregisterConcurrency(t *testing.T) {
 
 // Observing from callbacks must be safe while other goroutines register and
 // unregister callbacks, create observables, and collect.
-func TestObserveConcurrentWithRegisterUnregisterCollect(t *testing.T) {
+func TestObserveConcurrentSafeWithRegisterUnregisterCollect(t *testing.T) {
 	reader := NewManualReader()
 	provider := NewMeterProvider(WithReader(reader))
 	meter := provider.Meter("observe-concurrency")
