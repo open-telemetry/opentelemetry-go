@@ -173,6 +173,18 @@ func TestObserveConcurrentWithRegisterUnregisterCollect(t *testing.T) {
 	const goroutines = 4
 	const iterations = 50
 
+	// Keep one observing callback registered for the whole test so every
+	// collection exercises the observe lookup paths, regardless of how the
+	// workers' own short-lived registrations interleave.
+	observe := func(_ context.Context, o metric.Observer) error {
+		o.ObserveInt64(ictr, 1)
+		o.ObserveFloat64(fctr, 1)
+		return nil
+	}
+	stable, err := meter.RegisterCallback(observe, ictr, fctr)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, stable.Unregister()) })
+
 	var wg sync.WaitGroup
 	for range goroutines {
 		wg.Go(func() {
