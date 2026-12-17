@@ -186,21 +186,31 @@ gh release download "$tag" --repo "$repo" \
 ```
 
 Run the following checks with [Cosign] installed.
-A tag push uses the signer ref `refs/tags/<tag>`, and a manual dispatch uses `refs/heads/main`.
-If the trigger is unknown, try both exact refs. All three bundles must verify against the same identity.
+The commands verify the checksum manifest using the exact signer identity for a tag push or a manual dispatch from `main`.
+They use the identity that verified the manifest to verify both archives.
 Then check the tag and commit recorded in the signed manifest and verify the archive checksums.
 
 ```sh
 (
   set -e
-  workflow_ref="refs/tags/$tag"
-  # For a manual dispatch, use workflow_ref=refs/heads/main.
-  identity="https://github.com/$repo/.github/workflows/prerelease.yml@$workflow_ref"
-  for file in "${archive}.tar.gz" "${archive}.zip" SHA256SUMS; do
-    cosign verify-blob --bundle "${file}.bundle.json" \
+  workflow="https://github.com/$repo/.github/workflows/prerelease.yml"
+
+  verify_bundle() {
+    cosign verify-blob --bundle "$1.bundle.json" \
       --certificate-identity "$identity" \
-      --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
-  done
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com "$1"
+  }
+
+  identity="$workflow@refs/tags/$tag"
+  if manifest_verification=$(verify_bundle SHA256SUMS 2>&1); then
+    printf '%s\n' "$manifest_verification"
+  else
+    identity="$workflow@refs/heads/main"
+    verify_bundle SHA256SUMS
+  fi
+  verify_bundle "${archive}.tar.gz"
+  verify_bundle "${archive}.zip"
+
   commit=$(gh api "repos/$repo/commits/refs/tags/$tag" --jq '.sha')
   grep -Fx "# tag: $tag" SHA256SUMS
   grep -Fx "# commit: $commit" SHA256SUMS
