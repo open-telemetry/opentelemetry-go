@@ -3,6 +3,21 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+# Derive a GitHub release draft title from changes to versions.yaml in the
+# tagged commit and take the release notes from the PR merged at that commit.
+#
+# Run this from the repository root.
+#   bash .github/scripts/prerelease-metadata.sh <tag> <commit> <base-branch> <notes-file>
+#
+# Use the tag name without refs/tags/ and resolve annotated tags to their
+# commit SHA. Both that commit and its first parent must be available locally.
+# Set GITHUB_REPOSITORY to owner/repo and GITHUB_WORKFLOW_SHA to the commit
+# whose RELEASING.md should be linked in the notes.
+# This requires Git, jq, yq v4, and an authenticated GitHub CLI that supports
+# gh api --slurp and can read pull requests.
+#
+# The script prints the title to stdout and writes Markdown to <notes-file>.
+
 set -euo pipefail
 
 fail() {
