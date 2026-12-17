@@ -1,9 +1,7 @@
 # chlog requirements
 
 This document specifies `chlog`, a repository-local tool for managing changelog
-fragments and preparing the combined project changelog. It records the agreed v1
-requirements; adding this document does not implement the tool or change the
-current contributor and release workflows.
+fragments and preparing the combined project changelog.
 
 Each requirement has a stable ID, a title, a rationale, and acceptance criteria.
 Constraints identify relevant boundaries. Requirement IDs remain stable when
