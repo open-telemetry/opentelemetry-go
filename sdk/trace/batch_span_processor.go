@@ -114,9 +114,9 @@ func NewBatchSpanProcessor(exporter SpanExporter, options ...BatchSpanProcessorO
 	for _, opt := range options {
 		opt(&o)
 	}
-	// A negative capacity makes the channel and slice allocations below panic
-	// and a batch timeout that is not positive makes the processor export in a
-	// busy loop. Use the environment or default value instead.
+	// Negative sizes would make the queue and batch allocations below panic,
+	// and a batch timeout that is not positive would make the processor export
+	// in a busy loop. Use the environment or default value instead.
 	if o.MaxQueueSize < 0 {
 		o.MaxQueueSize = maxQueueSize
 	}
@@ -264,7 +264,13 @@ func (bsp *batchSpanProcessor) ForceFlush(ctx context.Context) error {
 // maximum queue size allowed for a BatchSpanProcessor.
 //
 // If size is negative, the value of the OTEL_BSP_MAX_QUEUE_SIZE environment
-// variable or the default is used instead.
+// variable is used, or the default if that is not set or invalid.
+//
+// If size is 0, spans are not buffered: each ended span is handed directly to
+// the BatchSpanProcessor's worker. With [WithBlocking], ending a span waits
+// until the worker receives it. Without it, a span ended while the worker is
+// not ready to receive (for example, while it is exporting) is dropped, and
+// ForceFlush does not recover it.
 func WithMaxQueueSize(size int) BatchSpanProcessorOption {
 	return func(o *BatchSpanProcessorOptions) {
 		o.MaxQueueSize = size
@@ -275,7 +281,8 @@ func WithMaxQueueSize(size int) BatchSpanProcessorOption {
 // the maximum export batch size allowed for a BatchSpanProcessor.
 //
 // If size is negative, the value of the OTEL_BSP_MAX_EXPORT_BATCH_SIZE
-// environment variable or the default is used instead.
+// environment variable is used, or the default if that is not set or
+// invalid.
 func WithMaxExportBatchSize(size int) BatchSpanProcessorOption {
 	return func(o *BatchSpanProcessorOptions) {
 		o.MaxExportBatchSize = size
