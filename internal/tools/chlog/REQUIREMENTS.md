@@ -11,9 +11,6 @@ the document is reorganized.
 
 ## Repository context
 
-The requirements are based on upstream revision
-[`c7e02f2148976d311b679d2076b49b1d1fa92260`](https://github.com/open-telemetry/opentelemetry-go/tree/c7e02f2148976d311b679d2076b49b1d1fa92260/internal/tools).
-
 - The [contribution guide](../../../CONTRIBUTING.md) currently asks contributors
   to edit the root [changelog](../../../CHANGELOG.md) and add the PR number.
 - The [release guide](../../../RELEASING.md) selects module sets and updates
@@ -25,11 +22,6 @@ The requirements are based on upstream revision
 - `internal/tools` is a separate Go module with existing local commands.
   `make test-tools` tests that module; the ordinary `make precommit` tests exclude
   it.
-
-[Issue #8414](https://github.com/open-telemetry/opentelemetry-go/issues/8414)
-provides related context for fragment-based changelogs and module-aware releases.
-This v1 adopts structured fragments and module-set selection while keeping the
-output limited to the combined root changelog.
 
 ## Requirements
 
