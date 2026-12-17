@@ -130,13 +130,7 @@ func (s *atomicMinMax[N]) init(val N) bool {
 	return false
 }
 
-// Update records val as a candidate minimum and maximum. NaN is ignored: it is
-// unordered, so storing it would make min and max depend on whether it was the
-// first value recorded.
 func (s *atomicMinMax[N]) Update(val N) {
-	if math.IsNaN(float64(val)) {
-		return
-	}
 	if !s.set.Load() && s.init(val) {
 		return
 	}

@@ -261,34 +261,6 @@ func testAtomicMinMaxConcurrentSafe[N int64 | float64](t *testing.T) {
 	assert.Equal(t, N(8), minMax.maximum.Load())
 }
 
-func TestAtomicMinMaxIgnoresNaN(t *testing.T) {
-	nan := math.NaN()
-	for _, tc := range []struct {
-		name   string
-		values []float64
-	}{
-		{"First", []float64{nan, 1, 5}},
-		{"Middle", []float64{1, nan, 5}},
-		{"Last", []float64{1, 5, nan}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var minMax atomicMinMax[float64]
-			for _, v := range tc.values {
-				minMax.Update(v)
-			}
-			assert.True(t, minMax.set.Load())
-			assert.Equal(t, 1.0, minMax.minimum.Load())
-			assert.Equal(t, 5.0, minMax.maximum.Load())
-		})
-	}
-
-	t.Run("Only", func(t *testing.T) {
-		var minMax atomicMinMax[float64]
-		minMax.Update(nan)
-		assert.False(t, minMax.set.Load())
-	})
-}
-
 func BenchmarkAtomicMinMax(b *testing.B) {
 	b.Run("Int64", benchmarkAtomicMinMax[int64])
 	b.Run("Float64", benchmarkAtomicMinMax[float64])

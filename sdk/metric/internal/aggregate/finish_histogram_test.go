@@ -334,16 +334,13 @@ func TestFinishHistogramFloatSpecialValues(t *testing.T) {
 			require.Len(t, want, 1)
 			assert.Equal(t, want[0].BucketCounts, got[0].BucketCounts)
 			assert.Equal(t, want[0].Count, got[0].Count)
-			assert.True(t, math.IsNaN(got[0].Sum))
+			assert.Equal(t, uint64(5), got[0].Count)
+			assert.Equal(t, 14.5, got[0].Sum)
 			for _, pair := range [][2]metricdata.Extrema[float64]{{want[0].Min, got[0].Min}, {want[0].Max, got[0].Max}} {
 				wantValue, wantDefined := pair[0].Value()
 				gotValue, gotDefined := pair[1].Value()
 				assert.Equal(t, wantDefined, gotDefined)
-				if math.IsNaN(wantValue) {
-					assert.True(t, math.IsNaN(gotValue))
-				} else {
-					assert.Equal(t, wantValue, gotValue)
-				}
+				assert.Equal(t, wantValue, gotValue)
 			}
 		})
 	}

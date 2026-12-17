@@ -16,6 +16,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/internal/x"
+	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 )
@@ -610,49 +611,42 @@ func TestHistogramMinMaxUnset(t *testing.T) {
 	assert.False(t, defined, "Max should be invalid when not set")
 }
 
-func TestHistogramMinMaxIgnoresNaN(t *testing.T) {
+func TestHistogramIgnoresNonFinite(t *testing.T) {
+	nonFinite := []float64{math.NaN(), math.Inf(1), math.Inf(-1)}
+
 	for _, temporality := range []metricdata.Temporality{
 		metricdata.DeltaTemporality,
 		metricdata.CumulativeTemporality,
 	} {
 		t.Run(temporality.String(), func(t *testing.T) {
-			meas, comp := Builder[float64]{
+			b := Builder[float64]{
 				Temporality: temporality,
-			}.ExplicitBucketHistogram(bounds, false, false)
-
-			collect := func() metricdata.HistogramDataPoint[float64] {
-				t.Helper()
-				var dest metricdata.Aggregation
-				require.Equal(t, 1, comp(&dest))
-				return dest.(metricdata.Histogram[float64]).DataPoints[0]
+				ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[float64] {
+					return NewFilteredExemplarReservoir[float64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(10),
+					)
+				},
 			}
+			meas, comp := b.ExplicitBucketHistogram(bounds, false, false)
 
-			// An all-NaN interval has observations but no extrema.
-			meas(t.Context(), math.NaN(), alice)
-			onlyNaN := collect()
-			assert.Equal(t, uint64(1), onlyNaN.Count)
-			assert.Zero(t, onlyNaN.Min)
-			assert.Zero(t, onlyNaN.Max)
-
-			// NaN recorded first must not become the minimum or maximum.
-			for _, v := range []float64{math.NaN(), 3, 2} {
+			var dest metricdata.Aggregation
+			for _, v := range nonFinite {
 				meas(t.Context(), v, alice)
 			}
-			dp := collect()
+			assert.Zero(t, comp(&dest), "only non-finite values should not create a data point")
+
+			for _, v := range append(nonFinite, 3, 2) {
+				meas(t.Context(), v, alice)
+			}
+			require.Equal(t, 1, comp(&dest))
+			dp := dest.(metricdata.Histogram[float64]).DataPoints[0]
+			assert.Equal(t, uint64(2), dp.Count)
+			assert.Equal(t, 5.0, dp.Sum)
 			assert.Equal(t, metricdata.NewExtrema(2.0), dp.Min)
 			assert.Equal(t, metricdata.NewExtrema(3.0), dp.Max)
-
-			// Start the next delta interval with NaN, or add it to existing
-			// cumulative extrema.
-			meas(t.Context(), math.NaN(), alice)
-			meas(t.Context(), 4, alice)
-			dp = collect()
-			wantMin := 2.0
-			if temporality == metricdata.DeltaTemporality {
-				wantMin = 4
-			}
-			assert.Equal(t, metricdata.NewExtrema(wantMin), dp.Min)
-			assert.Equal(t, metricdata.NewExtrema(4.0), dp.Max)
+			assert.Equal(t, []uint64{0, 2, 0}, dp.BucketCounts)
+			assert.Len(t, dp.Exemplars, 2)
 		})
 	}
 }
