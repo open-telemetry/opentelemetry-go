@@ -137,15 +137,15 @@ It is critical you make sure the version you push upstream is correct.
     It should only be necessary to provide an explicit `COMMIT` value if the
     current `HEAD` of your working directory is not the correct commit.
 
-2. Push the submodule tags to the upstream remote (`github.com/open-telemetry/opentelemetry-go.git`).
-    For a stable release, push the root tag separately after the submodule tags.
+2. Push the release tags to the upstream remote (`github.com/open-telemetry/opentelemetry-go.git`).
+    For a stable release, push the root tag on its own before pushing the submodule tags.
     A new root tag such as `v1.48.0` starts the release draft workflow.
     GitHub [omits tag push events] when a single push includes more than three tags.
 
     ```
+    git push upstream <new-tag>
     git push upstream <submodule-path>/<new-tag>
     ...
-    git push upstream <new-tag>
     ```
 
 [omits tag push events]: https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push
