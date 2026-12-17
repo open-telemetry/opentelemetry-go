@@ -159,7 +159,7 @@ func TestNoopCallbackUnregisterConcurrency(t *testing.T) {
 }
 
 // Observing from callbacks must be safe while other goroutines register and
-// unregister callbacks, create observables, and collect.
+// unregister callbacks, create int64 and float64 observables, and collect.
 func TestObserveConcurrentSafeWithRegisterUnregisterCollect(t *testing.T) {
 	reader := NewManualReader()
 	provider := NewMeterProvider(WithReader(reader))
@@ -201,6 +201,8 @@ func TestObserveConcurrentSafeWithRegisterUnregisterCollect(t *testing.T) {
 		wg.Go(func() {
 			for i := range iterations {
 				_, newErr := meter.Int64ObservableGauge(fmt.Sprintf("gauge-%d", i))
+				assert.NoError(t, newErr)
+				_, newErr = meter.Float64ObservableGauge(fmt.Sprintf("float-gauge-%d", i))
 				assert.NoError(t, newErr)
 			}
 		})
