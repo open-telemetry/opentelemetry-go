@@ -454,6 +454,8 @@ func (bsp *batchSpanProcessor) enqueueBlocking(sd ReadOnlySpan) {
 	default:
 	}
 
+	// If drainQueue has already exited, both cases may be ready and sd may
+	// land in queue without being exported; the caller still returns.
 	select {
 	case bsp.queue <- sd:
 	case <-bsp.enqueueStopCh:
