@@ -307,3 +307,17 @@ repository:
         comment: |
           GitHub native secret scanning and push protection are enabled for the
           repository.
+      - name: Anthropic OSS Scanner
+        type: other
+        rulesets:
+          - https://github.com/open-telemetry/opentelemetry-go/blob/main/THREAT_MODEL.md
+        integration:
+          adhoc: true
+          ci: false
+          release: false
+        results: {}
+        comment: |
+          Automated vulnerability scanning via Anthropic OSS Scanner. See
+          https://github.com/anthropics/oss-scanner/blob/main/projects/opentelemetry-go/project.yaml
+          and the offline test environment validated in
+          https://github.com/open-telemetry/opentelemetry-go/blob/main/.github/workflows/oss-scanner.yml.
