@@ -258,9 +258,10 @@ An entry marked `breaking: true` receives the documented prefix.
 
 **Requirement:** Release preparation requires an explicit selection of module
 sets and an explicit release date. Read versions from maintainer-updated
-`versions.yaml`. Form the heading from selected versions in configuration order,
-without leading `v` prefixes, using the existing slash-separated format and
-`YYYY-MM-DD` date. Support configured prerelease versions.
+`versions.yaml`. Form the displayed heading from selected versions in
+configuration order, without leading `v` prefixes, using the existing
+slash-separated format and `YYYY-MM-DD` date. Link it through a qualified
+reference key as specified in CHLOG-011. Support configured prerelease versions.
 
 **Rationale:** The configuration supplies authoritative versions, but the tool
 cannot infer which sets participate in a release. Explicit dates make output
@@ -270,9 +271,10 @@ reproducible.
 modules within a set or increment configured versions.
 
 **Acceptance criteria:** With selected versions `v1.49.0` and `v0.71.0`, a date
-of `2027-01-07` produces `## [1.49.0/0.71.0] - 2027-01-07` in configuration
-order. Unselected sets are omitted. Prerelease versions remain intact. Unknown
-sets and invalid or missing dates fail before writing; configuration is unchanged.
+of `2027-01-07` produces a heading displaying the linked version list
+`1.49.0/0.71.0` followed by `- 2027-01-07`, in configuration order. Unselected
+sets are omitted. Prerelease versions remain intact. Unknown sets and invalid
+or missing dates fail before writing; configuration is unchanged.
 
 ---
 
@@ -281,21 +283,34 @@ sets and invalid or missing dates fail before writing; configuration is unchange
 **ID:** CHLOG-010
 
 **Requirement:** Include and consume fragments whose affected sets are selected
-for release, and retain unrelated fragments. If a fragment spans selected and
-unselected sets, fail before writing and require the maintainer to split it or
-expand the release selection.
+for release, for both prereleases and final releases, and retain unrelated
+fragments. Later releases include only newly pending fragments; do not copy or
+reuse notes from earlier prereleases. If a fragment spans selected and unselected
+sets, fail before writing and require the maintainer to split it or expand the
+release selection.
 
 **Rationale:** A note must not be consumed before all its affected sets release.
-Rejecting partial matches avoids additional per-fragment release state.
+Rejecting partial matches avoids additional per-fragment release state. An
+unchanged candidate can become a final release without inventing a public change
+or repeating notes already recorded in a prerelease section.
 
-**Constraints:** Reject release preparation when no fragments match. A selected
-set may have no direct entries when another selected set has matching fragments.
+**Constraints:** By default, reject release preparation when no fragments match.
+Provide an explicit opt-in to prepare a final release with no new entries; all
+selected versions must be final versions for this opt-in. Write its heading and
+release reference without an entry list. Do not infer or reconstruct entries
+from previously released sections. A selected set may have no direct entries
+when another selected set has matching fragments.
 
 **Acceptance criteria:** A stable-only selection retains unrelated experimental
 fragments. A fragment affecting both stable and experimental sets blocks a
 stable-only release and names the conflicting fragment and sets. Selecting all
-its affected sets includes it once. A selection with no matching entries leaves
-all files unchanged and reports the problem.
+its affected sets includes it once. A selection with no matching entries fails
+without writes unless the explicit opt-in for an empty final release applies.
+Preparing `v1.49.0-rc.1` consumes its fragments. Preparing `v1.49.0` afterwards
+with no new fragments succeeds with that opt-in, adds the final heading and
+reference with the normal `Unreleased` comparison update, and preserves the RC
+section unchanged. No entry list is added. If new fragments exist, the final
+release includes only those entries.
 
 ---
 
@@ -308,9 +323,25 @@ its configured tag as the release link target. Otherwise require an explicit
 representative module tag matching a selected set and its configured version.
 Add the new release reference and update the `Unreleased` comparison reference.
 Build URLs from the target repository URL supplied through local inputs.
+For every new heading, use an explicit Markdown reference link with a qualified
+key derived from the complete mapping of selected module-set names to versions.
+Release identity is that mapping, independent of the date or selection argument
+order. Distinct identities must have distinct keys after Markdown reference-label
+normalization; displayed version numbers alone are not reference identities.
+
+For example, a standalone `experimental-traces` release can use:
+
+```markdown
+## [0.1.2][chlog:experimental-traces@0.1.2] - 2027-01-07
+
+[chlog:experimental-traces@0.1.2]: https://github.com/open-telemetry/opentelemetry-go/releases/tag/sdk/trace/x/v0.1.2
+```
 
 **Rationale:** Coordinated releases can link to the root tag, while an
-experimental-only release needs an appropriate module tag instead.
+experimental-only release needs an appropriate module tag instead. Independent
+sets can reach the same version as one another or a historical root release;
+qualified keys prevent those releases from conflicting or linking to the wrong
+tag while preserving familiar displayed version numbers.
 
 **Constraints:** Resolve references using local inputs. A representative tag
 controls links; it does not narrow selection to one module within a set.
@@ -320,6 +351,12 @@ tag. An experimental-only release accepts a matching module tag and rejects a
 missing or mismatched representative tag. The new release heading resolves to
 its release URL, and `Unreleased` compares its representative tag with `HEAD`.
 Core inputs generate core URLs; contrib inputs generate contrib URLs.
+When the historical root `[0.1.2]` reference already exists, a new standalone
+`experimental-traces` release at `v0.1.2` succeeds with a different qualified key
+pointing to `sdk/trace/x/v0.1.2`. The historical reference remains byte-for-byte
+unchanged. Different set/version mappings with equal displayed versions receive
+different reference keys; changing only the date or selection argument order
+does not create a new release identity.
 
 ---
 
@@ -336,15 +373,20 @@ updating the `Unreleased` comparison reference.
 normalization keeps established release notes and links intact and limits
 generated diffs.
 
-**Constraints:** Reject ambiguous or missing markers, conflicting references,
-and duplicate release headings before writing. Do not apply new fragment rules
-to historical entries.
+**Constraints:** Reject ambiguous or missing markers, conflicting reference keys,
+and duplicate release identities before writing. Repeated displayed versions
+belonging to different identities are allowed. Detect repeats of legacy releases
+using their existing release-tag targets rather than version labels alone. Do
+not rewrite legacy headings or reference definitions to adopt the new keys, or
+apply new fragment rules to historical entries.
 
 **Acceptance criteria:** Existing release text, multiline entries, legacy
 headings, and reference definitions are unchanged after release preparation,
 apart from the explicitly permitted comparison update. Missing or ambiguous
 markers, missing or conflicting target references, and duplicate release
-headings fail without modifying files.
+identities fail without modifying files. Preparing the same selected sets and
+versions again with a different date is rejected. A distinct release displaying
+an existing version, as in CHLOG-011's historical collision scenario, is accepted.
 
 ---
 
@@ -431,7 +473,8 @@ selection, required labels, and recovery.
 **Requirement:** Verify the implementation against the acceptance criteria in
 this document, including schema validation, drafts, references, module overrides,
 Markdown rendering, release selection, prereleases, links, history preservation,
-migration completeness, dry runs, and interrupted-operation recovery.
+migration completeness, dry runs, and interrupted-operation recovery. Cover
+qualified release identities and final releases with no new entries explicitly.
 
 **Rationale:** The tool manages release information and consumes source files;
 tests must cover both correct output and prevention of data loss.
@@ -445,7 +488,10 @@ Documentation changes also follow repository Markdown and spelling checks.
 
 **Acceptance criteria:** Automated tests exercise the relevant success and
 failure scenarios above, including changelog-write failure, cleanup interruption,
-and retries without duplicate entries. Include installation from a separate
+and retries without duplicate entries. Include the historical root/traces version
+collision, rejection of a repeated identity with a different date, and a final
+release after an RC with no new fragments and the explicit opt-in. Verify that
+final releases do not copy prior RC notes. Include installation from a separate
 consumer and representative core and contrib repository fixtures. The tools CI
 job runs the nested module's tests, and `make test-tools` and required repository
 checks pass.
