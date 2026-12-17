@@ -42,22 +42,22 @@ type filteredExemplarReservoir[N int64 | float64] struct {
 	// reservoir.ConcurrentSafe in order to improve performance.
 	reservoirMux   sync.Mutex
 	concurrentSafe bool
-	// exported is the snapshot returned by the previous Collect. Dedup uses
-	// this identity, not the exemplar timestamp: an offer can take its
+	// exported is the set of samples returned by the previous Collect. Dedup
+	// uses this identity, not the exemplar timestamp: an offer can take its
 	// timestamp and then pause until after Collect has copied the reservoir.
-	exported []exportedExemplar
+	exported map[exportedKey]struct{}
 }
 
-// exportedExemplar identifies a sample that a collection already returned.
-// Time is part of the identity so a new offer that reuses a reservoir slot is
-// distinct, including when that offer's timestamp is older than the collection
-// that missed it.
-type exportedExemplar struct {
-	time    time.Time
-	val     exemplar.Value
-	traceID [16]byte
-	spanID  [8]byte
-	attrs   string
+// exportedKey identifies a sample that a collection already returned.
+// The timestamp is the Unix instant, matching time.Time.Equal, so a new offer
+// that reuses a reservoir slot stays distinct even when its timestamp is older
+// than the collection that missed it.
+type exportedKey struct {
+	unixNano int64
+	val      exemplar.Value
+	traceID  [16]byte
+	spanID   [8]byte
+	attrs    string
 }
 
 // NewFilteredExemplarReservoir creates a [FilteredExemplarReservoir] which only offers values
@@ -95,13 +95,12 @@ func (f *filteredExemplarReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
 	f.reservoir.Collect(dest)
 
 	prior := f.exported
-	next := make([]exportedExemplar, len(*dest))
-	for i, e := range *dest {
-		next[i] = snapshotExemplar(e)
-	}
+	next := make(map[exportedKey]struct{}, len(*dest))
 	n := 0
-	for i, e := range *dest {
-		if exportedContains(prior, next[i]) {
+	for _, e := range *dest {
+		id := snapshotKey(e)
+		next[id] = struct{}{}
+		if _, seen := prior[id]; seen {
 			continue
 		}
 		(*dest)[n] = e
@@ -111,9 +110,9 @@ func (f *filteredExemplarReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
 	f.exported = next
 }
 
-func snapshotExemplar(e exemplar.Exemplar) exportedExemplar {
-	var id exportedExemplar
-	id.time = e.Time
+func snapshotKey(e exemplar.Exemplar) exportedKey {
+	var id exportedKey
+	id.unixNano = e.Time.UnixNano()
 	id.val = e.Value
 	copy(id.traceID[:], e.TraceID)
 	copy(id.spanID[:], e.SpanID)
@@ -125,21 +124,19 @@ func exportedAttrs(kvs []attribute.KeyValue) string {
 	if len(kvs) == 0 {
 		return ""
 	}
+	emitted := make([]string, len(kvs))
+	n := 0
+	for i, kv := range kvs {
+		emitted[i] = kv.Value.Emit()
+		n += len(kv.Key) + len(emitted[i]) + 2
+	}
 	var b strings.Builder
-	for _, kv := range kvs {
+	b.Grow(n)
+	for i, kv := range kvs {
 		b.WriteString(string(kv.Key))
 		b.WriteByte('=')
-		b.WriteString(kv.Value.Emit())
+		b.WriteString(emitted[i])
 		b.WriteByte(0)
 	}
 	return b.String()
-}
-
-func exportedContains(prior []exportedExemplar, id exportedExemplar) bool {
-	for _, old := range prior {
-		if old.time.Equal(id.time) && old.val == id.val && old.traceID == id.traceID && old.spanID == id.spanID && old.attrs == id.attrs {
-			return true
-		}
-	}
-	return false
 }
