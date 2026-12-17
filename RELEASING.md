@@ -128,14 +128,14 @@ It is critical you make sure the version you push upstream is correct.
 [Failure to do so will lead to minor emergencies and tough to work around](https://github.com/open-telemetry/opentelemetry-go/issues/331).
 
 1. For each module set that will be released, run the `add-tags` make target
-    using the `<commit-hash>` of the commit on the main branch for the merged Pull Request.
+   using the `<commit-hash>` of the commit on the main branch for the merged Pull Request.
 
-    ```
-    make add-tags MODSET=<module set> COMMIT=<commit hash>
-    ```
+   ```
+   make add-tags MODSET=<module set> COMMIT=<commit hash>
+   ```
 
-    It should only be necessary to provide an explicit `COMMIT` value if the
-    current `HEAD` of your working directory is not the correct commit.
+   It should only be necessary to provide an explicit `COMMIT` value if the
+   current `HEAD` of your working directory is not the correct commit.
 
 2. Push the release tags to the upstream remote (`github.com/open-telemetry/opentelemetry-go.git`).
    For a stable release, push the root tag on its own before pushing the submodule tags.
