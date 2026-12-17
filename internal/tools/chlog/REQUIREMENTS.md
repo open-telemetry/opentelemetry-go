@@ -1,7 +1,7 @@
 # chlog requirements
 
-This document specifies `chlog`, a repository-local tool for managing changelog
-fragments and preparing the combined project changelog.
+This document specifies `chlog`, a Go tool for managing changelog fragments and
+preparing a repository's combined project changelog.
 
 Each requirement has a stable ID, a title, a rationale, and acceptance criteria.
 Constraints identify relevant boundaries. Requirement IDs remain stable when
@@ -17,9 +17,9 @@ the document is reorganized.
 - Existing CI checks for a changelog file change and separately protects released
   content. The protected range includes the release references and the
   `Unreleased` comparison reference.
-- `internal/tools` is a separate Go module with existing local commands.
-  `make test-tools` tests that module; the ordinary `make precommit` tests exclude
-  it.
+- Existing local commands share the `internal/tools` Go module. Its current
+  `make test-tools` coverage does not recurse into nested modules; a separate
+  `chlog` module needs explicit build and test integration.
 
 ## Requirements
 
@@ -27,22 +27,36 @@ the document is reorganized.
 
 **ID:** CHLOG-001
 
-**Requirement:** Provide a standalone Go command named `chlog` within the
-existing `internal/tools` module. It manages local fragments and prepares the
+**Requirement:** Provide a standalone Go command named `chlog` in its own module,
+`go.opentelemetry.io/otel/internal/tools/chlog`, at `internal/tools/chlog`. Give it
+its own `go.mod`, `go.sum`, dependencies, and independently versioned module
+releases. It manages local fragments and prepares the target repository's
 combined root `CHANGELOG.md`.
 
-**Rationale:** Repository ownership allows the tool to follow this project's
-conventions directly, with its implementation and maintenance kept here.
+**Rationale:** A separate module lets core and contrib pin and reuse the same CLI
+without sharing the parent tools module's dependency graph or copying its source.
+This adds a module to maintain and requires independent versioning and CI
+coverage.
 
 **Constraints:** V1 does not generate module-specific release bodies, access
 GitHub, mutate Git state, create tags, publish releases, sign artifacts, or bump
 versions. Metadata is supplied explicitly or read from local repository files.
-The existing versioning policy is unchanged.
+The SDK's versioning policy is unchanged. Tool versions are independent of SDK
+release sets and use the nested-module tag prefix `internal/tools/chlog/`, such
+as `internal/tools/chlog/v0.1.0`, following
+[Go module tag conventions](https://go.dev/ref/mod#vcs-version). Keep the module
+installable without parent-module code, a core source checkout, a workspace, or
+local replacement directives. Repository dependency-management automation must
+preserve that property. Reuse is through the CLI; an exported Go library API is
+outside scope.
 
 **Acceptance criteria:** Creation, validation, preview, and release preparation
 work without network access or GitHub credentials. Running the tool does not
-change Git refs, the index, or version configuration. The command belongs to the
-existing tools module without introducing another module.
+change Git refs, the index, or version configuration. The command builds and
+tests from its own module. A separate consumer can install a pinned version with
+`go install go.opentelemetry.io/otel/internal/tools/chlog@<version>` and execute
+it outside a core checkout. Installation remains valid after repository
+dependency-management commands run.
 
 ---
 
@@ -289,10 +303,11 @@ all files unchanged and reports the problem.
 
 **ID:** CHLOG-011
 
-**Requirement:** When the root module's set participates, use its configured
-tag as the release link target. Otherwise require an explicit representative
-module tag matching a selected set and its configured version. Add the new
-release reference and update the `Unreleased` comparison reference.
+**Requirement:** When the target repository's root module set participates, use
+its configured tag as the release link target. Otherwise require an explicit
+representative module tag matching a selected set and its configured version.
+Add the new release reference and update the `Unreleased` comparison reference.
+Build URLs from the target repository URL supplied through local inputs.
 
 **Rationale:** Coordinated releases can link to the root tag, while an
 experimental-only release needs an appropriate module tag instead.
@@ -304,6 +319,7 @@ controls links; it does not narrow selection to one module within a set.
 tag. An experimental-only release accepts a matching module tag and rejects a
 missing or mismatched representative tag. The new release heading resolves to
 its release URL, and `Unreleased` compares its representative tag with `HEAD`.
+Core inputs generate core URLs; contrib inputs generate contrib URLs.
 
 ---
 
@@ -421,10 +437,43 @@ migration completeness, dry runs, and interrupted-operation recovery.
 tests must cover both correct output and prevention of data loss.
 
 **Constraints:** Implementation verification includes `make test-tools` alongside
-the applicable repository checks. `make precommit` alone does not test the tools
-module. Documentation changes also follow repository Markdown and spelling checks.
+the applicable repository checks. Extend the target and its CI coverage to
+explicitly build and test the nested `chlog` module; testing the parent module
+alone does not cover it. Module discovery, dependency management, and release
+configuration must recognize `chlog` as independently versioned tooling.
+Documentation changes also follow repository Markdown and spelling checks.
 
 **Acceptance criteria:** Automated tests exercise the relevant success and
 failure scenarios above, including changelog-write failure, cleanup interruption,
-and retries without duplicate entries. The existing tools CI job runs the new
-package's tests, and `make test-tools` and required repository checks pass.
+and retries without duplicate entries. Include installation from a separate
+consumer and representative core and contrib repository fixtures. The tools CI
+job runs the nested module's tests, and `make test-tools` and required repository
+checks pass.
+
+---
+
+**Title:** Reuse in core and contrib
+
+**ID:** CHLOG-017
+
+**Requirement:** The same version-pinned CLI must support
+`open-telemetry/opentelemetry-go` and `open-telemetry/opentelemetry-go-contrib`.
+Operate on the target repository's working directory, fragments, changelog, and
+`versions.yaml`. Obtain its root module identity and repository URL from local
+inputs rather than assuming core's module prefix, module-set names, or GitHub
+URL.
+
+**Rationale:** Sharing one implementation keeps fixes and behavior consistent
+across both repositories. Repository-specific inputs allow reuse without forks
+or source duplication.
+
+**Constraints:** Reuse targets the compatible fragment and module-set workflows
+in core and contrib. It does not require a general-purpose changelog framework
+or a public Go library. Consumers can install or pin the CLI as a development
+tool without adding it to released telemetry libraries' dependency graphs.
+
+**Acceptance criteria:** From a contrib-shaped working directory outside the
+core checkout, the installed command validates contrib module paths and renders
+releases using contrib's sets, versions, and URLs. The same binary handles core
+fixtures using core's metadata and URLs. Neither case requires copying tool
+sources or changing the executable.
