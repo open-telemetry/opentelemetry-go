@@ -749,6 +749,24 @@ func TestWithProcessExecutableName(t *testing.T) {
 	}, toMap(res))
 }
 
+func TestWithProcessExecutableNameWithoutCommandArgs(t *testing.T) {
+	mockProcessAttributesProviders()
+	resource.SetOSProviders(
+		fakePidProvider,
+		fakeExecutablePathProvider,
+		func() []string { return nil },
+	)
+	t.Cleanup(restoreAttributesProviders)
+
+	res, err := resource.New(
+		t.Context(),
+		resource.WithProcessExecutableName(),
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, 0, res.Len())
+}
+
 func TestWithProcessExecutablePath(t *testing.T) {
 	mockProcessAttributesProviders()
 	t.Cleanup(restoreAttributesProviders)
