@@ -7,16 +7,17 @@
 # tagged commit and take the release notes from the PR merged at that commit.
 #
 # Run this from the repository root.
-#   bash .github/scripts/prerelease-metadata.sh <tag> <commit> <base-branch> <notes-file>
+#   bash .github/scripts/prerelease-metadata.sh <tag> <base-branch> <notes-file>
 #
-# Use the tag name without refs/tags/ and resolve annotated tags to their
-# commit SHA. Both that commit and its first parent must be available locally.
+# Use the local tag name without refs/tags/. The script resolves it to a
+# commit, whose first parent must also be available locally.
 # Set GITHUB_REPOSITORY to owner/repo and GITHUB_WORKFLOW_SHA to the commit
 # whose RELEASING.md should be linked in the notes.
 # This requires Git, jq, yq v4, and an authenticated GitHub CLI that supports
 # gh api --slurp and can read pull requests.
 #
-# The script prints the title to stdout and writes Markdown to <notes-file>.
+# The script prints a JSON object with the title and commit SHA to stdout
+# and writes Markdown to <notes-file>.
 
 set -euo pipefail
 
@@ -25,12 +26,17 @@ fail() {
   exit 1
 }
 
+[[ $# == 3 ]] || fail "Usage: $0 <tag> <base-branch> <notes-file>"
 tag=${1:?Missing release tag}
-commit=${2:?Missing release commit}
-base=${3:?Missing default branch}
-notes_file=${4:?Missing release notes output path}
+base=${2:?Missing base branch}
+notes_file=${3:?Missing release notes output path}
 repo=${GITHUB_REPOSITORY:?Missing GitHub repository}
 workflow_commit=${GITHUB_WORKFLOW_SHA:?Missing workflow commit}
+
+tag_ref="refs/tags/$tag"
+git check-ref-format "$tag_ref" || fail "Invalid release tag $tag."
+commit=$(git rev-parse --verify "$tag_ref^{commit}") ||
+  fail "Cannot resolve local release tag $tag to a commit."
 
 version=${tag##*/}
 module_file=go.mod
@@ -91,4 +97,4 @@ pull_request=$(jq -ec --arg commit "$commit" --arg repo "$repo" --arg base "$bas
   printf '\n\n[Verify release archives](https://github.com/%s/blob/%s/RELEASING.md#verify-release-archives)\n' "$repo" "$workflow_commit"
 } > "$notes_file"
 
-printf '%s\n' "$title"
+jq -cn --arg title "$title" --arg commit "$commit" '{title: $title, commit: $commit}'

@@ -73,16 +73,18 @@ jobs:
           fi
 
           tag_ref="refs/tags/$TAG"
-          git fetch --depth=2 --no-tags origin "$tag_ref"
-          commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+          git fetch --depth=2 --no-tags origin "$tag_ref:$tag_ref"
+
+          work=$(mktemp -d "$RUNNER_TEMP/prerelease.XXXXXX")
+          notes="$work/notes.md"
+          metadata=$(bash .github/scripts/prerelease-metadata.sh "$TAG" "$DEFAULT_BRANCH" "$notes")
+          commit=$(jq -er '.commit' <<< "$metadata")
+          title=$(jq -er '.title' <<< "$metadata")
+
           if [[ $GITHUB_EVENT_NAME == push && $commit != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]; then
             printf 'Tag %s no longer points to the pushed commit.\n' "$TAG" >&2
             exit 1
           fi
-
-          work=$(mktemp -d "$RUNNER_TEMP/prerelease.XXXXXX")
-          notes="$work/notes.md"
-          title=$(bash .github/scripts/prerelease-metadata.sh "$TAG" "$commit" "$DEFAULT_BRANCH" "$notes")
 
           mkdir "$work/assets"
           cd "$work/assets"

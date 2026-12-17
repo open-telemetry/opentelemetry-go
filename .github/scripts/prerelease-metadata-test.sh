@@ -18,7 +18,7 @@ mkdir -p "$test_dir/bin" "$test_dir/repo/exporters/prometheus"
 cat > "$test_dir/bin/gh" <<'GH'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $1 == api && $2 == --paginate && $3 == --slurp && $4 == "repos/$GITHUB_REPOSITORY/commits/"*/pulls ]]
+[[ $1 == api && $2 == --paginate && $3 == --slurp && $4 == "repos/$GITHUB_REPOSITORY/commits/$PULLS_COMMIT/pulls" ]]
 cat -- "$PULLS_RESPONSE"
 GH
 chmod +x "$test_dir/bin/gh"
@@ -55,6 +55,7 @@ YAML
 }
 
 set_pull_response() {
+  export PULLS_COMMIT="$1"
   jq -n --arg repo "$GITHUB_REPOSITORY" --arg commit "$1" --arg body "$notes_body" '
     {
       merge_commit_sha: $commit,
@@ -73,11 +74,12 @@ expect_success() {
   local tag=$1
   local commit=$2
   local expected_title=$3
-  local title
+  local metadata
   set_pull_response "$commit"
-  title=$(bash "$metadata_script" "$tag" "$commit" release-test "$test_dir/notes.md")
-  if [[ $title != "$expected_title" ]]; then
-    printf 'Expected title %s, got %s\n' "$expected_title" "$title" >&2
+  metadata=$(bash "$metadata_script" "$tag" release-test "$test_dir/notes.md")
+  if ! jq -es --arg title "$expected_title" --arg commit "$commit" \
+    '. == [{title: $title, commit: $commit}]' <<< "$metadata" >/dev/null; then
+    printf 'Expected title %s and commit %s, got %s\n' "$expected_title" "$commit" "$metadata" >&2
     return 1
   fi
   cmp "$test_dir/expected-notes.md" "$test_dir/notes.md"
@@ -85,14 +87,13 @@ expect_success() {
 
 expect_failure() {
   local tag=$1
-  local commit=$2
-  local expected_error=$3
+  local expected_error=$2
   rm -f -- "$test_dir/notes.md"
-  if bash "$metadata_script" "$tag" "$commit" release-test "$test_dir/notes.md" > "$test_dir/title" 2> "$test_dir/error"; then
+  if bash "$metadata_script" "$tag" release-test "$test_dir/notes.md" > "$test_dir/metadata.json" 2> "$test_dir/error"; then
     printf 'Expected validation to fail for %s\n' "$tag" >&2
     return 1
   fi
-  if [[ -e $test_dir/notes.md || -s $test_dir/title ]]; then
+  if [[ -e $test_dir/notes.md || -s $test_dir/metadata.json ]]; then
     printf 'Validation wrote release metadata for %s\n' "$tag" >&2
     return 1
   fi
@@ -109,23 +110,32 @@ printf '%s\n\n[Verify release archives](https://github.com/%s/blob/%s/RELEASING.
 commit_versions v1.47.0 v0.69.0 v0.23.0
 commit_versions v1.48.0 v0.70.0 v0.24.0
 root_commit=$(git rev-parse HEAD)
-expect_success v1.48.0 "$root_commit" v1.48.0/v0.70.0/v0.24.0
+git -c tag.gpgSign=false tag -a -m 'Stable release' v1.48.0
+git -c tag.gpgSign=false tag v1.47.0
+git -c tag.gpgSign=false tag exporters/prometheus/v0.0.19
 commit_versions v1.49.0-rc.1 v0.70.0 v0.24.0
-expect_success v1.49.0-rc.1 "$(git rev-parse HEAD)" v1.49.0-rc.1
+rc_commit=$(git rev-parse HEAD)
+git -c tag.gpgSign=false tag v1.49.0-rc.1
 commit_versions v1.49.0-rc.1 v0.70.1 v0.24.0
+git -c tag.gpgSign=false tag exporters/prometheus/v0.70.1
+
+# The stable and release-candidate tags point to earlier commits than HEAD.
+expect_success v1.48.0 "$root_commit" v1.48.0/v0.70.0/v0.24.0
+expect_success v1.49.0-rc.1 "$rc_commit" v1.49.0-rc.1
 expect_success exporters/prometheus/v0.70.1 "$(git rev-parse HEAD)" go.opentelemetry.io/otel/exporters/prometheus@v0.70.1
 
 set_pull_response "$root_commit"
-expect_failure v1.47.0 "$root_commit" 'does not match a changed module set'
-expect_failure exporters/prometheus/v0.0.19 "$root_commit" 'does not match a changed module set'
+expect_failure v1.99.0 'Cannot resolve local release tag v1.99.0 to a commit.'
+expect_failure v1.47.0 'does not match a changed module set'
+expect_failure exporters/prometheus/v0.0.19 'does not match a changed module set'
 printf '[[]]\n' > "$PULLS_RESPONSE"
-expect_failure v1.48.0 "$root_commit" 'found 0'
+expect_failure v1.48.0 'found 0'
 set_pull_response "$root_commit"
 jq '.[1] += .[1]' "$PULLS_RESPONSE" > "$test_dir/ambiguous.json"
 mv "$test_dir/ambiguous.json" "$PULLS_RESPONSE"
-expect_failure v1.48.0 "$root_commit" 'found 2'
+expect_failure v1.48.0 'found 2'
 notes_body=$' \n\t'
 set_pull_response "$root_commit"
-expect_failure v1.48.0 "$root_commit" 'empty body'
+expect_failure v1.48.0 'empty body'
 
 printf 'Release metadata tests passed\n'
