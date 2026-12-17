@@ -42,7 +42,8 @@ with further details in the [versioning policy](VERSIONING.md).
 - Count valid U+FFFD replacement characters toward attribute value length limits, and truncate string attribute values to empty strings when the configured limit is zero, in `go.opentelemetry.io/otel/auto/sdk`. (#9735)
 - Fall back to the next location when `/etc/machine-id`, `/var/lib/dbus/machine-id`, `/etc/hostid` or the `kenv` output is empty in `go.opentelemetry.io/otel/sdk/resource`, instead of reporting an empty `host.id`. Return an error when `IOPlatformUUID` on macOS or `MachineGuid` on Windows is empty. (#9687)
 - Use the value of `OTEL_BSP_SCHEDULE_DELAY`, or the default, when `WithBatchTimeout` is given a zero or negative delay in `go.opentelemetry.io/otel/sdk/trace`.
-  Before, a non-positive delay made `NewBatchSpanProcessor` export in a busy loop. (#9727)
+  Non-positive values of `OTEL_BSP_SCHEDULE_DELAY`, and values too large to represent as a `time.Duration`, now also fall back to the default with a warning.
+  Before, either made `NewBatchSpanProcessor` export in a busy loop. (#9727)
 - Redact the timestamps of exponential histogram and summary data points when `WithoutTimestamps` is used in `go.opentelemetry.io/otel/exporters/stdout/stdoutmetric`. (#9690)
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)

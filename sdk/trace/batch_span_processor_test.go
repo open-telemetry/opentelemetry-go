@@ -370,6 +370,26 @@ func TestNewBatchSpanProcessorInvalidBatchTimeout(t *testing.T) {
 			want:    defaultTimeout,
 		},
 		{
+			name:  "zero environment delay without an option uses default",
+			delay: "0",
+			want:  defaultTimeout,
+		},
+		{
+			name:  "negative environment delay without an option uses default",
+			delay: "-1",
+			want:  defaultTimeout,
+		},
+		{
+			name:  "overflowing environment delay without an option uses default",
+			delay: "9223372036854775807",
+			want:  defaultTimeout,
+		},
+		{
+			name:  "valid environment delay without an option is kept",
+			delay: "250",
+			want:  250 * time.Millisecond,
+		},
+		{
 			name:    "valid timeout is kept",
 			options: []BatchSpanProcessorOption{WithBatchTimeout(time.Second)},
 			want:    time.Second,

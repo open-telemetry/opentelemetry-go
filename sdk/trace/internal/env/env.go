@@ -6,8 +6,10 @@
 package env
 
 import (
+	"math"
 	"os"
 	"strconv"
+	"time"
 
 	"go.opentelemetry.io/otel/internal/global"
 )
@@ -104,11 +106,23 @@ func positiveIntEnvOr(key string, defaultValue int) int {
 	return value
 }
 
+// maxDurationMillis is the largest number of milliseconds that fits in a
+// [time.Duration].
+const maxDurationMillis = math.MaxInt64 / int64(time.Millisecond)
+
 // BatchSpanProcessorScheduleDelay returns the environment variable value for
-// the OTEL_BSP_SCHEDULE_DELAY key if it exists, otherwise defaultValue is
-// returned.
+// the OTEL_BSP_SCHEDULE_DELAY key if it is a positive number of milliseconds
+// that fits in a [time.Duration], otherwise defaultValue is returned.
 func BatchSpanProcessorScheduleDelay(defaultValue int) int {
-	return IntEnvOr(BatchSpanProcessorScheduleDelayKey, defaultValue)
+	value := IntEnvOr(BatchSpanProcessorScheduleDelayKey, defaultValue)
+	if value <= 0 || int64(value) > maxDurationMillis {
+		global.Warn(
+			"Got invalid value, positive duration in milliseconds expected.",
+			"environment variable", BatchSpanProcessorScheduleDelayKey,
+		)
+		return defaultValue
+	}
+	return value
 }
 
 // BatchSpanProcessorExportTimeout returns the environment variable value for
