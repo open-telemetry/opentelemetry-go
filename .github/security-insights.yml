@@ -6,62 +6,12 @@ header:
   last-updated: '2026-12-17'
   last-reviewed: '2026-12-17'
   url: https://raw.githubusercontent.com/open-telemetry/opentelemetry-go/main/.github/security-insights.yml
+  project-si-source: https://raw.githubusercontent.com/open-telemetry/.github/main/security-insights.yml
   comment: |
     Security information for the OpenTelemetry Go API, SDK, exporters, and
     related modules maintained in this repository. Instrumentation libraries
     and extensions maintained in opentelemetry-go-contrib are covered by that
     repository.
-
-project:
-  name: OpenTelemetry Go
-  homepage: https://opentelemetry.io/docs/languages/go/
-  administrators:
-    - name: Damien Mathieu
-      affiliation: Elastic
-      social: https://github.com/dmathieu
-      primary: false
-    - name: David Ashpole
-      affiliation: Google
-      social: https://github.com/dashpole
-      primary: true
-    - name: Robert Pająk
-      affiliation: Splunk
-      social: https://github.com/pellared
-      primary: false
-    - name: Sam Xie
-      affiliation: Splunk
-      social: https://github.com/XSAM
-      primary: false
-    - name: Tyler Yahn
-      affiliation: Splunk
-      social: https://github.com/MrAlias
-      primary: false
-  documentation:
-    code-of-conduct: https://github.com/open-telemetry/.github/blob/main/CODE_OF_CONDUCT.md
-    detailed-guide: https://opentelemetry.io/docs/languages/go/
-    quickstart-guide: https://opentelemetry.io/docs/languages/go/getting-started/
-    release-process: https://github.com/open-telemetry/opentelemetry-go/blob/main/RELEASING.md
-    signature-verification: https://github.com/open-telemetry/opentelemetry-go/blob/main/RELEASING.md#sign-artifacts
-  repositories:
-    - name: opentelemetry-go
-      url: https://github.com/open-telemetry/opentelemetry-go
-      comment: |
-        Active primary OpenTelemetry Go repository containing the Go API, SDK,
-        core exporters, bridges, and semantic conventions released as Go
-        modules.
-  vulnerability-reporting:
-    reports-accepted: true
-    bug-bounty-available: false
-    security-policy: https://github.com/open-telemetry/opentelemetry-go/security/policy
-    contact:
-      name: The OpenTelemetry security team
-      email: security@opentelemetry.io
-      primary: true
-    comment: |
-      Report vulnerabilities privately using GitHub's reporting workflow at
-      https://github.com/open-telemetry/opentelemetry-go/security/advisories/new.
-      The security email address is an alternative contact as described in the
-      OpenTelemetry security policy.
 
 repository:
   url: https://github.com/open-telemetry/opentelemetry-go
