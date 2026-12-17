@@ -153,6 +153,7 @@ It is critical you make sure the version you push upstream is correct.
 ## Draft and publish the GitHub release
 
 The [release draft workflow](./.github/workflows/prerelease.yml) copies the notes from the merged release PR and derives the title from the changes in `versions.yaml`.
+It also includes module-set versions listed in a newly added changelog release heading, allowing an initial version assigned before the release PR.
 It creates a GitHub release draft and uploads two full-repository source archives, `SHA256SUMS`, and a keyless Cosign verification bundle for each of those three files.
 
 To prepare a draft for a release candidate or module-path tag, or to recover a missed tag push, run the workflow from `main` and supply the existing tag.

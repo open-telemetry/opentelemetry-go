@@ -3,8 +3,8 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Derive a GitHub release draft title from changes to versions.yaml in the
-# tagged commit and take the release notes from the PR merged at that commit.
+# Derive a GitHub release draft title from the tagged version changes and new
+# changelog release headings, and take the notes from the PR merged at that commit.
 #
 # Run this from the repository root.
 #   bash .github/scripts/prerelease-metadata.sh <tag> <base-branch> <notes-file>
@@ -55,22 +55,40 @@ before=$(git show "$commit^1:versions.yaml" | yq -o=json '.["module-sets"]' -) |
 after=$(git show "$commit:versions.yaml" | yq -o=json '.["module-sets"]' -) ||
   fail "Cannot read versions.yaml at $commit."
 
-title=$(jq -er --argjson before "$before" --arg version "$version" --arg module "$module" --argjson nested "$nested" '
+# Initial module-set versions can be assigned before their release PR.
+# Ignore moved headings and date-only edits when identifying new releases.
+changelog_versions=$(git diff --unified=0 "$commit^1" "$commit" -- CHANGELOG.md |
+  sed -nE 's/^([+-])## \[([^]]+)\].*/\1\2/p' |
+  jq -Rsc '
+    split("\n") | map(select(length > 0) | {
+      added: startswith("+"),
+      label: (.[1:] | split("/") | map(ltrimstr("v")) | join("/"))
+    }) as $headings
+    | [$headings[] | select(.added | not) | .label] as $removed
+    | [$headings[] | select(.added) | .label
+        | select(. as $label | $removed | index($label) == null)
+        | split("/")[] | "v" + .]
+  ')
+
+title=$(jq -er --argjson before "$before" --argjson changelog_versions "$changelog_versions" \
+  --arg version "$version" --arg module "$module" --argjson nested "$nested" '
   if type != "object" or ($before | type) != "object" then
     error("Expected module-sets in both versions.yaml files.")
   else
-    [to_entries[] | select(.value.version != $before[.key].version) | .value] as $changed
-    | [$changed[] | select(.modules | index($module) != null)] as $selected
+    [to_entries[] | .value.version as $version
+      | select($version != $before[.key].version or ($changelog_versions | index($version)) != null)
+      | .value] as $released
+    | [$released[] | select(.modules | index($module) != null)] as $selected
     | if ($selected | length) != 1 or $selected[0].version != $version then
-        error($module + "@" + $version + " does not match a changed module set.")
+        error($module + "@" + $version + " does not match a released module set.")
       elif $nested then
         $module + "@" + $version
-      elif any($changed[]; .version | if type == "string"
+      elif any($released[]; .version | if type == "string"
           then test("\\Av[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.+-]+)?\\z") | not
           else true end) then
-        error("Expected a release version for each changed module set.")
+        error("Expected a release version for each released module set.")
       else
-        reduce ($version, $changed[].version) as $item
+        reduce ($version, $released[].version) as $item
           ([]; if index($item) == null then . + [$item] else . end)
         | join("/")
       end

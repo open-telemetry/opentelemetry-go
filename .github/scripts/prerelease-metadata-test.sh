@@ -14,7 +14,7 @@ export GITHUB_WORKFLOW_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export PULLS_RESPONSE="$test_dir/pulls.json"
 export PATH="$test_dir/bin:$PATH"
 
-mkdir -p "$test_dir/bin" "$test_dir/repo/exporters/prometheus"
+mkdir -p "$test_dir/bin" "$test_dir/repo/exporters/prometheus" "$test_dir/repo/sdk/trace/x" "$test_dir/repo/schema"
 cat > "$test_dir/bin/gh" <<'GH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -29,6 +29,8 @@ git config user.name 'Release test'
 git config user.email 'release-test@example.com'
 printf 'module go.opentelemetry.io/otel\n' > go.mod
 printf 'module go.opentelemetry.io/otel/exporters/prometheus\n' > exporters/prometheus/go.mod
+printf 'module go.opentelemetry.io/otel/sdk/trace/x\n' > sdk/trace/x/go.mod
+printf 'module go.opentelemetry.io/otel/schema\n' > schema/go.mod
 
 commit_versions() {
   cat > versions.yaml <<YAML
@@ -49,6 +51,10 @@ module-sets:
     version: v0.0.19
     modules:
       - go.opentelemetry.io/otel/schema
+  experimental-traces:
+    version: v0.1.0
+    modules:
+      - go.opentelemetry.io/otel/sdk/trace/x
 YAML
   git add .
   git -c core.hooksPath=/dev/null commit --quiet --no-gpg-sign -m 'Set release versions'
@@ -126,8 +132,8 @@ expect_success exporters/prometheus/v0.70.1 "$(git rev-parse HEAD)" go.opentelem
 
 set_pull_response "$root_commit"
 expect_failure v1.99.0 'Cannot resolve local release tag v1.99.0 to a commit.'
-expect_failure v1.47.0 'does not match a changed module set'
-expect_failure exporters/prometheus/v0.0.19 'does not match a changed module set'
+expect_failure v1.47.0 'does not match a released module set'
+expect_failure exporters/prometheus/v0.0.19 'does not match a released module set'
 printf '[[]]\n' > "$PULLS_RESPONSE"
 expect_failure v1.48.0 'found 0'
 set_pull_response "$root_commit"
@@ -137,5 +143,50 @@ expect_failure v1.48.0 'found 2'
 notes_body=$' \n\t'
 set_pull_response "$root_commit"
 expect_failure v1.48.0 'empty body'
+
+# Initial versions can be assigned before the PR that prepares their release.
+# Only versions named in a new release heading should supplement version changes.
+notes_body='Initial module-set release notes'
+printf '%s\n\n[Verify release archives](https://github.com/%s/blob/%s/RELEASING.md#verify-release-archives)\n' \
+  "$notes_body" "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_SHA" > "$test_dir/expected-notes.md"
+printf '## [1.49.0/0.1.0] - 2026-01-01\n' > CHANGELOG.md
+commit_versions v1.49.0 v0.70.1 v0.24.0
+initial_commit=$(git rev-parse HEAD)
+git -c tag.gpgSign=false tag v1.49.0
+expect_success v1.49.0 "$initial_commit" v1.49.0/v0.1.0
+git -c tag.gpgSign=false tag sdk/trace/x/v0.1.0
+expect_success sdk/trace/x/v0.1.0 "$initial_commit" go.opentelemetry.io/otel/sdk/trace/x@v0.1.0
+expect_success v1.49.0 "$initial_commit" v1.49.0/v0.1.0
+git -c tag.gpgSign=false tag exporters/prometheus/v0.70.1-incorrect
+set_pull_response "$initial_commit"
+expect_failure exporters/prometheus/v0.70.1-incorrect 'does not match a released module set'
+git -c tag.gpgSign=false tag schema/v0.0.19
+expect_failure schema/v0.0.19 'does not match a released module set'
+
+# Headings may include a v prefix, and previous headings must not leak into the title.
+printf '## [v1.50.0/v0.0.19] - 2026-02-01\n\n' > "$test_dir/changelog.md"
+cat CHANGELOG.md >> "$test_dir/changelog.md"
+mv "$test_dir/changelog.md" CHANGELOG.md
+commit_versions v1.50.0 v0.70.1 v0.24.0
+prefixed_commit=$(git rev-parse HEAD)
+git -c tag.gpgSign=false tag v1.50.0
+expect_success v1.50.0 "$prefixed_commit" v1.50.0/v0.0.19
+git -c tag.gpgSign=false tag -f schema/v0.0.19 >/dev/null
+expect_success schema/v0.0.19 "$prefixed_commit" go.opentelemetry.io/otel/schema@v0.0.19
+
+# Existing release headings must not make an ordinary commit a release commit.
+printf 'Unrelated change\n' > README.md
+commit_versions v1.50.0 v0.70.1 v0.24.0
+git -c tag.gpgSign=false tag -f sdk/trace/x/v0.1.0 >/dev/null
+set_pull_response "$(git rev-parse HEAD)"
+expect_failure sdk/trace/x/v0.1.0 'does not match a released module set'
+
+# Editing an existing release date does not prepare another release.
+sed 's/2026-02-01/2026-02-02/' CHANGELOG.md > "$test_dir/changelog.md"
+mv "$test_dir/changelog.md" CHANGELOG.md
+commit_versions v1.50.0 v0.70.1 v0.24.0
+git -c tag.gpgSign=false tag -f schema/v0.0.19 >/dev/null
+set_pull_response "$(git rev-parse HEAD)"
+expect_failure schema/v0.0.19 'does not match a released module set'
 
 printf 'Release metadata tests passed\n'
