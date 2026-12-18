@@ -170,6 +170,14 @@ test/%:
 		| grep -v third_party \
 		| xargs $(GO) test -timeout $(TIMEOUT)s $(ARGS)
 
+.PHONY: test-scripts
+test-scripts:
+	@set -e; for script in .github/scripts/*-test.sh; do \
+		[ -f "$$script" ] || continue; \
+		echo "bash $$script"; \
+		bash "$$script"; \
+	done
+
 .PHONY: test-tools
 test-tools: test/$(TOOLS_MOD_DIR)
 

@@ -1,0 +1,134 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Prepare GitHub release draft
+
+on:
+  push:
+    tags:
+      - 'v1.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (for example, v1.48.0 or exporters/prometheus/v0.59.1)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: prerelease-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    if: >-
+      (github.event_name == 'push' && github.event.created && !github.event.deleted) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # Create and update the release draft.
+      pull-requests: read # Get the release notes from the merged PR.
+      id-token: write # Sign the release assets with keyless Cosign.
+    steps:
+      - name: Check out the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Prepare and upload the draft assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          find_release() {
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -ce --arg tag "$TAG" '
+                [.[][] | select(.tag_name == $tag)]
+                | if length > 1 then error("multiple releases for " + $tag) else .[0] // {} end
+              '
+          }
+
+          version=${TAG##*/}
+          version_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          tag_pattern='^([0-9A-Za-z._~-]+/)*[0-9A-Za-z.-]+$'
+          if [[ ! $version =~ $version_pattern || ! $TAG =~ $tag_pattern ]] || ! git check-ref-format "refs/tags/$TAG"; then
+            printf 'Invalid release tag: %s\n' "$TAG" >&2
+            exit 1
+          fi
+
+          release=$(find_release)
+          if jq -e '.draft == false' <<< "$release" >/dev/null; then
+            printf 'Release %s is already published.\n' "$TAG"
+            exit 0
+          fi
+
+          tag_ref="refs/tags/$TAG"
+          git fetch --depth=2 --no-tags origin "$tag_ref:$tag_ref"
+
+          work=$(mktemp -d "$RUNNER_TEMP/prerelease.XXXXXX")
+          notes="$work/notes.md"
+          metadata=$(bash .github/scripts/prerelease-metadata.sh "$TAG" "$DEFAULT_BRANCH" "$notes")
+          commit=$(jq -er '.commit' <<< "$metadata")
+          title=$(jq -er '.title' <<< "$metadata")
+
+          if [[ $GITHUB_EVENT_NAME == push && $commit != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]; then
+            printf 'Tag %s no longer points to the pushed commit.\n' "$TAG" >&2
+            exit 1
+          fi
+
+          mkdir "$work/assets"
+          cd "$work/assets"
+          stem="opentelemetry-go-${TAG//\//-}"
+          git -C "$GITHUB_WORKSPACE" archive --format=tar.gz --prefix="$stem/" "$commit" > "$stem.tar.gz"
+          git -C "$GITHUB_WORKSPACE" archive --format=zip --prefix="$stem/" "$commit" > "$stem.zip"
+          {
+            printf '# tag: %s\n# commit: %s\n' "$TAG" "$commit"
+            sha256sum "$stem.tar.gz" "$stem.zip"
+          } > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+          files=("$stem.tar.gz" "$stem.zip" SHA256SUMS)
+          assets=("${files[@]}")
+          for file in "${files[@]}"; do
+            bundle="$file.bundle.json"
+            cosign sign-blob --yes --bundle "$bundle" "$file"
+            cosign verify-blob --bundle "$bundle" \
+              --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
+            assets+=("$bundle")
+          done
+
+          # Check the tag and draft again before writing, in case a maintainer changed either during signing.
+          remote_commit=$(git -C "$GITHUB_WORKSPACE" ls-remote --exit-code origin "$tag_ref" "$tag_ref^{}" |
+            awk -v peeled="$tag_ref^{}" '$2 == peeled { commit = $1 } NR == 1 { first = $1 } END { print (commit ? commit : first) }')
+          if [[ $remote_commit != "$commit" ]]; then
+            printf 'Tag %s changed while preparing the release.\n' "$TAG" >&2
+            exit 1
+          fi
+
+          release=$(find_release)
+          if jq -e '.draft == false' <<< "$release" >/dev/null; then
+            printf 'Release %s is already published.\n' "$TAG"
+          elif jq -e '.draft == true' <<< "$release" >/dev/null; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          else
+            flags=()
+            if [[ $TAG != "$version" || $version == v0.* || $version == *-* ]]; then
+              flags+=(--latest=false)
+            fi
+            if [[ $version == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+              --target "$commit" --title "$title" --notes-file "$notes" "${flags[@]}" "${assets[@]}"
+          fi

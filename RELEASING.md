@@ -128,67 +128,98 @@ It is critical you make sure the version you push upstream is correct.
 [Failure to do so will lead to minor emergencies and tough to work around](https://github.com/open-telemetry/opentelemetry-go/issues/331).
 
 1. For each module set that will be released, run the `add-tags` make target
-    using the `<commit-hash>` of the commit on the main branch for the merged Pull Request.
+   using the `<commit-hash>` of the commit on the main branch for the merged Pull Request.
 
-    ```
-    make add-tags MODSET=<module set> COMMIT=<commit hash>
-    ```
+   ```
+   make add-tags MODSET=<module set> COMMIT=<commit hash>
+   ```
 
-    It should only be necessary to provide an explicit `COMMIT` value if the
-    current `HEAD` of your working directory is not the correct commit.
+   It should only be necessary to provide an explicit `COMMIT` value if the
+   current `HEAD` of your working directory is not the correct commit.
 
-2. Push tags to the upstream remote (not your fork: `github.com/open-telemetry/opentelemetry-go.git`).
-    Make sure you push all sub-modules as well.
+2. Push the release tags to the upstream remote (`github.com/open-telemetry/opentelemetry-go.git`).
+   For a stable release, push the root tag on its own before pushing the submodule tags.
+   A new root tag such as `v1.48.0` starts the release draft workflow.
+   GitHub [omits tag push events] when a single push includes more than three tags.
 
-    ```
-    git push upstream <new tag>
-    git push upstream <submodules-path/new tag>
-    ...
-    ```
+   ```
+   git push upstream <new-tag>
+   git push upstream <submodule-path>/<new-tag>
+   ...
+   ```
 
-## Sign artifacts
+[omits tag push events]: https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push
 
-To ensure we comply with CNCF best practices, we need to sign the release artifacts.
+## Draft and publish the GitHub release
 
-Download the `.tar.gz` and `.zip` archives from the [tags page](https://github.com/open-telemetry/opentelemetry-go/tags) for the new release tag.
-Both archives need to be signed with your GPG key.
+The [release draft workflow](./.github/workflows/prerelease.yml) copies the notes from the merged release PR and derives the title from the changes in `versions.yaml`.
+It also includes module-set versions listed in a newly added changelog release heading, allowing an initial version assigned before the release PR.
+It creates a GitHub release draft and uploads two full-repository source archives, `SHA256SUMS`, and a keyless Cosign verification bundle for each of those three files.
 
-You can use [this script] to verify the contents of the archives before signing them.
+To prepare a draft for a release candidate or module-path tag, or to recover a missed tag push, run the workflow from `main` and supply the existing tag.
+Use **Run workflow** in GitHub Actions or pass the tag with the GitHub CLI.
 
-To find your GPG key ID, run:
-
-```terminal
-gpg --list-secret-keys --keyid-format=long
+```sh
+gh workflow run prerelease.yml --repo open-telemetry/opentelemetry-go --ref main \
+  -f tag=v1.48.0
 ```
 
-The key ID is the 16-character string after `sec rsa4096/` (or similar).
+Replace `v1.48.0` with the release tag, including the module path for a submodule release.
+After the workflow succeeds, review the draft title and notes, confirm all six assets are present, and [verify the archives](#verify-release-archives).
+When publishing, keep release candidates marked as prereleases and reserve **Latest** for the stable root release.
+GitHub locks the assets and generates a [release attestation] when the immutable release is published.
 
-Set environment variables and sign both artifacts:
+[release attestation]: https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases
 
-```terminal
-export VERSION="<version>"  # e.g., v1.32.0
-export KEY_ID="<your-gpg-key-id>"
+## Verify release archives
 
-gpg --local-user $KEY_ID --armor --detach-sign opentelemetry-go-$VERSION.tar.gz
-gpg --local-user $KEY_ID --armor --detach-sign opentelemetry-go-$VERSION.zip
+Use the uploaded archives in the GitHub release's **Assets** list, together with `SHA256SUMS` and the three corresponding `.bundle.json` files.
+The archive base name is `opentelemetry-go-` followed by the tag with each `/` replaced by `-`.
+For example, `exporters/prometheus/v0.59.1` yields the base name `opentelemetry-go-exporters-prometheus-v0.59.1`.
+Download the files into an empty directory with the GitHub CLI.
+
+```sh
+repo=open-telemetry/opentelemetry-go
+tag=YOUR_RELEASE_TAG
+archive="opentelemetry-go-$(printf '%s' "$tag" | tr '/' '-')"
+gh release download "$tag" --repo "$repo" \
+  --pattern "${archive}.tar.gz*" --pattern "${archive}.zip*" --pattern 'SHA256SUMS*'
 ```
 
-You can verify the signatures with:
+Run the following checks with [Cosign] installed.
+The commands verify the checksum manifest using the exact signer identity for a tag push or a manual dispatch from `main`.
+They use the identity that verified the manifest to verify both archives.
+Then check the tag and commit recorded in the signed manifest and verify the archive checksums.
 
-```terminal
-gpg --verify opentelemetry-go-$VERSION.tar.gz.asc opentelemetry-go-$VERSION.tar.gz
-gpg --verify opentelemetry-go-$VERSION.zip.asc opentelemetry-go-$VERSION.zip
+```sh
+(
+  set -e
+  workflow="https://github.com/$repo/.github/workflows/prerelease.yml"
+
+  verify_bundle() {
+    cosign verify-blob --bundle "$1.bundle.json" \
+      --certificate-identity "$identity" \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com "$1"
+  }
+
+  identity="$workflow@refs/tags/$tag"
+  if manifest_verification=$(verify_bundle SHA256SUMS 2>&1); then
+    printf '%s\n' "$manifest_verification"
+  else
+    identity="$workflow@refs/heads/main"
+    verify_bundle SHA256SUMS
+  fi
+  verify_bundle "${archive}.tar.gz"
+  verify_bundle "${archive}.zip"
+
+  commit=$(gh api "repos/$repo/commits/refs/tags/$tag" --jq '.sha')
+  grep -Fx "# tag: $tag" SHA256SUMS
+  grep -Fx "# commit: $commit" SHA256SUMS
+  sha256sum --check SHA256SUMS
+)
 ```
 
-[this script]: https://github.com/MrAlias/attest-sh
-
-## Release
-
-Finally create a Release for the new `<new tag>` on GitHub.
-The release body should include all the release notes from the Changelog for this release.
-
-***IMPORTANT***: GitHub Releases are immutable once created.
-You must upload the signed artifacts (`.tar.gz`, `.tar.gz.asc`, `.zip`, and `.zip.asc`) when creating the release, as they cannot be added or modified later.
+[Cosign]: https://docs.sigstore.dev/cosign/verifying/verify/
 
 ## Post-Release
 
