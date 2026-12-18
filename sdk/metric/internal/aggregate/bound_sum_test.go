@@ -536,6 +536,41 @@ func testBoundCumulativeSum[N int64 | float64]() func(t *testing.T) {
 	}
 }
 
+func TestBoundCumulativeSumExemplarsNotReexported(t *testing.T) {
+	agg := Builder[int64]{
+		Temporality: metricdata.CumulativeTemporality,
+		ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[int64] {
+			return NewFilteredExemplarReservoir[int64](
+				exemplar.AlwaysOnFilter,
+				exemplar.NewFixedSizeReservoir(4),
+			)
+		},
+	}.BoundSum(true)
+
+	exemplars := func() []metricdata.Exemplar[int64] {
+		t.Helper()
+		var dest metricdata.Aggregation
+		require.Equal(t, 1, agg.ComputeAggregation(&dest))
+		sum, ok := dest.(metricdata.Sum[int64])
+		require.True(t, ok)
+		require.Len(t, sum.DataPoints, 1)
+		return sum.DataPoints[0].Exemplars
+	}
+
+	agg.Measure(t.Context(), 1, attribute.NewSet())
+	first := exemplars()
+	require.Len(t, first, 1)
+	assert.Equal(t, int64(1), first[0].Value)
+	assert.Empty(t, exemplars(), "idle collection after Measure")
+	assert.Empty(t, exemplars(), "second idle collection after Measure")
+
+	agg.Bind(attribute.NewSet())(t.Context(), 2)
+	second := exemplars()
+	require.Len(t, second, 1)
+	assert.Equal(t, int64(2), second[0].Value)
+	assert.Empty(t, exemplars(), "idle collection after Bind")
+}
+
 func TestBoundSumExemplarDroppedAttributes(t *testing.T) {
 	for _, temp := range []metricdata.Temporality{
 		metricdata.DeltaTemporality,

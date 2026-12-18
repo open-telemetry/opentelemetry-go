@@ -26,6 +26,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- Do not re-export exemplars already returned by an earlier collection for synchronous cumulative sums, bound cumulative sums, explicit-bucket histograms, exponential histograms, and last-value aggregations in `go.opentelemetry.io/otel/sdk/metric`. Reservoirs still keep stored exemplars. Export remembers the samples it returned, so an offer that overlaps a collection is not dropped and is not exported twice. (#9857)
 - Prevent deadlocks in `go.opentelemetry.io/otel` when a delegate's `Logger` method requests another logger through the global provider during delegate installation or logger lookup. (#9794)
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)

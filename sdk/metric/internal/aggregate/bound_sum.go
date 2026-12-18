@@ -443,9 +443,10 @@ func newBoundCumulativeSum[N int64 | float64](
 	limit int,
 	r func(attribute.Set) FilteredExemplarReservoir[N],
 ) *boundCumulativeSum[N] {
+	start := now()
 	return &boundCumulativeSum[N]{
 		monotonic: monotonic,
-		start:     now(),
+		start:     start,
 		values: boundLimitedSyncMap[boundCumulativeSumValue[N]]{
 			limitedSyncMap: limitedSyncMap[*boundEntry[boundCumulativeSumValue[N]]]{aggLimit: limit},
 		},

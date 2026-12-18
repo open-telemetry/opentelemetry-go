@@ -717,6 +717,7 @@ func newCumulativeExpoHistogram[N int64 | float64](
 	// during merge while reserving doubleBufferedCumulativeExpoHistogram for high-performance
 	// concurrent aggregation at larger max sizes.
 	if maxSize <= 2 {
+		start := now()
 		h := &lockedCumulativeExpoHistogram[N]{
 			noSum:    noSum,
 			noMinMax: noMinMax,
@@ -724,11 +725,12 @@ func newCumulativeExpoHistogram[N int64 | float64](
 			maxScale: maxScale,
 			newRes:   r,
 			values:   limitedSyncMap[*expoHistogramDataPoint[N]]{aggLimit: limit},
-			start:    now(),
+			start:    start,
 		}
 		return h.measure, h.collect
 	}
 
+	start := now()
 	h := &doubleBufferedCumulativeExpoHistogram[N]{
 		noSum:    noSum,
 		noMinMax: noMinMax,
@@ -736,7 +738,7 @@ func newCumulativeExpoHistogram[N int64 | float64](
 		maxScale: maxScale,
 		newRes:   r,
 		values:   limitedSyncMap[*doubleBufferedCumulativePoint[N]]{aggLimit: limit},
-		start:    now(),
+		start:    start,
 	}
 	return h.measure, h.collect
 }
