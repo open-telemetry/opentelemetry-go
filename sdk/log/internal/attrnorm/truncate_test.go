@@ -9,10 +9,15 @@ package attrnorm
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -743,6 +748,23 @@ func TestTruncateString(t *testing.T) {
 			},
 		},
 
+		// A non-ASCII rune or invalid byte after an ASCII prefix, so the
+		// scan resumes after the prefix.
+		{
+			name: "ASCIIPrefixThenNonASCII",
+			groups: []group{
+				{64, strings.Repeat("a", 63) + "😊z", strings.Repeat("a", 63) + "😊"},
+				{64, strings.Repeat("a", 63) + "😊", strings.Repeat("a", 63) + "😊"},
+				{10, "abcdefghij😊", "abcdefghij"},
+				{11, "abcdefghij😊k", "abcdefghij😊"},
+				{3, "ab\xffcdef", "abc"},
+				{3, "ab\xff\xffcdef", "abc"},
+				{64, strings.Repeat("a", 70) + "\xff" + "b", strings.Repeat("a", 64)},
+				{64, "\xff" + strings.Repeat("a", 65), strings.Repeat("a", 64)},
+				{64, strings.Repeat("a", 20) + "\xff" + strings.Repeat("a", 60), strings.Repeat("a", 64)},
+			},
+		},
+
 		// Edge case: truncation happens with ASCII characters only
 		{
 			name: "ASCIIOnly",
@@ -1021,6 +1043,138 @@ func nestedBenchmarkValue(depth int, leaf attribute.Value) attribute.Value {
 		}
 	}
 	return value
+}
+
+func TestTruncateDoesNotRetainInput(t *testing.T) {
+	const size = 1 << 20
+
+	t.Run("ValidUTF-8", func(t *testing.T) {
+		input := strings.Repeat("a", size)
+		got := truncate(10, input)
+		assert.Equal(t, input[:10], got)
+		assert.NotSame(t, unsafe.StringData(input), unsafe.StringData(got))
+	})
+
+	t.Run("Non-ASCII rune within the limit", func(t *testing.T) {
+		// The multi-byte rune leaves the ASCII fast path, and the limit is
+		// reached on a later valid rune.
+		input := strings.Repeat("a", 9) + "\u00e9" + strings.Repeat("b", size)
+		got := truncate(10, input)
+		assert.Equal(t, input[:11], got)
+		assert.NotSame(t, unsafe.StringData(input), unsafe.StringData(got))
+	})
+
+	t.Run("U+FFFD at the limit", func(t *testing.T) {
+		// The limit is reached on a valid U+FFFD after a multi-byte rune,
+		// which takes a second copy path.
+		input := strings.Repeat("a", 9) + "\u00e9" + "\uFFFD" + strings.Repeat("b", size)
+		got := truncate(10, input)
+		assert.Equal(t, input[:11], got)
+		assert.NotSame(t, unsafe.StringData(input), unsafe.StringData(got))
+	})
+
+	t.Run("InvalidUTF-8", func(t *testing.T) {
+		input := "\xff" + strings.Repeat("a", size)
+		assert.Equal(t, "aaaaaaaaaa", truncate(10, input))
+
+		// Sizing the rebuilt result to the input would allocate about size
+		// bytes on every call. Averaging over many calls keeps unrelated
+		// background allocations from affecting the result.
+		const runs = 50
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range runs {
+			_ = truncate(10, input)
+		}
+		runtime.ReadMemStats(&after)
+		perCall := (after.TotalAlloc - before.TotalAlloc) / runs
+		assert.Less(t, perCall, uint64(size/4))
+	})
+}
+
+func TestTruncateStringSliceDoesNotRetainInput(t *testing.T) {
+	const limit = 64
+
+	// Lengths 1 to 70 cover the fixed-size storage, the reflect path and more
+	// than 64 strings.
+	for n := 1; n <= 70; n++ {
+		inputs := make([]string, n)
+		for i := range inputs {
+			inputs[i] = strings.Repeat("a", limit+1)
+		}
+
+		value, changed := truncateStringSliceValue(limit, attribute.StringSliceValue(inputs))
+		require.True(t, changed)
+		got := value.AsStringSlice()
+		require.Len(t, got, n)
+		for i := range got {
+			assert.Equal(t, inputs[i][:limit], got[i])
+			assert.NotSame(t, unsafe.StringData(inputs[i]), unsafe.StringData(got[i]))
+		}
+	}
+}
+
+func TestTruncateStringSliceZeroLimitDoesNotRetainInput(t *testing.T) {
+	for n := 1; n <= 70; n++ {
+		inputs := make([]string, n)
+		for i := range inputs {
+			inputs[i] = strings.Repeat("a", 65)
+		}
+
+		value, changed := truncateStringSliceValue(0, attribute.StringSliceValue(inputs))
+		require.True(t, changed)
+		got := value.AsStringSlice()
+		require.Len(t, got, n)
+		for i := range got {
+			assert.Empty(t, got[i])
+			assert.NotSame(t, unsafe.StringData(inputs[i]), unsafe.StringData(got[i]))
+		}
+	}
+}
+
+func TestTruncateExtremeLimits(t *testing.T) {
+	invalid := "a\xffbc\xffd"
+
+	// Extreme limits must not panic or change a string that fits.
+	assert.Equal(t, invalid, truncate(math.MaxInt, invalid))
+	assert.Equal(t, invalid, truncate(math.MaxInt/utf8.UTFMax+1, invalid))
+	// A zero limit truncates to the empty string.
+	assert.Empty(t, truncate(0, invalid))
+	assert.Empty(t, truncate(0, "abc"))
+}
+
+func BenchmarkTruncateStringSlice(b *testing.B) {
+	const limit = 64
+	for _, n := range []int{2, 16} {
+		for _, tc := range []struct {
+			name string
+			size int
+		}{
+			{name: "Fitting", size: limit},
+			{name: "NearLimit", size: limit + 1},
+			{name: "Mixed", size: -1},
+			{name: "Invalid", size: -2},
+		} {
+			inputs := make([]string, n)
+			for i := range inputs {
+				switch tc.size {
+				case -1:
+					inputs[i] = strings.Repeat("a", limit-1) + "😊z"
+				case -2:
+					inputs[i] = "\xff" + strings.Repeat("a", limit+1)
+				default:
+					inputs[i] = strings.Repeat("a", tc.size)
+				}
+			}
+			value := attribute.StringSliceValue(inputs)
+			b.Run(fmt.Sprintf("%d/%s", n, tc.name), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_, _ = truncateStringSliceValue(limit, value)
+				}
+			})
+		}
+	}
 }
 
 func BenchmarkTruncate(b *testing.B) {
