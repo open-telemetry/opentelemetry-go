@@ -11,6 +11,6 @@ jobs:
   fossa:
     permissions:
       contents: read # for actions/checkout
-    uses: open-telemetry/shared-workflows/.github/workflows/fossa.yml@e08215a06572ffdd2d30a22f3a8117f863698371 # v0.28.0
+    uses: open-telemetry/shared-workflows/.github/workflows/fossa.yml@14acabd41ff2ba88238274d864dfbfa77cc01db2 # v0.30.0
     secrets:
       FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
