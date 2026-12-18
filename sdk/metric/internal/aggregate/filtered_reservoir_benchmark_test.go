@@ -45,15 +45,12 @@ func BenchmarkFilteredReservoirCollect(b *testing.B) {
 		inner := &seededReservoir{samples: samples}
 
 		b.Run(fmt.Sprintf("populated/%d", n), func(b *testing.B) {
-			reservoirs := make([]FilteredExemplarReservoir[int64], b.N)
-			for i := range reservoirs {
-				reservoirs[i] = NewFilteredExemplarReservoir[int64](exemplar.AlwaysOnFilter, inner)
-			}
+			res := NewFilteredExemplarReservoir[int64](exemplar.AlwaysOnFilter, inner).(*filteredExemplarReservoir[int64])
 			dest := make([]exemplar.Exemplar, 0, n)
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
+				res.exported = nil
 				dest = dest[:0]
-				reservoirs[i].Collect(&dest)
+				res.Collect(&dest)
 			}
 		})
 
@@ -61,8 +58,7 @@ func BenchmarkFilteredReservoirCollect(b *testing.B) {
 			res := NewFilteredExemplarReservoir[int64](exemplar.AlwaysOnFilter, inner)
 			dest := make([]exemplar.Exemplar, 0, n)
 			res.Collect(&dest)
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				dest = dest[:0]
 				res.Collect(&dest)
 			}

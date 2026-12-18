@@ -93,6 +93,10 @@ func (f *filteredExemplarReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
 		defer f.reservoirMux.Unlock()
 	}
 	f.reservoir.Collect(dest)
+	if len(*dest) == 0 {
+		f.exported = nil
+		return
+	}
 
 	prior := f.exported
 	next := make(map[exportedKey]struct{}, len(*dest))

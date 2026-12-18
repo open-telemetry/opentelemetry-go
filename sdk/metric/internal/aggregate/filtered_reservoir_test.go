@@ -235,6 +235,28 @@ func (r *pausingReservoir) Collect(dest *[]exemplar.Exemplar) {
 	*dest = out
 }
 
+func TestFilteredReservoirEmptySnapshotResetsExported(t *testing.T) {
+	samples := []exemplar.Exemplar{{
+		Time:  time.Unix(1, 0),
+		Value: exemplar.NewValue[int64](1),
+	}}
+	inner := &seededReservoir{samples: samples}
+	res := NewFilteredExemplarReservoir[int64](exemplar.AlwaysOnFilter, inner).(*filteredExemplarReservoir[int64])
+
+	var dest []exemplar.Exemplar
+	res.Collect(&dest)
+	require.Len(t, dest, 1)
+
+	inner.samples = nil
+	res.Collect(&dest)
+	require.Empty(t, dest)
+	require.Nil(t, res.exported)
+
+	inner.samples = samples
+	res.Collect(&dest)
+	require.Len(t, dest, 1)
+}
+
 func TestFilteredReservoirDoesNotDropExemplarOfferedAcrossCollection(t *testing.T) {
 	inner := &pausingReservoir{
 		entered: make(chan struct{}),
