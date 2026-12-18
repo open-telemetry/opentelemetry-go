@@ -57,8 +57,6 @@ func newPipeline(
 		resource:         res,
 		reader:           reader,
 		views:            views,
-		int64Measures:    map[observableID[int64]][]aggregate.Measure[int64]{},
-		float64Measures:  map[observableID[float64]][]aggregate.Measure[float64]{},
 		exemplarFilter:   exemplarFilter,
 		cardinalityLimit: cardinalityLimit,
 		viewMatchingMode: viewMatchingMode,
@@ -79,51 +77,12 @@ type pipeline struct {
 	views  []View
 
 	sync.Mutex
-	// int64Measures and float64Measures hold the measures of each observable
-	// instrument for this pipeline. They are guarded by the embedded Mutex
-	// and must only be read through observeInt64 and observeFloat64.
-	int64Measures    map[observableID[int64]][]aggregate.Measure[int64]
-	float64Measures  map[observableID[float64]][]aggregate.Measure[float64]
 	aggregations     map[instrumentation.Scope][]instrumentSync
 	callbacks        []func(context.Context) error
 	multiCallbacks   list.List
 	exemplarFilter   exemplar.Filter
 	cardinalityLimit int
 	viewMatchingMode viewMatchingMode
-}
-
-// addInt64Measure adds a new int64 measure to the pipeline for each observer.
-func (p *pipeline) addInt64Measure(id observableID[int64], m []aggregate.Measure[int64]) {
-	p.Lock()
-	defer p.Unlock()
-	p.int64Measures[id] = m
-}
-
-// addFloat64Measure adds a new float64 measure to the pipeline for each observer.
-func (p *pipeline) addFloat64Measure(id observableID[float64], m []aggregate.Measure[float64]) {
-	p.Lock()
-	defer p.Unlock()
-	p.float64Measures[id] = m
-}
-
-// observeInt64 records v with attrs on every measure registered for id.
-//
-// It must only be called from a callback that is run by produce. produce holds
-// the pipeline lock for the whole time its callbacks run, so the measure map is
-// safe to read without locking here. Locking again would deadlock.
-func (p *pipeline) observeInt64(ctx context.Context, id observableID[int64], v int64, attrs attribute.Set) {
-	for _, m := range p.int64Measures[id] {
-		m(ctx, v, attrs)
-	}
-}
-
-// observeFloat64 records v with attrs on every measure registered for id.
-//
-// It has the same locking requirements as observeInt64.
-func (p *pipeline) observeFloat64(ctx context.Context, id observableID[float64], v float64, attrs attribute.Set) {
-	for _, m := range p.float64Measures[id] {
-		m(ctx, v, attrs)
-	}
 }
 
 // addSync adds the instrumentSync to pipeline p with scope. This method is not

@@ -324,8 +324,12 @@ type observable[N int64 | float64] struct {
 	metric.Observable
 	observableID[N]
 
-	meter           *meter
-	measures        measures[N]
+	meter    *meter
+	measures measures[N]
+	// pipeMeasures holds the measures of this observable for each pipeline.
+	// It is only written while the observable is being created, before it
+	// is shared, and is read-only afterwards.
+	pipeMeasures    map[*pipeline][]aggregate.Measure[N]
 	dropAggregation bool
 }
 
@@ -347,8 +351,13 @@ func (o *observable[N]) observe(val N, s attribute.Set) {
 	o.measures.observe(val, s)
 }
 
-func (o *observable[N]) appendMeasures(meas []aggregate.Measure[N]) {
+// appendMeasures adds meas, the measures of this observable for pipeline p.
+func (o *observable[N]) appendMeasures(p *pipeline, meas []aggregate.Measure[N]) {
 	o.measures = append(o.measures, meas...)
+	if o.pipeMeasures == nil {
+		o.pipeMeasures = make(map[*pipeline][]aggregate.Measure[N])
+	}
+	o.pipeMeasures[p] = meas
 }
 
 type measures[N int64 | float64] []aggregate.Measure[N]

@@ -216,6 +216,45 @@ func TestObserveConcurrentSafeWithRegisterUnregisterCollect(t *testing.T) {
 	wg.Wait()
 }
 
+// Each pipeline must record observations only into its own measures, and an
+// observable that is dropped by one reader must not affect the others.
+func TestObservePerPipelineMeasures(t *testing.T) {
+	keep := NewManualReader()
+	drop := NewManualReader(WithAggregationSelector(func(InstrumentKind) Aggregation {
+		return AggregationDrop{}
+	}))
+	provider := NewMeterProvider(WithReader(keep), WithReader(drop))
+	meter := provider.Meter("per-pipeline")
+
+	gauge, err := meter.Int64ObservableGauge("gauge")
+	require.NoError(t, err)
+
+	obs, ok := gauge.(int64Observable)
+	require.True(t, ok)
+	pipes := obs.meter.pipes
+	require.Len(t, pipes, 2)
+	assert.NotEmpty(t, obs.pipeMeasures[pipes[0]], "kept pipeline must have measures")
+	assert.Empty(t, obs.pipeMeasures[pipes[1]], "dropped pipeline must have no measures")
+
+	_, err = meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		o.ObserveInt64(gauge, 7)
+		return nil
+	}, gauge)
+	require.NoError(t, err)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, keep.Collect(t.Context(), &rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+	require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
+	g := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Gauge[int64])
+	require.Len(t, g.DataPoints, 1)
+	assert.Equal(t, int64(7), g.DataPoints[0].Value)
+
+	var rm2 metricdata.ResourceMetrics
+	require.NoError(t, drop.Collect(t.Context(), &rm2))
+	assert.Empty(t, rm2.ScopeMetrics)
+}
+
 func TestCallbackUnregisterConcurrency(t *testing.T) {
 	reader := NewManualReader()
 	provider := NewMeterProvider(WithReader(reader))
