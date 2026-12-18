@@ -713,13 +713,8 @@ func TestConfig(t *testing.T) {
 
 	t.Run("WithTimeout bounds retry", func(t *testing.T) {
 		const queued = 1000
-		rCh := make(chan exportResult, queued)
-		for range queued {
-			rCh <- exportResult{Err: &httpResponseError{
-				Status: http.StatusServiceUnavailable,
-				Err:    errors.New("unavailable"),
-			}}
-		}
+		const primingAttempts = 100
+		rCh := make(chan exportResult, queued+primingAttempts)
 		exp, coll := factoryFunc("", rCh,
 			WithTimeout(50*time.Millisecond),
 			WithRetry(RetryConfig{
@@ -734,8 +729,55 @@ func TestConfig(t *testing.T) {
 		t.Cleanup(func() { close(rCh) })
 		t.Cleanup(func() { require.NoError(t, exp.Shutdown(ctx)) })
 
+		// The first request can take longer than the timeout on a slow
+		// machine (connecting, cold code paths). Export until one export
+		// succeeds so that the export below spends its timeout on retries.
+		for i := 0; ; i++ {
+			require.Less(t, i, primingAttempts, "priming export never succeeded")
+			rCh <- exportResult{}
+			if exp.Export(ctx, make([]log.Record, 1)) == nil {
+				break
+			}
+		}
+		// Drop the results the priming requests did not use.
+	drain:
+		for {
+			select {
+			case <-rCh:
+			default:
+				break drain
+			}
+		}
+		for range queued {
+			rCh <- exportResult{Err: &httpResponseError{
+				Status: http.StatusServiceUnavailable,
+				Err:    errors.New("unavailable"),
+			}}
+		}
+
+		// A timed-out priming request can still reach the collector later and
+		// take a queued result, so the checks below count only requests that
+		// carry the data of this export.
+		const boundedEventName = "bounded"
+		// boundedRequests returns the number of requests of this export the
+		// collector stored since the last call.
+		boundedRequests := func() int {
+			var stored int
+			for _, rl := range coll.Collect().Dump() {
+				for _, sl := range rl.GetScopeLogs() {
+					for _, lr := range sl.GetLogRecords() {
+						if lr.GetEventName() == boundedEventName {
+							stored++
+						}
+					}
+				}
+			}
+			return stored
+		}
+		records := make([]log.Record, 1)
+		records[0].SetEventName(boundedEventName)
 		start := time.Now()
-		err := exp.Export(ctx, make([]log.Record, 1))
+		err := exp.Export(ctx, records)
 		elapsed := time.Since(start)
 
 		require.Error(t, err)
@@ -743,12 +785,12 @@ func TestConfig(t *testing.T) {
 			assert.ErrorContains(t, err, "exporter export timeout")
 		}
 		assert.Less(t, elapsed, 5*time.Second, "export retried until MaxElapsedTime")
-		assert.NotEqual(t, queued, len(rCh), "collector received no requests")
+		assert.Positive(t, boundedRequests(), "collector received no requests")
 
 		time.Sleep(50 * time.Millisecond)
-		remaining := len(rCh)
+		_ = boundedRequests() // Discard requests still in flight when Export returned.
 		time.Sleep(50 * time.Millisecond)
-		assert.Len(t, rCh, remaining, "requests continued after the export timeout")
+		assert.Zero(t, boundedRequests(), "requests continued after the export timeout")
 	})
 
 	t.Run("WithHTTPClient ignores WithTimeout", func(t *testing.T) {
