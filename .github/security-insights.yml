@@ -1,0 +1,273 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+header:
+  schema-version: 2.0.0
+  last-updated: '2026-12-17'
+  last-reviewed: '2026-12-17'
+  url: https://raw.githubusercontent.com/open-telemetry/opentelemetry-go/main/.github/security-insights.yml
+  project-si-source: https://raw.githubusercontent.com/open-telemetry/.github/main/security-insights.yml
+  comment: |
+    Security information for the OpenTelemetry Go API, SDK, exporters, and
+    related modules maintained in this repository. Instrumentation libraries
+    and extensions maintained in opentelemetry-go-contrib are covered by that
+    repository.
+
+repository:
+  url: https://github.com/open-telemetry/opentelemetry-go
+  status: active
+  accepts-change-request: true
+  accepts-automated-change-request: true
+  bug-fixes-only: false
+  no-third-party-packages: false
+  core-team:
+    - name: Damien Mathieu
+      affiliation: Elastic
+      social: https://github.com/dmathieu
+      primary: false
+    - name: David Ashpole
+      affiliation: Google
+      social: https://github.com/dashpole
+      primary: true
+    - name: Puneet Singh
+      affiliation: Independent
+      social: https://github.com/ps-mir
+      primary: false
+    - name: Robert Pająk
+      affiliation: Splunk
+      social: https://github.com/pellared
+      primary: false
+    - name: Sam Xie
+      affiliation: Splunk
+      social: https://github.com/XSAM
+      primary: false
+    - name: Tyler Yahn
+      affiliation: Splunk
+      social: https://github.com/MrAlias
+      primary: false
+  documentation:
+    contributing-guide: https://github.com/open-telemetry/opentelemetry-go/blob/main/CONTRIBUTING.md
+    dependency-management-policy: https://github.com/open-telemetry/opentelemetry-go/blob/main/CONTRIBUTING.md#dependencies
+    governance: https://github.com/open-telemetry/opentelemetry-go/blob/main/CONTRIBUTING.md#approvers-and-maintainers
+    review-policy: https://github.com/open-telemetry/opentelemetry-go/blob/main/CONTRIBUTING.md#how-to-get-prs-merged
+    security-policy: https://github.com/open-telemetry/opentelemetry-go/security/policy
+  license:
+    url: https://github.com/open-telemetry/opentelemetry-go/blob/main/LICENSE
+    expression: Apache-2.0
+  release:
+    automated-pipeline: false
+    changelog: https://github.com/open-telemetry/opentelemetry-go/blob/main/CHANGELOG.md
+    distribution-points:
+      - uri: https://github.com/open-telemetry/opentelemetry-go/releases
+        comment: GitHub releases with GPG-signed source archives.
+      - uri: pkg:golang/go.opentelemetry.io/otel
+        comment: Core OpenTelemetry Go API and packages module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/bridge/opencensus
+        comment: OpenCensus bridge Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/bridge/opencensus/test
+        comment: OpenCensus bridge test Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/bridge/opentracing
+        comment: OpenTracing bridge Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc
+        comment: OTLP/gRPC logs exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp
+        comment: OTLP/HTTP logs exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc
+        comment: OTLP/gRPC metrics exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp
+        comment: OTLP/HTTP metrics exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace
+        comment: OTLP trace exporter shared Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc
+        comment: OTLP/gRPC trace exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp
+        comment: OTLP/HTTP trace exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/prometheus
+        comment: Prometheus metrics exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/stdout/stdoutlog
+        comment: Stdout logs exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/stdout/stdoutmetric
+        comment: Stdout metrics exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/stdout/stdouttrace
+        comment: Stdout trace exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/exporters/zipkin
+        comment: Zipkin trace exporter Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/log
+        comment: OpenTelemetry Go Logs API module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/log/logtest
+        comment: OpenTelemetry Go Logs API testing utilities module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/metric
+        comment: OpenTelemetry Go Metrics API module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/metric/x
+        comment: Experimental OpenTelemetry Go Metrics API extensions module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/schema
+        comment: OpenTelemetry schema package Go module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/sdk
+        comment: OpenTelemetry Go SDK module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/sdk/log
+        comment: OpenTelemetry Go Logs SDK module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/sdk/log/logtest
+        comment: OpenTelemetry Go Logs SDK testing utilities module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/sdk/metric
+        comment: OpenTelemetry Go Metrics SDK module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/sdk/metric/x
+        comment: Experimental OpenTelemetry Go Metrics SDK extensions module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/sdk/trace/x
+        comment: Experimental OpenTelemetry Go Trace SDK extensions module.
+      - uri: pkg:golang/go.opentelemetry.io/otel/trace
+        comment: OpenTelemetry Go Trace API module.
+  security:
+    assessments:
+      self:
+        evidence: https://github.com/open-telemetry/opentelemetry-go/blob/main/THREAT_MODEL.md
+        date: '2026-12-03'
+        comment: |
+          Security scope and vulnerability handling follow the OpenTelemetry
+          security policy, with repository-specific threat modeling documented
+          in THREAT_MODEL.md. No formal OpenSSF self-assessment has been
+          completed yet.
+      third-party:
+        - name: 7ASecurity OpenTelemetry Security Audit
+          evidence: https://7asecurity.com/reports/pentest-report-opentelemetry.pdf
+          date: '2024-07-22'
+          comment: |
+            Independent penetration test and whitebox security review by
+            7ASecurity (facilitated by OSTIF and funded by CNCF) covering
+            OpenTelemetry repositories including opentelemetry-go.
+    tools:
+      - name: CodeQL
+        type: SAST
+        rulesets:
+          - default
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+        comment: |
+          CodeQL static analysis runs on pull requests, pushes to main,
+          scheduled runs, and manual workflow dispatches using
+          https://github.com/open-telemetry/opentelemetry-go/blob/main/.github/workflows/codeql-analysis.yml.
+      - name: golangci-lint
+        type: SAST
+        rulesets:
+          - https://github.com/open-telemetry/opentelemetry-go/blob/main/.golangci.yml
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+        comment: |
+          Static analysis runs in CI and locally via make lint.
+      - name: zizmor
+        type: SAST
+        rulesets:
+          - default
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+        comment: |
+          GitHub Actions workflow security analysis runs on pull requests,
+          pushes to main, weekly schedules, and manual dispatches using
+          https://github.com/open-telemetry/opentelemetry-go/blob/main/.github/workflows/zizmor.yml.
+      - name: govulncheck
+        type: SCA
+        rulesets:
+          - default
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+        comment: |
+          govulncheck runs in CI across repository modules to detect known
+          vulnerabilities in Go dependencies and reachable code paths using
+          https://github.com/open-telemetry/opentelemetry-go/blob/main/.github/workflows/ci.yml.
+      - name: FOSSA
+        type: SCA
+        rulesets:
+          - default
+        integration:
+          adhoc: false
+          ci: true
+          release: false
+        results: {}
+        comment: |
+          License and dependency analysis runs on pushes to main using
+          https://github.com/open-telemetry/opentelemetry-go/blob/main/.github/workflows/fossa.yml.
+      - name: Renovate
+        type: SCA
+        rulesets:
+          - https://github.com/open-telemetry/opentelemetry-go/blob/main/renovate.json
+        integration:
+          adhoc: true
+          ci: false
+          release: false
+        results: {}
+        comment: |
+          Automated dependency updates for Go modules, GitHub Actions,
+          Dockerfiles, and tooling dependencies.
+      - name: Dependabot
+        type: SCA
+        rulesets:
+          - default
+        integration:
+          adhoc: true
+          ci: false
+          release: false
+        results: {}
+        comment: |
+          GitHub Dependabot security updates are enabled for the repository.
+      - name: OSS-Fuzz
+        type: fuzzing
+        rulesets:
+          - default
+        integration:
+          adhoc: true
+          ci: false
+          release: false
+        results: {}
+        comment: |
+          Continuous fuzz testing via OSS-Fuzz. See
+          https://github.com/google/oss-fuzz/tree/master/projects/opentelemetry-go.
+      - name: OpenSSF Scorecard
+        type: other
+        rulesets:
+          - default
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+        comment: |
+          Supply-chain security checks run on pushes to main, weekly schedules,
+          and branch protection changes using
+          https://github.com/open-telemetry/opentelemetry-go/blob/main/.github/workflows/scorecard.yml.
+      - name: GitHub Secret Scanning
+        type: secret
+        rulesets:
+          - default
+        integration:
+          adhoc: true
+          ci: false
+          release: false
+        results: {}
+        comment: |
+          GitHub native secret scanning and push protection are enabled for the
+          repository.
+      - name: Anthropic OSS Scanner
+        type: other
+        rulesets:
+          - https://github.com/open-telemetry/opentelemetry-go/blob/main/THREAT_MODEL.md
+        integration:
+          adhoc: true
+          ci: false
+          release: false
+        results: {}
+        comment: |
+          Automated vulnerability scanning via Anthropic OSS Scanner. See
+          https://github.com/anthropics/oss-scanner/blob/main/projects/opentelemetry-go/project.yaml
+          and the offline test environment validated in
+          https://github.com/open-telemetry/opentelemetry-go/blob/main/.github/workflows/oss-scanner.yml.
