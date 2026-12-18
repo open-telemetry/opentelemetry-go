@@ -702,6 +702,21 @@ force flushing telemetry, shutting down a signal provider) the context cancellat
 should be honored. This means all work done on behalf of the user provided context
 should be canceled.
 
+### Panics
+
+A branch that the exported API cannot reach should panic when a fallback
+would silently produce incorrect results. For example, `hashValue` switches on
+`attribute.Value.Type()`, and only the `attribute` package can set the type a
+`Value` carries. Reaching its `default` case means an internal bug, such as a
+new `attribute.Type` without its hashing implementation, and a fallback hash
+could make distinct attribute sets compare equal.
+
+This section does not decide how code handles invalid values that a caller
+builds with the exported API.
+
+Adding or removing a panic needs agreement from the maintainers and
+approvers on the pull request.
+
 ### Observability
 
 OpenTelemetry Go SDK components should be instrumented to enable users observability for the health and performance of the telemetry pipeline itself.
