@@ -1638,3 +1638,79 @@ func TestParseDuplicateKeyByteLimit(t *testing.T) {
 		assert.Equal(t, "0123456789abcdef\uFFFD", b.Member("c").Value())
 	})
 }
+
+func TestEncodedMemberLenMatchesMemberString(t *testing.T) {
+	testcases := []struct {
+		name     string
+		member   Member
+		wantSize int
+	}{
+		{
+			name:     "plain",
+			member:   Member{key: "key", value: "value", hasData: true},
+			wantSize: len("key=value"),
+		},
+		{
+			name:     "percent-escaped",
+			member:   Member{key: "key", value: "a b%c,d=e", hasData: true},
+			wantSize: len("key=a%20b%25c%2Cd=e"),
+		},
+		{
+			name:     "invalid UTF-8",
+			member:   Member{key: "key", value: "aa\uFFFDcc", hasData: true},
+			wantSize: len("key=aa%EF%BF%BDcc"),
+		},
+		{
+			name:     "metadata",
+			member:   Member{key: "key", value: "value", metadata: "prop=value;flag", hasData: true},
+			wantSize: len("key=value;prop=value;flag"),
+		},
+		{
+			name:     "percent-escaped with metadata",
+			member:   Member{key: "key", value: "a b", metadata: "prop=value", hasData: true},
+			wantSize: len("key=a%20b;prop=value"),
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotString := tc.member.String()
+			require.NotEmpty(t, gotString)
+			assert.Len(t, gotString, tc.wantSize)
+			assert.Equal(t, len(gotString), encodedMemberLen(tc.member.key, tc.member.value, tc.member.metadata))
+		})
+	}
+}
+
+func TestParseDuplicateMetadataByteLimit(t *testing.T) {
+	t.Run("overwriting with metadata exceeds byte limit", func(t *testing.T) {
+		// Raw length: "a=" + 8161*'v' (8163) + ",b=1;p=a" (8) +
+		// ",b=%ff%ff;p=longer" (18) = 8189 <= 8192.
+		// The overwritten member encodes to ",b=%EF%BF%BD%EF%BF%BD;p=longer"
+		// (30 bytes), so 8163 + 30 = 8193 > 8192.
+		base := "a=" + strings.Repeat("v", 8161)
+		in := base + ",b=1;p=a,b=%ff%ff;p=longer"
+		require.LessOrEqual(t, len(in), maxBytesPerBaggageString)
+
+		b, err := Parse(in)
+		assert.ErrorIs(t, err, errBaggageBytes)
+		assert.LessOrEqual(t, len(b.String()), maxBytesPerBaggageString)
+		require.Equal(t, "1", b.Member("b").Value())
+		assert.Equal(t, "p=a", b.Member("b").metadata)
+	})
+
+	t.Run("overwriting with metadata at exact byte limit succeeds", func(t *testing.T) {
+		// Raw length: "a=" + 8160*'v' (8162) + ",b=1;p=a" (8) +
+		// ",b=%ff%ff;p=longer" (18) = 8188 <= 8192.
+		// Encoded length: 8162 + ",b=%EF%BF%BD%EF%BF%BD;p=longer" (30) = 8192.
+		base := "a=" + strings.Repeat("v", 8160)
+		in := base + ",b=1;p=a,b=%ff%ff;p=longer"
+		require.LessOrEqual(t, len(in), maxBytesPerBaggageString)
+
+		b, err := Parse(in)
+		require.NoError(t, err)
+		assert.Len(t, b.String(), maxBytesPerBaggageString)
+		require.Equal(t, "\uFFFD\uFFFD", b.Member("b").Value())
+		assert.Equal(t, "p=longer", b.Member("b").metadata)
+	})
+}

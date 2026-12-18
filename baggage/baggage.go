@@ -751,6 +751,12 @@ func (b Baggage) Len() int {
 // specification. This could happen for a UTF-8 key, as it may contain
 // invalid characters.
 func (b Baggage) String() string {
+	if len(b.list) == 1 {
+		for k, v := range b.list {
+			return memberFromItem(k, v).String()
+		}
+	}
+
 	var sb strings.Builder
 	for k, v := range b.list {
 		// Ignore members that can not be encoded.
