@@ -398,8 +398,8 @@ func normAttr(attr attribute.KeyValue, depthLimit, lengthLimit int) attribute.Ke
 //
 // The only supported SpanEndOptions are [trace.WithTimestamp] and [trace.WithStackTrace].
 // If this method is called while panicking and panic recording is not disabled
-// on the TracerProvider, an error event is added to the Span before ending it
-// and the panic is continued.
+// on the TracerProvider, an error event is recorded for the panic as the span
+// ends and the panic is continued.
 func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 	// Do not start by checking if the span is being recorded which requires
 	// acquiring a lock. Make a minimal check that the span is not nil.
@@ -419,10 +419,23 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 	}
 
 	config := trace.NewSpanEndConfig(options...)
+	// Setting endTime to non-zero marks the span as ended and not recording.
+	// It is set before s.mu is released so a concurrent or reentrant call to
+	// End returns early instead of ending the span again.
+	if config.Timestamp().IsZero() {
+		s.endTime = et
+	} else {
+		s.endTime = config.Timestamp()
+	}
+	executionTracerTaskEnd := s.executionTracerTaskEnd
+	s.mu.Unlock()
+
 	if !s.tracer.provider.panicRecordingDisabled {
 		if recovered := recover(); recovered != nil {
 			// Record but don't stop the panic.
 			defer panic(recovered)
+			// The panic value is formatted without holding s.mu as its Error
+			// or String method may call methods of this span.
 			opts := []trace.EventOption{
 				trace.WithAttributes(
 					semconv.ExceptionType(typeStr(reflect.TypeOf(recovered))),
@@ -436,23 +449,15 @@ func (s *recordingSpan) End(options ...trace.SpanEndOption) {
 				))
 			}
 
+			s.mu.Lock()
 			s.addEvent(semconv.ExceptionEventName, opts...)
+			s.mu.Unlock()
 		}
 	}
 
-	if s.executionTracerTaskEnd != nil {
-		s.mu.Unlock()
-		s.executionTracerTaskEnd()
-		s.mu.Lock()
+	if executionTracerTaskEnd != nil {
+		executionTracerTaskEnd()
 	}
-
-	// Setting endTime to non-zero marks the span as ended and not recording.
-	if config.Timestamp().IsZero() {
-		s.endTime = et
-	} else {
-		s.endTime = config.Timestamp()
-	}
-	s.mu.Unlock()
 
 	if s.tracer.inst.Enabled() {
 		ctx := s.origCtx

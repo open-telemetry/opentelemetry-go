@@ -1205,6 +1205,35 @@ func TestRecordingSpanRuntimeTracerTaskEnd(t *testing.T) {
 	}
 }
 
+func TestRecordingSpanRuntimeTracerTaskEndConcurrentSafe(t *testing.T) {
+	te := NewTestExporter()
+	tp := NewTracerProvider(WithSyncer(te), WithSampler(AlwaysSample()))
+	_, apiSpan := tp.Tracer("TestRecordingSpanRuntimeTracerTaskEndConcurrentSafe").Start(t.Context(), "foo")
+	s, ok := apiSpan.(*recordingSpan)
+	require.True(t, ok, "recording span not returned from always sampled Tracer")
+
+	var taskEnds atomic.Uint64
+	firstTaskEndStarted := make(chan struct{})
+	releaseFirstTaskEnd := make(chan struct{})
+	s.executionTracerTaskEnd = func() {
+		if taskEnds.Add(1) == 1 {
+			close(firstTaskEndStarted)
+			<-releaseFirstTaskEnd
+		}
+	}
+
+	var firstEnd sync.WaitGroup
+	firstEnd.Go(func() { s.End() })
+	// End the span again while the first End is ending the runtime trace task.
+	<-firstTaskEndStarted
+	s.End()
+	close(releaseFirstTaskEnd)
+	firstEnd.Wait()
+
+	assert.Equal(t, uint64(1), taskEnds.Load(), "runtime trace task ends")
+	assert.Equal(t, 1, te.Len(), "exported spans")
+}
+
 func TestCustomStartEndTime(t *testing.T) {
 	te := NewTestExporter()
 	tp := NewTracerProvider(WithSyncer(te), WithSampler(AlwaysSample()))
@@ -1957,6 +1986,53 @@ func TestSpanCapturesPanicWithStackTrace(t *testing.T) {
 		"%q not prefixed with go.opentelemetry.io/otel/sdk/trace.(*recordingSpan).End",
 		gotStackTraceFunctionName[3],
 	)
+}
+
+// reentrantPanic is a panic value whose Error method uses the span it panics
+// through.
+type reentrantPanic struct{ span trace.Span }
+
+func (p reentrantPanic) Error() string {
+	p.span.AddEvent("formatting panic value")
+	return "reentrant panic"
+}
+
+func TestSpanCapturesReentrantPanic(t *testing.T) {
+	te := NewTestExporter()
+	tp := NewTracerProvider(WithSyncer(te), WithResource(resource.Empty()))
+	_, span := tp.Tracer("CatchPanic").Start(
+		t.Context(),
+		"span",
+	)
+
+	// End runs in its own goroutine so a deadlock fails this test instead of
+	// hanging the test binary.
+	rePanickedWithOriginal := make(chan bool, 1)
+	go func() {
+		defer func() {
+			_, isOriginal := recover().(reentrantPanic)
+			rePanickedWithOriginal <- isOriginal
+		}()
+		defer span.End()
+		panic(reentrantPanic{span})
+	}()
+
+	select {
+	case isOriginal := <-rePanickedWithOriginal:
+		assert.True(t, isOriginal, "End did not re-panic with the original value")
+	case <-time.After(5 * time.Second):
+		t.Fatal("span.End deadlocked while recording the panic")
+	}
+
+	spans := te.Spans()
+	require.Len(t, spans, 1)
+	// The AddEvent from Error() is dropped: the span has already ended.
+	require.Len(t, spans[0].Events(), 1)
+	assert.Equal(t, semconv.ExceptionEventName, spans[0].Events()[0].Name)
+	assert.Equal(t, []attribute.KeyValue{
+		semconv.ExceptionType("go.opentelemetry.io/otel/sdk/trace.reentrantPanic"),
+		semconv.ExceptionMessage("reentrant panic"),
+	}, spans[0].Events()[0].Attributes)
 }
 
 func TestReadOnlySpan(t *testing.T) {
