@@ -261,6 +261,74 @@ func TestBoundHotColdMapPin(t *testing.T) {
 	m.Clear(readIdx)
 }
 
+func TestBoundHotColdMapPinWhileDraining(t *testing.T) {
+	initVal := func(v *testPinVal, attr attribute.Set) {
+		v.attrs = attr
+	}
+
+	var m boundHotColdMap[testPinVal]
+	m.init(3) // 2 concrete + 1 overflow
+
+	attr1 := attribute.NewSet(attribute.String("k", "1"))
+	attr2 := attribute.NewSet(attribute.String("k", "2"))
+	lazy1 := newLazyFilteredAttributes(attr1, nil)
+	lazy2 := newLazyFilteredAttributes(attr2, nil)
+
+	// Record unbound attr1 in buffer 0 and hold it in flight across startDrainLocked.
+	h := m.start()
+	u1 := m.hot(h).LoadOrStoreAttr(lazy1, initVal)
+	u1.measured.Store(true)
+
+	m.pinMux.Lock()
+	readIdx, startedCount := m.startDrainLocked()
+	m.pinMux.Unlock()
+
+	// Pinning attr1 while buffer 0 is draining must not overwrite or alias u1 in cold.
+	entries1 := m.pin(lazy1, initVal)
+	assert.NotSame(t, u1, entries1[readIdx])
+	stillU1, ok := m.hotColdValMap[readIdx].Load(attr1.Equivalent())
+	require.True(t, ok)
+	assert.Same(t, u1, stillU1, "draining unbound entry must remain intact in cold map")
+
+	// Repeated pin of attr1 while still draining must return the exact same entries.
+	entries1Dup := m.pin(lazy1, initVal)
+	assert.Same(t, entries1[0], entries1Dup[0])
+	assert.Same(t, entries1[1], entries1Dup[1])
+
+	// A panicking initValue during drain must leave both hot and pendingCold untouched.
+	var panicCalls int
+	assert.PanicsWithValue(t, "cold panic", func() {
+		m.pin(lazy2, func(v *testPinVal, attr attribute.Set) {
+			panicCalls++
+			if panicCalls == 2 {
+				panic("cold panic")
+			}
+			v.attrs = attr
+		})
+	})
+	_, loadedInHot := m.hotColdValMap[1-readIdx].Load(attr2.Equivalent())
+	assert.False(t, loadedInHot)
+
+	// Finish in-flight writer, clear unbound entries, and flush deferred cold pins.
+	m.done(h)
+	m.waitCold(readIdx, startedCount)
+
+	m.pinMux.Lock()
+	cold := &m.hotColdValMap[readIdx]
+	cold.lenMux.Lock()
+	cold.Delete(attr1.Equivalent())
+	cold.len--
+	m.finishDrainLocked(cold)
+	coldLen := cold.len
+	cold.lenMux.Unlock()
+	m.pinMux.Unlock()
+
+	assert.Equal(t, 1, coldLen)
+	installed, ok := m.hotColdValMap[readIdx].Load(attr1.Equivalent())
+	require.True(t, ok)
+	assert.Same(t, entries1[readIdx], installed)
+}
+
 func TestBoundSum(t *testing.T) {
 	c := new(clock)
 	t.Cleanup(c.Register())

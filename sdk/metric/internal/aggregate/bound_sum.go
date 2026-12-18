@@ -195,12 +195,20 @@ func (m *boundLimitedSyncMap[V]) Clear() {
 	m.overflow.Store(m.boundOverflow && m.atLimitLocked())
 }
 
+type pendingColdPin[V any] struct {
+	d        attribute.Distinct
+	entry    *boundEntry[V]
+	overflow bool
+}
+
 // boundHotColdMap manages two [boundLimitedSyncMap] instances for delta
 // aggregations with bound instrument handles.
 type boundHotColdMap[V any] struct {
 	hotColdWaitGroup
 	pinMux        sync.Mutex
 	hotColdValMap [2]boundLimitedSyncMap[V]
+	draining      bool
+	pendingCold   []pendingColdPin[V]
 }
 
 func (m *boundHotColdMap[V]) init(limit int) {
@@ -216,6 +224,38 @@ func (m *boundHotColdMap[V]) Clear(readIdx coldIdx) {
 	m.hotColdValMap[readIdx].Clear()
 }
 
+// startDrainLocked swaps the hot and cold buffers and marks the old buffer as
+// draining so concurrent pin calls defer cold-buffer insertion until
+// finishDrainLocked runs. Callers must hold pinMux and serialize collection
+// cycles so waitCold and finishDrainLocked complete before the next
+// startDrainLocked call.
+func (m *boundHotColdMap[V]) startDrainLocked() (coldIdx, uint64) {
+	readIdx, startedCount := m.swapHot()
+	m.draining = true
+	return readIdx, startedCount
+}
+
+// finishDrainLocked updates overflow tracking, applies any cold-buffer pins
+// deferred while cold was draining, and clears the draining state. Caller must
+// hold pinMux and cold.lenMux after clearing unbound entries from cold.
+func (m *boundHotColdMap[V]) finishDrainLocked(cold *boundLimitedSyncMap[V]) {
+	cold.hasOverflowEntry = cold.boundOverflow
+	for _, p := range m.pendingCold {
+		if _, loaded := cold.Load(p.d); !loaded {
+			cold.Store(p.d, p.entry)
+			cold.len++
+		}
+		if p.overflow {
+			cold.boundOverflow = true
+			cold.hasOverflowEntry = true
+		}
+	}
+	clear(m.pendingCold)
+	m.pendingCold = m.pendingCold[:0]
+	m.draining = false
+	cold.overflow.Store(cold.boundOverflow && cold.atLimitLocked())
+}
+
 func (m *boundHotColdMap[V]) pin(
 	lazy lazyFilteredAttributes,
 	initValue func(*V, attribute.Set),
@@ -225,6 +265,10 @@ func (m *boundHotColdMap[V]) pin(
 
 	h := m.start()
 	defer m.done(h)
+
+	if m.draining {
+		return m.pinWhileDrainingLocked(h, lazy, initValue)
+	}
 
 	// Lock both buffers in canonical index order (0 then 1) so no partial
 	// state is published if initValue (ReservoirFunc) panics on either buffer.
@@ -273,6 +317,71 @@ func (m *boundHotColdMap[V]) pin(
 		cold.boundOverflow = true
 		cold.hasOverflowEntry = true
 		cold.overflow.Store(cold.atLimitLocked())
+	}
+
+	var entries [2]*boundEntry[V]
+	entries[h] = eHot
+	entries[1-h] = eCold
+	return entries
+}
+
+func (m *boundHotColdMap[V]) pinWhileDrainingLocked(
+	h hotIdx,
+	lazy lazyFilteredAttributes,
+	initValue func(*V, attribute.Set),
+) [2]*boundEntry[V] {
+	hot := &m.hotColdValMap[h]
+	cold := &m.hotColdValMap[1-h]
+
+	hot.lenMux.Lock()
+	defer hot.lenMux.Unlock()
+
+	planHot := hot.preparePinLocked(lazy)
+
+	var eColdExisting *boundEntry[V]
+	pendingIdx := -1
+	for i := range m.pendingCold {
+		if m.pendingCold[i].d == planHot.d {
+			eColdExisting = m.pendingCold[i].entry
+			pendingIdx = i
+			break
+		}
+	}
+	if eColdExisting == nil {
+		if coldActual, coldLoaded := cold.Load(planHot.d); coldLoaded {
+			if e := coldActual.(*boundEntry[V]); e.bound {
+				eColdExisting = e
+			}
+		}
+	}
+
+	// Phase 1: run initValue (external ReservoirFunc) before mutating either
+	// hot or pendingCold, preserving hot-then-cold call order. If either call
+	// panics, both hot and pendingCold remain untouched.
+	eHot := planHot.existing
+	if eHot == nil {
+		eHot = &boundEntry[V]{bound: true}
+		initValue(&eHot.val, planHot.attrs)
+	}
+	eCold := eColdExisting
+	if eCold == nil {
+		eCold = &boundEntry[V]{bound: true}
+		initValue(&eCold.val, planHot.attrs)
+	}
+
+	// Phase 2: commit hot and defer cold-buffer insertion so any unbound entry
+	// still draining in cold retains its pending measurements until collection.
+	hot.commitPinLocked(planHot, eHot)
+	if pendingIdx >= 0 {
+		if planHot.overflow {
+			m.pendingCold[pendingIdx].overflow = true
+		}
+	} else if eColdExisting == nil || planHot.overflow {
+		m.pendingCold = append(m.pendingCold, pendingColdPin[V]{
+			d:        planHot.d,
+			entry:    eCold,
+			overflow: planHot.overflow,
+		})
 	}
 
 	var entries [2]*boundEntry[V]

@@ -227,10 +227,12 @@ func (l *hotColdWaitGroup) done(hotIdx hotIdx) {
 	l.endedCounts[hotIdx].Add(1)
 }
 
-// swapHotAndWait swaps the hot bit, waits for all start() calls to be done(),
-// and then returns the now-cold index for the reader to read from. The
-// returned index is 0 or 1. swapHotAndWait must not be called concurrently.
-func (l *hotColdWaitGroup) swapHotAndWait() coldIdx {
+// swapHot atomically swaps the hot bit and resets the started measurements
+// count for the new hot buffer, returning the now-cold buffer index and the
+// number of started operations that must complete on it via waitCold.
+// Callers must serialize collection cycles so waitCold completes before the
+// next swapHot call.
+func (l *hotColdWaitGroup) swapHot() (coldIdx, uint64) {
 	n := l.startedCountAndHotIdx.Load()
 	coldIdxVal := (^n) >> 63
 	// Swap the hot and cold index while resetting the started measurements
@@ -238,13 +240,27 @@ func (l *hotColdWaitGroup) swapHotAndWait() coldIdx {
 	n = l.startedCountAndHotIdx.Swap((coldIdxVal << 63))
 	hotIdxVal := n >> 63
 	startedCount := n & ((1 << 63) - 1)
+	return coldIdx(hotIdxVal), startedCount
+}
+
+// waitCold waits for all operations accounted for by startedCount on readIdx
+// to call done, then resets the ended count for readIdx.
+func (l *hotColdWaitGroup) waitCold(readIdx coldIdx, startedCount uint64) {
 	// Wait for all measurements to the previously-hot map to finish.
-	for startedCount != l.endedCounts[hotIdxVal].Load() {
+	for startedCount != l.endedCounts[readIdx].Load() {
 		runtime.Gosched() // Let measurements complete.
 	}
 	// reset the number of ended operations
-	l.endedCounts[hotIdxVal].Store(0)
-	return coldIdx(hotIdxVal)
+	l.endedCounts[readIdx].Store(0)
+}
+
+// swapHotAndWait swaps the hot bit, waits for all start() calls to be done(),
+// and then returns the now-cold index for the reader to read from. The
+// returned index is 0 or 1. swapHotAndWait must not be called concurrently.
+func (l *hotColdWaitGroup) swapHotAndWait() coldIdx {
+	readIdx, startedCount := l.swapHot()
+	l.waitCold(readIdx, startedCount)
+	return readIdx
 }
 
 // entry wraps the user value with a cycle counter to enable lazy deletion.
