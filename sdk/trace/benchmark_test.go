@@ -503,3 +503,90 @@ func BenchmarkSpanProcessorDispatch(b *testing.B) {
 		})
 	}
 }
+
+// attrLimitBenchCases returns the attribute sets and per-event/per-link
+// attribute count limits used by the event and link attribute benchmarks.
+func attrLimitBenchCases() []struct {
+	name  string
+	attrs []attribute.KeyValue
+	limit int
+} {
+	valid := []attribute.KeyValue{
+		attribute.String("k1", "v1"),
+		attribute.Int("k2", 2),
+		attribute.Bool("k3", true),
+		attribute.Float64("k4", 4.5),
+	}
+	mixed := []attribute.KeyValue{
+		attribute.String("k1", "v1"),
+		{Key: "", Value: attribute.StringValue("invalid")},
+		attribute.Int("k2", 2),
+		attribute.Bool("k3", true),
+		{Key: "", Value: attribute.StringValue("invalid")},
+		attribute.Float64("k4", 4.5),
+	}
+	return []struct {
+		name  string
+		attrs []attribute.KeyValue
+		limit int
+	}{
+		{name: "valid", attrs: valid, limit: -1},
+		{name: "mixed", attrs: mixed, limit: -1},
+		{name: "valid_limit_2", attrs: valid, limit: 2},
+		{name: "mixed_limit_2", attrs: mixed, limit: 2},
+	}
+}
+
+func BenchmarkSpanAddEventWithAttributes(b *testing.B) {
+	for _, bb := range attrLimitBenchCases() {
+		b.Run(bb.name, func(b *testing.B) {
+			tp := sdktrace.NewTracerProvider(
+				sdktrace.WithRawSpanLimits(sdktrace.SpanLimits{
+					EventCountLimit:             128,
+					AttributePerEventCountLimit: bb.limit,
+					AttributeValueDepthLimit:    -1,
+					AttributeValueLengthLimit:   -1,
+					AttributeCountLimit:         -1,
+					LinkCountLimit:              -1,
+					AttributePerLinkCountLimit:  -1,
+				}),
+			)
+			_, span := tp.Tracer(b.Name()).Start(b.Context(), "span")
+			opt := trace.WithAttributes(bb.attrs...)
+
+			b.ReportAllocs()
+			for b.Loop() {
+				span.AddEvent("event", opt)
+			}
+		})
+	}
+}
+
+func BenchmarkSpanAddLinkWithAttributes(b *testing.B) {
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1},
+		SpanID:  trace.SpanID{1},
+	})
+	for _, bb := range attrLimitBenchCases() {
+		b.Run(bb.name, func(b *testing.B) {
+			tp := sdktrace.NewTracerProvider(
+				sdktrace.WithRawSpanLimits(sdktrace.SpanLimits{
+					LinkCountLimit:              128,
+					AttributePerLinkCountLimit:  bb.limit,
+					AttributeValueDepthLimit:    -1,
+					AttributeValueLengthLimit:   -1,
+					AttributeCountLimit:         -1,
+					EventCountLimit:             -1,
+					AttributePerEventCountLimit: -1,
+				}),
+			)
+			_, span := tp.Tracer(b.Name()).Start(b.Context(), "span")
+			link := trace.Link{SpanContext: sc, Attributes: bb.attrs}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				span.AddLink(link)
+			}
+		})
+	}
+}

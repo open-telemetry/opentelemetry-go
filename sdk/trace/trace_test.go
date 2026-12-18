@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -3669,4 +3670,436 @@ func TestAddLinkAllocations(t *testing.T) {
 			t.Errorf("allocations per AddLink = %v, want 1 for copying the caller's slice", allocs)
 		}
 	})
+}
+
+// TestEventAndLinkInvalidAttributesDropped verifies that, as for span
+// attributes, attributes with an invalid (empty) key are not recorded on span
+// events and links, and are counted in DroppedAttributeCount.
+func TestEventAndLinkInvalidAttributesDropped(t *testing.T) {
+	invalid := attribute.KeyValue{Value: attribute.StringValue("invalid")}
+	a := attribute.String("a", "1")
+	b := attribute.String("b", "2")
+	linkSC := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1},
+		SpanID:  trace.SpanID{1},
+	})
+
+	tests := []struct {
+		name        string
+		attrs       []attribute.KeyValue
+		limit       int
+		want        []attribute.KeyValue
+		wantDropped int
+	}{
+		{
+			name:  "AllValid",
+			attrs: []attribute.KeyValue{a, b},
+			limit: -1,
+			want:  []attribute.KeyValue{a, b},
+		},
+		{
+			name:        "InvalidFirst",
+			attrs:       []attribute.KeyValue{invalid, a, b},
+			limit:       -1,
+			want:        []attribute.KeyValue{a, b},
+			wantDropped: 1,
+		},
+		{
+			name:        "InvalidMiddle",
+			attrs:       []attribute.KeyValue{a, invalid, b},
+			limit:       -1,
+			want:        []attribute.KeyValue{a, b},
+			wantDropped: 1,
+		},
+		{
+			name:        "InvalidLast",
+			attrs:       []attribute.KeyValue{a, b, invalid},
+			limit:       -1,
+			want:        []attribute.KeyValue{a, b},
+			wantDropped: 1,
+		},
+		{
+			name:        "Multiple",
+			attrs:       []attribute.KeyValue{invalid, a, invalid, b, invalid},
+			limit:       -1,
+			want:        []attribute.KeyValue{a, b},
+			wantDropped: 3,
+		},
+		{
+			name:        "AllInvalid",
+			attrs:       []attribute.KeyValue{invalid, invalid},
+			limit:       -1,
+			wantDropped: 2,
+		},
+		{
+			// Invalid attributes must not use up room under the limit.
+			name:        "InvalidFirstDoesNotEvictValidUnderLimit",
+			attrs:       []attribute.KeyValue{invalid, a, b},
+			limit:       2,
+			want:        []attribute.KeyValue{a, b},
+			wantDropped: 1,
+		},
+		{
+			name:        "InvalidAndOverLimit",
+			attrs:       []attribute.KeyValue{invalid, a, b},
+			limit:       1,
+			want:        []attribute.KeyValue{a},
+			wantDropped: 2,
+		},
+		{
+			name:        "InvalidAndZeroLimit",
+			attrs:       []attribute.KeyValue{invalid, a, b},
+			limit:       0,
+			wantDropped: 3,
+		},
+	}
+
+	type recorded struct {
+		attrs   []attribute.KeyValue
+		dropped int
+	}
+	records := []struct {
+		name   string
+		record func(t *testing.T, tr trace.Tracer, attrs []attribute.KeyValue) recorded
+	}{
+		{
+			name: "AddEvent",
+			record: func(t *testing.T, tr trace.Tracer, attrs []attribute.KeyValue) recorded {
+				_, span := tr.Start(t.Context(), "span")
+				span.AddEvent("event", trace.WithAttributes(attrs...))
+				events := span.(*recordingSpan).snapshot().Events()
+				if len(events) != 1 {
+					t.Fatalf("events = %d, want 1", len(events))
+				}
+				return recorded{events[0].Attributes, events[0].DroppedAttributeCount}
+			},
+		},
+		{
+			name: "WithLinks",
+			record: func(t *testing.T, tr trace.Tracer, attrs []attribute.KeyValue) recorded {
+				_, span := tr.Start(t.Context(), "span",
+					trace.WithLinks(trace.Link{SpanContext: linkSC, Attributes: attrs}))
+				links := span.(*recordingSpan).snapshot().Links()
+				if len(links) != 1 {
+					t.Fatalf("links = %d, want 1", len(links))
+				}
+				return recorded{links[0].Attributes, links[0].DroppedAttributeCount}
+			},
+		},
+		{
+			name: "AddLink",
+			record: func(t *testing.T, tr trace.Tracer, attrs []attribute.KeyValue) recorded {
+				_, span := tr.Start(t.Context(), "span")
+				span.AddLink(trace.Link{SpanContext: linkSC, Attributes: attrs})
+				links := span.(*recordingSpan).snapshot().Links()
+				if len(links) != 1 {
+					t.Fatalf("links = %d, want 1", len(links))
+				}
+				return recorded{links[0].Attributes, links[0].DroppedAttributeCount}
+			},
+		},
+	}
+
+	for _, rec := range records {
+		for _, tt := range tests {
+			t.Run(rec.name+"/"+tt.name, func(t *testing.T) {
+				tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+					AttributeCountLimit:         -1,
+					EventCountLimit:             -1,
+					LinkCountLimit:              -1,
+					AttributePerEventCountLimit: tt.limit,
+					AttributePerLinkCountLimit:  tt.limit,
+					AttributeValueLengthLimit:   -1,
+					AttributeValueDepthLimit:    -1,
+				}))
+				in := slices.Clone(tt.attrs)
+
+				got := rec.record(t, tp.Tracer("test"), in)
+
+				if !slices.Equal(got.attrs, tt.want) {
+					t.Errorf("attributes = %v, want %v", got.attrs, tt.want)
+				}
+				if got.dropped != tt.wantDropped {
+					t.Errorf("DroppedAttributeCount = %d, want %d", got.dropped, tt.wantDropped)
+				}
+				if !slices.Equal(in, tt.attrs) {
+					t.Errorf("caller's slice was modified: got %v, want %v", in, tt.attrs)
+				}
+			})
+		}
+	}
+}
+
+// TestLinkOnlyInvalidAttributes verifies that a link is still recorded when
+// all of its attributes are invalid, whatever the per-link attribute limit is,
+// with its attributes counted as dropped. Before invalid attributes were
+// dropped, such a link was recorded with its (invalid) attributes.
+func TestLinkOnlyInvalidAttributes(t *testing.T) {
+	invalid := attribute.KeyValue{Value: attribute.StringValue("invalid")}
+	valid := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1},
+		SpanID:  trace.SpanID{1},
+	})
+	withState := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceState: func() trace.TraceState {
+			ts, err := trace.ParseTraceState("k=v")
+			require.NoError(t, err)
+			return ts
+		}(),
+	})
+
+	tests := []struct {
+		name        string
+		link        trace.Link
+		wantLinks   int
+		wantAttrs   int
+		wantDropped int
+	}{
+		{
+			name:        "InvalidSpanContext",
+			link:        trace.Link{Attributes: []attribute.KeyValue{invalid}},
+			wantLinks:   1,
+			wantDropped: 1,
+		},
+		{
+			name:      "InvalidSpanContextWithValidAttribute",
+			link:      trace.Link{Attributes: []attribute.KeyValue{invalid, attribute.String("a", "1")}},
+			wantLinks: 1, wantAttrs: 1, wantDropped: 1,
+		},
+		{
+			name:        "InvalidSpanContextWithTraceState",
+			link:        trace.Link{SpanContext: withState, Attributes: []attribute.KeyValue{invalid}},
+			wantLinks:   1,
+			wantDropped: 1,
+		},
+		{
+			name:        "ValidSpanContext",
+			link:        trace.Link{SpanContext: valid, Attributes: []attribute.KeyValue{invalid}},
+			wantLinks:   1,
+			wantDropped: 1,
+		},
+		{
+			// Nothing to record at all: never a link.
+			name:      "InvalidSpanContextNoAttributes",
+			link:      trace.Link{},
+			wantLinks: 0,
+		},
+	}
+	for _, limit := range []int{-1, 0, 1, 128} {
+		for _, tt := range tests {
+			t.Run(strconv.Itoa(limit)+"/"+tt.name, func(t *testing.T) {
+				tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+					AttributeCountLimit:         -1,
+					EventCountLimit:             -1,
+					LinkCountLimit:              -1,
+					AttributePerEventCountLimit: -1,
+					AttributePerLinkCountLimit:  limit,
+					AttributeValueLengthLimit:   -1,
+					AttributeValueDepthLimit:    -1,
+				}))
+				tr := tp.Tracer("test")
+
+				wantAttrs, wantDropped := tt.wantAttrs, tt.wantDropped
+				if limit == 0 {
+					// Every attribute is dropped by the limit.
+					wantAttrs, wantDropped = 0, len(tt.link.Attributes)
+				}
+
+				check := func(name string, span trace.Span) {
+					links := span.(*recordingSpan).snapshot().Links()
+					if len(links) != tt.wantLinks {
+						t.Fatalf("%s: links = %d, want %d", name, len(links), tt.wantLinks)
+					}
+					if len(links) == 0 {
+						return
+					}
+					if got := len(links[0].Attributes); got != wantAttrs {
+						t.Errorf("%s: attributes = %d, want %d", name, got, wantAttrs)
+					}
+					if got := links[0].DroppedAttributeCount; got != wantDropped {
+						t.Errorf("%s: DroppedAttributeCount = %d, want %d", name, got, wantDropped)
+					}
+				}
+
+				_, span := tr.Start(t.Context(), "span")
+				span.AddLink(tt.link)
+				check("AddLink", span)
+
+				_, span = tr.Start(t.Context(), "span", trace.WithLinks(tt.link))
+				check("WithLinks", span)
+			})
+		}
+	}
+}
+
+// TestLinkInvalidAttributesDoNotRetainLargeArray verifies that the attributes
+// recorded for a link are held in a slice that is not larger than the
+// per-link limit, even when invalid attributes were dropped from a much longer
+// input.
+func TestLinkInvalidAttributesDoNotRetainLargeArray(t *testing.T) {
+	const (
+		total = 1000
+		limit = 128
+	)
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1},
+		SpanID:  trace.SpanID{1},
+	})
+	attrs := make([]attribute.KeyValue, total)
+	for i := range attrs {
+		attrs[i] = attribute.Int("k"+strconv.Itoa(i), i)
+	}
+	attrs[total/2] = attribute.KeyValue{Value: attribute.StringValue("invalid")}
+
+	tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+		AttributeCountLimit:         -1,
+		EventCountLimit:             -1,
+		LinkCountLimit:              -1,
+		AttributePerEventCountLimit: -1,
+		AttributePerLinkCountLimit:  limit,
+		AttributeValueLengthLimit:   -1,
+		AttributeValueDepthLimit:    -1,
+	}))
+	tr := tp.Tracer("test")
+
+	for name, start := range map[string]func() trace.Span{
+		"AddLink": func() trace.Span {
+			_, span := tr.Start(t.Context(), "span")
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+			return span
+		},
+		"WithLinks": func() trace.Span {
+			_, span := tr.Start(t.Context(), "span",
+				trace.WithLinks(trace.Link{SpanContext: sc, Attributes: attrs}))
+			return span
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			links := start().(*recordingSpan).snapshot().Links()
+			require.Len(t, links, 1)
+			l := links[0]
+			assert.Len(t, l.Attributes, limit)
+			assert.Equal(t, total-limit, l.DroppedAttributeCount)
+			// The first 128 attributes are valid, so the kept attributes are a
+			// copy of the truncated input. The copy may be rounded up by the
+			// allocator, but it must not be the 1,000-element input array.
+			assert.Less(t, cap(l.Attributes), total/2, "backing array is much larger than the kept attributes")
+		})
+	}
+}
+
+// TestEventInvalidAttributesDoNotRetainLargeArray verifies that the attributes
+// recorded for an event are held in a slice no larger than the per-event
+// limit when an invalid attribute is dropped from a much longer input, and
+// that a limit of 0 drops every attribute.
+func TestEventInvalidAttributesDoNotRetainLargeArray(t *testing.T) {
+	const total = 1000
+	attrs := make([]attribute.KeyValue, total)
+	for i := range attrs {
+		attrs[i] = attribute.Int("k"+strconv.Itoa(i), i)
+	}
+	// Inside the first 128 attributes, so the invalid attribute has to be
+	// filtered out.
+	attrs[10] = attribute.KeyValue{Value: attribute.StringValue("invalid")}
+	orig := slices.Clone(attrs)
+
+	for _, limit := range []int{128, 0} {
+		tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+			AttributeCountLimit:         -1,
+			EventCountLimit:             -1,
+			LinkCountLimit:              -1,
+			AttributePerEventCountLimit: limit,
+			AttributePerLinkCountLimit:  -1,
+			AttributeValueLengthLimit:   -1,
+			AttributeValueDepthLimit:    -1,
+		}))
+		_, span := tp.Tracer("test").Start(t.Context(), "span")
+		span.AddEvent("event", trace.WithAttributes(attrs...))
+		events := span.(*recordingSpan).snapshot().Events()
+		require.Len(t, events, 1)
+		e := events[0]
+		if limit == 0 {
+			assert.Nil(t, e.Attributes, "limit 0")
+			assert.Equal(t, total, e.DroppedAttributeCount, "limit 0")
+		} else {
+			want := append(slices.Clone(attrs[:10]), attrs[11:limit+1]...)
+			assert.Equal(t, want, e.Attributes, "limit %d", limit)
+			assert.Equal(t, total-limit, e.DroppedAttributeCount, "limit %d", limit)
+			assert.LessOrEqual(
+				t,
+				cap(e.Attributes),
+				limit,
+				"limit %d: backing array is larger than the kept attributes",
+				limit,
+			)
+		}
+	}
+	assert.Equal(t, orig, attrs, "caller slice modified")
+}
+
+// TestValidPrefixThenInvalidAttributesBeyondLimit verifies that when the first
+// limit attributes of a link or event are valid, they are kept and everything
+// after them, invalid or not, is counted as dropped. The link's kept
+// attributes must not be held in the large input array.
+func TestValidPrefixThenInvalidAttributesBeyondLimit(t *testing.T) {
+	const (
+		total = 1000
+		limit = 128
+	)
+	invalid := attribute.KeyValue{Value: attribute.StringValue("invalid")}
+	attrs := make([]attribute.KeyValue, total)
+	for i := range attrs {
+		attrs[i] = attribute.Int("k"+strconv.Itoa(i), i)
+	}
+	for i := limit; i < total; i += 3 {
+		attrs[i] = invalid
+	}
+	orig := slices.Clone(attrs)
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1},
+		SpanID:  trace.SpanID{1},
+	})
+
+	tp := NewTracerProvider(WithRawSpanLimits(SpanLimits{
+		AttributeCountLimit:         -1,
+		EventCountLimit:             -1,
+		LinkCountLimit:              -1,
+		AttributePerEventCountLimit: limit,
+		AttributePerLinkCountLimit:  limit,
+		AttributeValueLengthLimit:   -1,
+		AttributeValueDepthLimit:    -1,
+	}))
+	tr := tp.Tracer("test")
+
+	t.Run("Event", func(t *testing.T) {
+		_, span := tr.Start(t.Context(), "span")
+		span.AddEvent("event", trace.WithAttributes(attrs...))
+		events := span.(*recordingSpan).snapshot().Events()
+		require.Len(t, events, 1)
+		assert.Equal(t, attrs[:limit], events[0].Attributes)
+		assert.Equal(t, total-limit, events[0].DroppedAttributeCount)
+	})
+
+	for name, start := range map[string]func() trace.Span{
+		"AddLink": func() trace.Span {
+			_, span := tr.Start(t.Context(), "span")
+			span.AddLink(trace.Link{SpanContext: sc, Attributes: attrs})
+			return span
+		},
+		"WithLinks": func() trace.Span {
+			_, span := tr.Start(t.Context(), "span",
+				trace.WithLinks(trace.Link{SpanContext: sc, Attributes: attrs}))
+			return span
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			links := start().(*recordingSpan).snapshot().Links()
+			require.Len(t, links, 1)
+			l := links[0]
+			assert.Equal(t, attrs[:limit], l.Attributes)
+			assert.Equal(t, total-limit, l.DroppedAttributeCount)
+			assert.Less(t, cap(l.Attributes), total/2, "backing array is much larger than the kept attributes")
+		})
+	}
+	assert.Equal(t, orig, attrs, "caller slice modified")
 }
