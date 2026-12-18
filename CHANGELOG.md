@@ -24,6 +24,10 @@ with further details in the [versioning policy](VERSIONING.md).
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
   Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
 
+### Changed
+
+- Make the `go.opentelemetry.io/otel/sdk` README an entry point for the trace, metric, and log signals, linking to each signal's package documentation. (#9806)
+
 ### Fixed
 
 - Prevent deadlocks in `go.opentelemetry.io/otel` when a delegate's `Logger` method requests another logger through the global provider during delegate installation or logger lookup. (#9794)
