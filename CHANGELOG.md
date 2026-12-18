@@ -23,6 +23,7 @@ with further details in the [versioning policy](VERSIONING.md).
   It is moved from the `go.opentelemetry.io/auto/sdk` module, which the default global tracer no longer depends on.
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
   Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
+- Add experimental support for running observable-instrument callbacks in parallel via a reused worker pool, enabled with the `OTEL_GO_X_PARALLEL_CALLBACKS=true` environment variable, in `go.opentelemetry.io/otel/sdk/metric`. (#8581)
 
 ### Fixed
 
