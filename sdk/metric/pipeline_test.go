@@ -176,6 +176,75 @@ func testDefaultViewImplicit[N int64 | float64]() func(t *testing.T) {
 	}
 }
 
+func TestIndependentViewsWithSameName(t *testing.T) {
+	var warnings []string
+	setLogger(t, funcr.New(func(_, args string) {
+		warnings = append(warnings, args)
+	}, funcr.Options{Verbosity: 20}))
+
+	reader := NewManualReader()
+	views := []View{
+		NewView(Instrument{Name: "X"}, Stream{Aggregation: AggregationSum{}}),
+		NewView(
+			Instrument{Name: "X"},
+			Stream{AttributeFilter: attribute.NewAllowKeysFilter("a")},
+		),
+	}
+	pipe := newPipeline(nil, reader, views, exemplar.AlwaysOffFilter, 0, viewMatchingModeIndependent)
+	reader.register(pipe)
+
+	var viewCache cache[string, instID]
+	ins := newInserter[int64](pipe, &viewCache)
+	measures, err := ins.Instrument(
+		Instrument{Name: "X", Kind: InstrumentKindCounter},
+		nil,
+		false,
+		DefaultAggregationSelector(InstrumentKindCounter),
+	)
+	require.NoError(t, err)
+	require.Len(t, measures, 2, "each matching View should create a stream")
+	_, err = ins.Instrument(
+		Instrument{Name: "X", Kind: InstrumentKindCounter},
+		nil,
+		false,
+		DefaultAggregationSelector(InstrumentKindCounter),
+	)
+	require.NoError(t, err)
+	require.Len(t, pipe.aggregations[instrumentation.Scope{}], 2, "repeated registration should reuse streams")
+
+	attrs := attribute.NewSet(attribute.String("a", "1"), attribute.String("b", "2"))
+	for _, measure := range measures {
+		measure(t.Context(), 1, attrs)
+	}
+
+	var data metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &data))
+	assert.Equal(t, 2, strings.Count(
+		strings.Join(warnings, "\n"),
+		"multiple Views produce metric streams with conflicting identities",
+	))
+	require.Len(t, data.ScopeMetrics, 1)
+	require.Len(t, data.ScopeMetrics[0].Metrics, 2)
+	metricdatatest.AssertEqual(t, metricdata.Metrics{
+		Name: "X",
+		Data: metricdata.Sum[int64]{
+			Temporality: metricdata.CumulativeTemporality,
+			IsMonotonic: true,
+			DataPoints:  []metricdata.DataPoint[int64]{{Attributes: attrs, Value: 1}},
+		},
+	}, data.ScopeMetrics[0].Metrics[0], metricdatatest.IgnoreTimestamp())
+	metricdatatest.AssertEqual(t, metricdata.Metrics{
+		Name: "X",
+		Data: metricdata.Sum[int64]{
+			Temporality: metricdata.CumulativeTemporality,
+			IsMonotonic: true,
+			DataPoints: []metricdata.DataPoint[int64]{
+				{Attributes: attribute.NewSet(attribute.String("a", "1")), Value: 1},
+			},
+		},
+	}, data.ScopeMetrics[0].Metrics[1], metricdatatest.IgnoreTimestamp())
+}
+
 func TestLogConflictName(t *testing.T) {
 	testcases := []struct {
 		existing, name string
@@ -372,7 +441,7 @@ func TestInserterCachedAggregatorNameConflict(t *testing.T) {
 	i := newInserter[int64](pipe, &vc)
 
 	readerAggregation := i.readerDefaultAggregation(kind)
-	orig := i.cachedAggregator(scope, kind, stream, nil, false, readerAggregation, i.newStreamAggregation)
+	orig := i.cachedAggregator(scope, kind, stream, nil, false, readerAggregation, i.newStreamAggregation, noViewIndex)
 	require.NoError(t, orig.Err)
 
 	require.Len(t, pipe.aggregations, 1)
@@ -382,7 +451,7 @@ func TestInserterCachedAggregatorNameConflict(t *testing.T) {
 	require.Equal(t, name, iSync[0].name)
 
 	stream.Name = "RequestCount"
-	cached := i.cachedAggregator(scope, kind, stream, nil, false, readerAggregation, i.newStreamAggregation)
+	cached := i.cachedAggregator(scope, kind, stream, nil, false, readerAggregation, i.newStreamAggregation, noViewIndex)
 	require.NoError(t, cached.Err)
 	assert.Equal(t, orig.ID, cached.ID, "multiple aggregators for equivalent name")
 

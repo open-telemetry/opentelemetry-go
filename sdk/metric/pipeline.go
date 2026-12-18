@@ -196,11 +196,10 @@ func (p *pipeline) produce(ctx context.Context, rm *metricdata.ResourceMetrics) 
 // pipeline.
 type inserter[N int64 | float64] struct {
 	// aggregators is a cache that holds aggregate function inputs whose
-	// outputs have been inserted into the underlying reader pipeline. This
-	// cache ensures no duplicate aggregate functions are inserted into the
-	// reader pipeline and if a new request during an instrument creation asks
-	// for the same aggregate function input the same instance is returned.
-	aggregators *cache[instID, aggVal[N]]
+	// outputs have been inserted into the underlying reader pipeline. Each
+	// independent View has its own cache entry; repeated instrument creation
+	// through the same View reuses its aggregate function input.
+	aggregators *cache[aggCacheKey, aggVal[N]]
 
 	// views is a cache that holds instrument identifiers for all the
 	// instruments a Meter has created, it is provided from the Meter that owns
@@ -217,7 +216,7 @@ func newInserter[N int64 | float64](p *pipeline, vc *cache[string, instID]) *ins
 		vc = &cache[string, instID]{}
 	}
 	return &inserter[N]{
-		aggregators: &cache[instID, aggVal[N]]{},
+		aggregators: &cache[aggCacheKey, aggVal[N]]{},
 		views:       vc,
 		pipeline:    p,
 	}
@@ -225,9 +224,9 @@ func newInserter[N int64 | float64](p *pipeline, vc *cache[string, instID]) *ins
 
 // Instrument inserts the instrument inst into a pipeline using the configured
 // view matching mode. In independent mode (default), all views the pipeline
-// contains are matched against, and each matching view that creates a unique
-// aggregate function has its output inserted into the pipeline. In composable
-// mode, matching views are combined to produce merged output metric streams.
+// contains are matched against, and each matching View is resolved independently.
+// In composable mode, matching Views are combined to produce merged output metric
+// streams.
 //
 // The returned aggregate function inputs are ensured to be deduplicated and
 // unique. If another view in another pipeline that is cached by this
@@ -300,7 +299,7 @@ func (i *inserter[N]) defaultInstrument(cfg streamConfig[N]) error {
 		Unit:        cfg.inst.Unit,
 	}
 	agg := i.cachedAggregator(
-		cfg.inst.Scope, cfg.inst.Kind, stream, cfg.allowedKeys, cfg.optIn, cfg.readerAggregation, cfg.newAggregation,
+		cfg.inst.Scope, cfg.inst.Kind, stream, cfg.allowedKeys, cfg.optIn, cfg.readerAggregation, cfg.newAggregation, noViewIndex,
 	)
 	if agg.Err != nil {
 		return errors.Join(errCreatingAggregators, agg.Err)
@@ -318,8 +317,8 @@ func (i *inserter[N]) independentInstrument(cfg streamConfig[N]) error {
 		err     error
 	)
 
-	seen := make(map[uint64]struct{})
-	for _, v := range i.pipeline.views {
+	seenStreams := make(map[instID]bool)
+	for viewIndex, v := range i.pipeline.views {
 		stream, match := v(cfg.inst)
 		if !match {
 			continue
@@ -333,6 +332,7 @@ func (i *inserter[N]) independentInstrument(cfg streamConfig[N]) error {
 			cfg.optIn,
 			cfg.readerAggregation,
 			cfg.newAggregation,
+			viewIndex,
 		)
 		if agg.Err != nil {
 			err = errors.Join(err, agg.Err)
@@ -340,11 +340,17 @@ func (i *inserter[N]) independentInstrument(cfg streamConfig[N]) error {
 		if agg.Measure == nil { // Drop aggregation.
 			continue
 		}
-		if _, ok := seen[agg.ID]; ok {
-			// This aggregate function has already been added.
-			continue
+		streamID := i.instID(cfg.inst.Kind, stream)
+		if warned, ok := seenStreams[streamID]; ok && !warned {
+			global.Warn(
+				"multiple Views produce metric streams with conflicting identities",
+				"instrument", cfg.inst.Name,
+				"stream", stream.Name,
+			)
+			seenStreams[streamID] = true
+		} else if !ok {
+			seenStreams[streamID] = false
 		}
-		seen[agg.ID] = struct{}{}
 		cfg.yield(agg)
 	}
 
@@ -480,7 +486,7 @@ func (i *inserter[N]) composableInstrument(cfg streamConfig[N], matches []Stream
 		resolved.AttributeFilter = composeAttributeFilters(groupStreams)
 
 		agg := i.cachedAggregator(
-			inst.Scope, inst.Kind, resolved, cfg.allowedKeys, cfg.optIn, cfg.readerAggregation, cfg.newAggregation,
+			inst.Scope, inst.Kind, resolved, cfg.allowedKeys, cfg.optIn, cfg.readerAggregation, cfg.newAggregation, noViewIndex,
 		)
 		if agg.Err != nil {
 			err = errors.Join(err, agg.Err)
@@ -538,6 +544,21 @@ type streamAggregationFactory[N int64 | float64] func(
 	InstrumentKind,
 ) (streamAggregation[N], error)
 
+// aggCacheKey keeps streams from independent Views separate while allowing
+// repeated instrument registrations to reuse the stream for the same View.
+type aggCacheKey struct {
+	stream instID
+	view   int
+}
+
+// noViewIndex identifies streams resolved without an independent View.
+const noViewIndex = -1
+
+func (k aggCacheKey) normalize() aggCacheKey {
+	k.stream = k.stream.normalize()
+	return k
+}
+
 // readerDefaultAggregation returns the default aggregation for the instrument
 // kind based on the reader's aggregation preferences. This is used unless the
 // aggregation is overridden with a view.
@@ -583,6 +604,7 @@ func (i *inserter[N]) cachedAggregator( // nolint:revive // optIn is not a contr
 	optIn bool,
 	readerAggregation Aggregation,
 	newAggregation streamAggregationFactory[N],
+	viewIndex int,
 ) aggVal[N] {
 	switch stream.Aggregation.(type) {
 	case nil:
@@ -629,7 +651,7 @@ func (i *inserter[N]) cachedAggregator( // nolint:revive // optIn is not a contr
 	// If there are requests for the same instrument with different name
 	// casing, the first-seen needs to be returned. Use a normalize ID for the
 	// cache lookup to ensure the correct comparison.
-	normID := id.normalize()
+	normID := (aggCacheKey{stream: id, view: viewIndex}).normalize()
 	cv := i.aggregators.Lookup(normID, func() aggVal[N] {
 		b := aggregate.Builder[N]{
 			Temporality: i.pipeline.reader.temporality(kind),

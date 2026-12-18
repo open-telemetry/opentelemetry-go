@@ -332,6 +332,21 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		kv.keys = append(kv.keys, c.resourceKeyVals.keys...)
 		kv.vals = append(kv.vals, c.resourceKeyVals.vals...)
 
+		// Multiple Views may produce the same Prometheus metric name. Track
+		// their label sets so a duplicate series cannot invalidate the scrape.
+		var names []string
+		var nameCounts map[string]int
+		if len(scopeMetrics.Metrics) > 1 {
+			names = make([]string, len(scopeMetrics.Metrics))
+			nameCounts = make(map[string]int, len(scopeMetrics.Metrics))
+			for i, m := range scopeMetrics.Metrics {
+				if name, e := c.getName(m); e == nil {
+					names[i] = name
+					nameCounts[name]++
+				}
+			}
+		}
+		var series seriesTracker
 		for k, m := range scopeMetrics.Metrics {
 			typ := c.metricType(m)
 			if typ == nil {
@@ -339,7 +354,14 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 				exportErr = errors.Join(exportErr, errInvalidMetricType)
 				continue
 			}
-			name, e := c.getName(m)
+			var name string
+			var e error
+			if names != nil {
+				name = names[k]
+			}
+			if name == "" {
+				name, e = c.getName(m)
+			}
 			if e != nil {
 				reportError(ch, nil, e)
 				exportErr = errors.Join(
@@ -359,25 +381,32 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 			if help != "" {
 				m.Description = help
 			}
+			var tracker seriesTracker
+			if nameCounts[name] > 1 {
+				if series == nil {
+					series = make(seriesTracker)
+				}
+				tracker = series
+			}
 
 			var n int64
 			switch v := m.Data.(type) {
 			case metricdata.Histogram[int64]:
-				n, e = addHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addHistogramMetric(ch, v, m, name, kv, ln, tracker)
 			case metricdata.Histogram[float64]:
-				n, e = addHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addHistogramMetric(ch, v, m, name, kv, ln, tracker)
 			case metricdata.ExponentialHistogram[int64]:
-				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln, tracker)
 			case metricdata.ExponentialHistogram[float64]:
-				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln)
+				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln, tracker)
 			case metricdata.Sum[int64]:
-				n, e = addSumMetric(ch, v, m, name, kv, ln)
+				n, e = addSumMetric(ch, v, m, name, kv, ln, tracker)
 			case metricdata.Sum[float64]:
-				n, e = addSumMetric(ch, v, m, name, kv, ln)
+				n, e = addSumMetric(ch, v, m, name, kv, ln, tracker)
 			case metricdata.Gauge[int64]:
-				n, e = addGaugeMetric(ch, v, m, name, kv, ln)
+				n, e = addGaugeMetric(ch, v, m, name, kv, ln, tracker)
 			case metricdata.Gauge[float64]:
-				n, e = addGaugeMetric(ch, v, m, name, kv, ln)
+				n, e = addGaugeMetric(ch, v, m, name, kv, ln, tracker)
 			}
 			success += n
 			if e != nil {
@@ -484,6 +513,7 @@ func addExponentialHistogramMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	series seriesTracker,
 ) (int64, error) {
 	var (
 		err      error
@@ -571,6 +601,9 @@ func addExponentialHistogramMetric[N int64 | float64](
 			continue
 		}
 		m = addExemplars(m, dp.Exemplars, labelNamer)
+		if !series.accept(name, keys, values) {
+			continue
+		}
 		ch <- m
 
 		success++
@@ -585,6 +618,7 @@ func addHistogramMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	series seriesTracker,
 ) (int64, error) {
 	var (
 		err      error
@@ -629,6 +663,9 @@ func addHistogramMetric[N int64 | float64](
 			continue
 		}
 		pm = addExemplars(pm, dp.Exemplars, labelNamer)
+		if !series.accept(name, keys, values) {
+			continue
+		}
 		ch <- pm
 
 		success++
@@ -643,6 +680,7 @@ func addSumMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	series seriesTracker,
 ) (int64, error) {
 	var (
 		err     error
@@ -692,6 +730,9 @@ func addSumMetric[N int64 | float64](
 		if valueType != prometheus.GaugeValue {
 			pm = addExemplars(pm, dp.Exemplars, labelNamer)
 		}
+		if !series.accept(name, keys, values) {
+			continue
+		}
 		ch <- pm
 
 		success++
@@ -706,6 +747,7 @@ func addGaugeMetric[N int64 | float64](
 	name string,
 	kv keyVals,
 	labelNamer labelNamer,
+	series seriesTracker,
 ) (int64, error) {
 	var (
 		err      error
@@ -728,6 +770,9 @@ func addGaugeMetric[N int64 | float64](
 		if e != nil {
 			reportError(ch, desc, e)
 			err = errors.Join(err, fmt.Errorf("failed to NewConstMetric for gauge.DataPoints %d: %w", i, e))
+			continue
+		}
+		if !series.accept(name, keys, values) {
 			continue
 		}
 		ch <- m
