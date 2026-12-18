@@ -254,7 +254,8 @@ func (c *client) UploadMetrics(ctx context.Context, protoMetrics *metricpb.Resou
 		bodyErr := fmt.Errorf("body: %s", respStr)
 
 		switch resp.StatusCode {
-		case http.StatusTooManyRequests,
+		case http.StatusRequestTimeout,
+			http.StatusTooManyRequests,
 			http.StatusBadGateway,
 			http.StatusServiceUnavailable,
 			http.StatusGatewayTimeout:
