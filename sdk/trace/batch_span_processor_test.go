@@ -321,6 +321,101 @@ func TestNewBatchSpanProcessorNegativeOptionSizes(t *testing.T) {
 	}
 }
 
+func TestNewBatchSpanProcessorInvalidBatchTimeout(t *testing.T) {
+	defaultTimeout := DefaultScheduleDelay * time.Millisecond
+	for _, test := range []struct {
+		name    string
+		delay   string
+		options []BatchSpanProcessorOption
+		want    time.Duration
+	}{
+		{
+			name:    "zero timeout uses default",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			want:    defaultTimeout,
+		},
+		{
+			name:    "negative timeout uses default",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(-time.Second)},
+			want:    defaultTimeout,
+		},
+		{
+			name:    "zero timeout uses environment",
+			delay:   "250",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			want:    250 * time.Millisecond,
+		},
+		{
+			name:    "non-positive environment delay uses default",
+			delay:   "0",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			want:    defaultTimeout,
+		},
+		{
+			name:    "negative environment delay uses default",
+			delay:   "-1",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(-time.Second)},
+			want:    defaultTimeout,
+		},
+		{
+			name:    "overflowing negative environment delay uses default",
+			delay:   "-211750175222111943",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			want:    defaultTimeout,
+		},
+		{
+			name:    "overflowing positive environment delay uses default",
+			delay:   "9223372036854775807",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			want:    defaultTimeout,
+		},
+		{
+			name:  "zero environment delay without an option uses default",
+			delay: "0",
+			want:  defaultTimeout,
+		},
+		{
+			name:  "negative environment delay without an option uses default",
+			delay: "-1",
+			want:  defaultTimeout,
+		},
+		{
+			name:  "overflowing environment delay without an option uses default",
+			delay: "9223372036854775807",
+			want:  defaultTimeout,
+		},
+		{
+			name:  "valid environment delay without an option is kept",
+			delay: "250",
+			want:  250 * time.Millisecond,
+		},
+		{
+			name:    "valid timeout is kept",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(time.Second)},
+			want:    time.Second,
+		},
+		{
+			name:    "invalid timeout overrides an earlier valid one",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(time.Second), WithBatchTimeout(0)},
+			want:    defaultTimeout,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(env.BatchSpanProcessorScheduleDelayKey, test.delay)
+			var processor SpanProcessor
+			require.NotPanics(t, func() {
+				processor = NewBatchSpanProcessor(&testBatchExporter{}, test.options...)
+			})
+			t.Cleanup(func() {
+				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+				assert.NoError(t, processor.Shutdown(context.Background()))
+			})
+			bsp := processor.(*batchSpanProcessor)
+			assert.Equal(t, test.want, bsp.o.BatchTimeout)
+		})
+	}
+}
+
 // gatedExporter blocks each export until release is closed.
 type gatedExporter struct {
 	started chan struct{}

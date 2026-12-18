@@ -4,6 +4,7 @@
 package env
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/go-logr/logr/funcr"
@@ -20,9 +21,10 @@ func TestEnvParse(t *testing.T) {
 		positive bool
 	}{
 		{
-			name: "BatchSpanProcessorScheduleDelay",
-			keys: []string{BatchSpanProcessorScheduleDelayKey},
-			f:    BatchSpanProcessorScheduleDelay,
+			name:     "BatchSpanProcessorScheduleDelay",
+			keys:     []string{BatchSpanProcessorScheduleDelayKey},
+			f:        BatchSpanProcessorScheduleDelay,
+			positive: true,
 		},
 
 		{
@@ -129,6 +131,50 @@ func TestPositiveIntWarningRedaction(t *testing.T) {
 			t.Cleanup(func() { global.SetLogger(original) })
 			assert.Equal(t, 7, BatchSpanProcessorMaxQueueSize(7))
 			assert.Contains(t, output, BatchSpanProcessorMaxQueueSizeKey)
+			assert.NotContains(t, output, value)
+		})
+	}
+}
+
+func TestBatchSpanProcessorScheduleDelayRange(t *testing.T) {
+	const defVal = 5000
+	type delayCase struct {
+		name  string
+		value string
+		want  int
+	}
+	tests := []delayCase{
+		{name: "negative", value: "-1", want: defVal},
+		{name: "valid", value: "250", want: 250},
+	}
+	if strconv.IntSize >= 64 {
+		largest := maxDurationMillis
+		tests = append(tests,
+			delayCase{name: "negative that wraps when converted", value: "-211750175222111943", want: defVal},
+			delayCase{name: "largest value that fits", value: strconv.FormatInt(largest, 10), want: int(largest)},
+			delayCase{name: "smallest value that overflows", value: strconv.FormatInt(largest+1, 10), want: defVal},
+			delayCase{name: "overflow that wraps to a positive duration", value: "18446744073710", want: defVal},
+			delayCase{name: "overflow that wraps to a negative duration", value: "9223372036854775807", want: defVal},
+		)
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(BatchSpanProcessorScheduleDelayKey, test.value)
+			assert.Equal(t, test.want, BatchSpanProcessorScheduleDelay(defVal))
+		})
+	}
+}
+
+func TestScheduleDelayWarningRedaction(t *testing.T) {
+	for _, value := range []string{"-123456789", "0"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv(BatchSpanProcessorScheduleDelayKey, value)
+			var output string
+			original := global.GetLogger()
+			global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{Verbosity: 1}))
+			t.Cleanup(func() { global.SetLogger(original) })
+			assert.Equal(t, 7, BatchSpanProcessorScheduleDelay(7))
+			assert.Contains(t, output, BatchSpanProcessorScheduleDelayKey)
 			assert.NotContains(t, output, value)
 		})
 	}
