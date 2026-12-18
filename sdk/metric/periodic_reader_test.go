@@ -672,51 +672,59 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 	})
 
 	t.Run("ForceFlush timeout on export with batching", func(t *testing.T) {
-		timeout := 200 * time.Millisecond
+		// Virtual time: real timers can fire late on slow CI runners.
+		synctest.Test(t, func(t *testing.T) {
+			timeout := 200 * time.Millisecond
 
-		var exportCount int
-		exp := &fnExporter{
-			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
-				exportCount++
-				select {
-				case <-time.After(100 * time.Millisecond):
+			var exportCount int
+			exp := &fnExporter{
+				exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+					exportCount++
+					select {
+					case <-time.After(100 * time.Millisecond):
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			}
+
+			ts1 := time.Now()
+			r := NewPeriodicReader(
+				exp,
+				WithTimeout(timeout),
+				WithMaxExportBatchSize(1),
+				WithProducer(testExternalProducer{
+					produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
+						return []metricdata.ScopeMetrics{{
+							Scope: instrumentation.Scope{Name: "test"},
+							Metrics: []metricdata.Metrics{{
+								Name: "metric1",
+								Data: metricdata.Gauge[int64]{
+									DataPoints: []metricdata.DataPoint[int64]{
+										{Value: 1, Time: ts1},
+										{Value: 2, Time: ts1},
+									},
+								},
+							}},
+						}}, nil
+					},
+				}),
+			)
+			r.register(testSDKProducer{
+				produceFunc: func(_ context.Context, _ *metricdata.ResourceMetrics) error {
 					return nil
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			},
-		}
+				},
+			})
 
-		ts1 := time.Now()
-		r := NewPeriodicReader(exp, WithTimeout(timeout), WithMaxExportBatchSize(1), WithProducer(testExternalProducer{
-			produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
-				return []metricdata.ScopeMetrics{{
-					Scope: instrumentation.Scope{Name: "test"},
-					Metrics: []metricdata.Metrics{{
-						Name: "metric1",
-						Data: metricdata.Gauge[int64]{
-							DataPoints: []metricdata.DataPoint[int64]{
-								{Value: 1, Time: ts1},
-								{Value: 2, Time: ts1},
-							},
-						},
-					}},
-				}}, nil
-			},
-		}))
-		r.register(testSDKProducer{
-			produceFunc: func(_ context.Context, _ *metricdata.ResourceMetrics) error {
-				return nil
-			},
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			err := r.ForceFlush(ctx)
+			assert.NoError(t, err)
+			assert.Equal(t, 2, exportCount)
+
+			_ = r.Shutdown(t.Context())
 		})
-
-		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-		defer cancel()
-		err := r.ForceFlush(ctx)
-		assert.NoError(t, err)
-		assert.Equal(t, 2, exportCount)
-
-		_ = r.Shutdown(t.Context())
 	})
 
 	t.Run("Shutdown", func(t *testing.T) {
@@ -767,47 +775,55 @@ func TestPeriodicReaderFlushesPending(t *testing.T) {
 	})
 
 	t.Run("Shutdown timeout on export with batching", func(t *testing.T) {
-		timeout := 200 * time.Millisecond
+		// Virtual time: real timers can fire late on slow CI runners.
+		synctest.Test(t, func(t *testing.T) {
+			timeout := 200 * time.Millisecond
 
-		var exportCount int
-		exp := &fnExporter{
-			exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
-				exportCount++
-				select {
-				case <-time.After(50 * time.Millisecond):
+			var exportCount int
+			exp := &fnExporter{
+				exportFunc: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+					exportCount++
+					select {
+					case <-time.After(50 * time.Millisecond):
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			}
+
+			ts1 := time.Now()
+			r := NewPeriodicReader(
+				exp,
+				WithTimeout(timeout),
+				WithMaxExportBatchSize(1),
+				WithProducer(testExternalProducer{
+					produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
+						return []metricdata.ScopeMetrics{{
+							Scope: instrumentation.Scope{Name: "test"},
+							Metrics: []metricdata.Metrics{{
+								Name: "metric1",
+								Data: metricdata.Gauge[int64]{
+									DataPoints: []metricdata.DataPoint[int64]{
+										{Value: 1, Time: ts1},
+										{Value: 2, Time: ts1},
+									},
+								},
+							}},
+						}}, nil
+					},
+				}),
+			)
+			r.register(testSDKProducer{
+				produceFunc: func(_ context.Context, _ *metricdata.ResourceMetrics) error {
 					return nil
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			},
-		}
+				},
+			})
 
-		ts1 := time.Now()
-		r := NewPeriodicReader(exp, WithTimeout(timeout), WithMaxExportBatchSize(1), WithProducer(testExternalProducer{
-			produceFunc: func(_ context.Context) ([]metricdata.ScopeMetrics, error) {
-				return []metricdata.ScopeMetrics{{
-					Scope: instrumentation.Scope{Name: "test"},
-					Metrics: []metricdata.Metrics{{
-						Name: "metric1",
-						Data: metricdata.Gauge[int64]{
-							DataPoints: []metricdata.DataPoint[int64]{
-								{Value: 1, Time: ts1},
-								{Value: 2, Time: ts1},
-							},
-						},
-					}},
-				}}, nil
-			},
-		}))
-		r.register(testSDKProducer{
-			produceFunc: func(_ context.Context, _ *metricdata.ResourceMetrics) error {
-				return nil
-			},
+			err := r.Shutdown(t.Context())
+			assert.NoError(t, err)
+			assert.Equal(t, 2, exportCount)
 		})
-
-		err := r.Shutdown(t.Context())
-		assert.NoError(t, err)
-		assert.Equal(t, 2, exportCount)
 	})
 }
 
