@@ -592,9 +592,10 @@ func TestNonFinitePublicSDK(t *testing.T) {
 				var rm metricdata.ResourceMetrics
 				require.NoError(t, reader.Collect(t.Context(), &rm))
 				out := string(exportJSON(t, &rm, opts...))
-				for _, metricName := range []string{"valid", "gauge", "counter", "updown", "histogram"} {
+				for _, metricName := range []string{"valid", "gauge", "counter", "updown"} {
 					assert.Contains(t, out, `"`+metricName+`"`)
 				}
+				assert.NotContains(t, out, `"histogram"`)
 				assert.Contains(t, out, `"`+name+`"`)
 			})
 		})
