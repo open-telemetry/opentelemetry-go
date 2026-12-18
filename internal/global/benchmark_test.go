@@ -6,15 +6,25 @@ package global
 import (
 	"testing"
 
-	"go.opentelemetry.io/otel/log/noop"
+	lognoop "go.opentelemetry.io/otel/log/noop"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
 func BenchmarkLoggerProviderDelegatedLogger(b *testing.B) {
 	p := new(loggerProvider)
-	p.setDelegate(noop.NewLoggerProvider())
+	p.setDelegate(lognoop.NewLoggerProvider())
 	b.ReportAllocs()
 	for b.Loop() {
 		p.Logger("benchmark")
+	}
+}
+
+func BenchmarkTracerProviderDelegatedTracer(b *testing.B) {
+	p := new(tracerProvider)
+	p.setDelegate(tracenoop.NewTracerProvider())
+	b.ReportAllocs()
+	for b.Loop() {
+		p.Tracer("benchmark")
 	}
 }
 

@@ -14,10 +14,8 @@ Tracers provided by the SDK defined TracerProvider. However, any Span started
 prior to this initialization does not change its behavior. Meaning, the Span
 remains a no-op Span.
 
-The implementation to track and swap Tracers locks all new Tracer creation
-until the swap is complete. This assumes that this operation is not
-performance-critical. If that assumption is incorrect, be sure to configure an
-SDK prior to any Tracer creation.
+New Tracer lookups are forwarded to the SDK while previously returned Tracers
+are switched to their delegates.
 */
 
 import (
@@ -58,29 +56,24 @@ var _ trace.TracerProvider = &tracerProvider{}
 // It is guaranteed by the caller that this happens only once.
 func (p *tracerProvider) setDelegate(provider trace.TracerProvider) {
 	p.mtx.Lock()
-	defer p.mtx.Unlock()
-
 	p.delegate = provider
+	tracersSnapshot := p.tracers
+	p.tracers = nil
+	p.mtx.Unlock()
 
-	if len(p.tracers) == 0 {
-		return
-	}
-
-	for _, t := range p.tracers {
+	for _, t := range tracersSnapshot {
 		t.setDelegate(provider)
 	}
-
-	p.tracers = nil
 }
 
 // Tracer implements TracerProvider.
 func (p *tracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
 	p.mtx.Lock()
-	defer p.mtx.Unlock()
-
-	if p.delegate != nil {
-		return p.delegate.Tracer(name, opts...)
+	if delegate := p.delegate; delegate != nil {
+		p.mtx.Unlock()
+		return delegate.Tracer(name, opts...)
 	}
+	defer p.mtx.Unlock()
 
 	// At this moment it is guaranteed that no sdk is installed, save the tracer in the tracers map.
 

@@ -117,6 +117,54 @@ func TestTraceProviderDelegates(t *testing.T) {
 	assert.True(t, called, "expected configured TraceProvider to be called")
 }
 
+func TestTracerProviderReentrantDelegateInstallation(t *testing.T) {
+	ResetForTest(t)
+	p := TracerProvider().(*tracerProvider)
+	pending := p.Tracer("boot").(*tracer)
+	boot, diagnostics := new(fnTracer), new(fnTracer)
+	delegate := fnTracerProvider{
+		tracer: func(name string, _ ...trace.TracerOption) trace.Tracer {
+			if name == "diagnostics" {
+				return diagnostics
+			}
+			assert.Equal(t, "boot", name)
+			// Fail without hanging if the lookup would acquire the same lock.
+			if assert.True(t, p.mtx.TryLock(), "forwarding mutex held during delegate installation") {
+				p.mtx.Unlock()
+				assert.Same(t, diagnostics, p.Tracer("diagnostics"))
+			}
+			return boot
+		},
+	}
+
+	SetTracerProvider(delegate)
+
+	assert.Same(t, boot, pending.delegate.Load())
+}
+
+func TestTracerProviderReentrantDelegatedLookup(t *testing.T) {
+	ResetForTest(t)
+	p := TracerProvider().(*tracerProvider)
+	boot, diagnostics := new(fnTracer), new(fnTracer)
+	delegate := fnTracerProvider{
+		tracer: func(name string, _ ...trace.TracerOption) trace.Tracer {
+			if name == "diagnostics" {
+				return diagnostics
+			}
+			assert.Equal(t, "boot", name)
+			// Fail without hanging if the lookup would acquire the same lock.
+			if assert.True(t, p.mtx.TryLock(), "forwarding mutex held during delegate lookup") {
+				p.mtx.Unlock()
+				assert.Same(t, diagnostics, p.Tracer("diagnostics"))
+			}
+			return boot
+		},
+	}
+	SetTracerProvider(delegate)
+
+	assert.Same(t, boot, p.Tracer("boot"))
+}
+
 func TestTraceProviderDelegatesConcurrentSafe(t *testing.T) {
 	ResetForTest(t)
 
