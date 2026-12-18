@@ -13,7 +13,7 @@ import (
 )
 
 // callbackPool is a shared set of worker goroutines that execute observable
-// callbacks across collections. Workers start lazily on the first dispatched
+// callbacks across collections. Workers start lazily on the first non-empty
 // batch, so a provider that is never collected has none running. The
 // MeterProvider owns one pool and shares it across its pipelines; workers
 // run until MeterProvider.Shutdown tears them down.
@@ -47,27 +47,39 @@ func newCallbackPool(workers int) *callbackPool {
 // Each iteration starts exactly one callback, on a worker (a send pairs with
 // one receive) or on the fallback.
 func (p *callbackPool) runBatch(ctx context.Context, cbs *list.List) error {
+	if cbs.Len() == 0 {
+		return nil
+	}
 	b := p.batches.Get().(*callbackBatch)
 	defer p.batches.Put(b)
 
 	p.ensureStarted()
 	b.begin(ctx, cbs)
 
-	// fallback is a one-slot semaphore for this collection's own sequential
-	// lane, so one reader can't block another even when every worker is busy.
-	// It acts as one extra worker for this collection only.
-	fallback := make(chan struct{}, 1)
+	// fallback is one extra worker for this collection only, so one reader
+	// can't block another when every worker is busy.
+	var fallback chan struct{}
 	for range b.cbs {
+		// Prefer an idle worker, so the common path needs no fallback.
+		select {
+		case p.jobs <- b:
+			continue
+		default:
+		}
+		if fallback == nil {
+			fallback = make(chan struct{}, 1)
+		}
 		// No ctx.Done case, as in sequential mode: callbacks get ctx and must
 		// honor it, and this only waits on a worker or our own fallback.
 		select {
 		case p.jobs <- b:
 			// A worker received b and will call b.runOne().
 		case fallback <- struct{}{}:
-			go func() {
-				defer func() { <-fallback }()
+			// Pass fallback by value so it doesn't escape to the heap on the fast path.
+			go func(ch <-chan struct{}) {
+				defer func() { <-ch }()
 				b.runOne()
-			}()
+			}(fallback)
 		}
 	}
 	return b.wait()
