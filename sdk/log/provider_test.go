@@ -276,6 +276,49 @@ func TestNewLoggerProviderConfiguration(t *testing.T) {
 			},
 		},
 		{
+			name: "GeneralEnvironment",
+			envars: map[string]string{
+				envarGeneralAttrCntLim:    strconv.Itoa(attrCntLim),
+				envarGeneralAttrValLenLim: strconv.Itoa(attrValLenLim),
+			},
+			want: &LoggerProvider{
+				resource:                  resource.Default(),
+				attributeCountLimit:       attrCntLim,
+				attributeValueLengthLimit: attrValLenLim,
+				attributeValueDepthLimit:  defaultAttrValDepthLim,
+			},
+		},
+		{
+			name: "LogRecordEnvironmentOverridesGeneral",
+			envars: map[string]string{
+				envarAttrCntLim:           strconv.Itoa(attrCntLim),
+				envarAttrValLenLim:        strconv.Itoa(attrValLenLim),
+				envarGeneralAttrCntLim:    strconv.Itoa(100),
+				envarGeneralAttrValLenLim: strconv.Itoa(101),
+			},
+			want: &LoggerProvider{
+				resource:                  resource.Default(),
+				attributeCountLimit:       attrCntLim,
+				attributeValueLengthLimit: attrValLenLim,
+				attributeValueDepthLimit:  defaultAttrValDepthLim,
+			},
+		},
+		{
+			name: "InvalidLogRecordEnvironmentFallsBackToGeneral",
+			envars: map[string]string{
+				envarAttrCntLim:           "invalid attributeCountLimit",
+				envarAttrValLenLim:        "invalid attributeValueLengthLimit",
+				envarGeneralAttrCntLim:    strconv.Itoa(attrCntLim),
+				envarGeneralAttrValLenLim: strconv.Itoa(attrValLenLim),
+			},
+			want: &LoggerProvider{
+				resource:                  resource.Default(),
+				attributeCountLimit:       attrCntLim,
+				attributeValueLengthLimit: attrValLenLim,
+				attributeValueDepthLimit:  defaultAttrValDepthLim,
+			},
+		},
+		{
 			name: "Precedence",
 			envars: map[string]string{
 				envarAttrCntLim:    strconv.Itoa(100),
