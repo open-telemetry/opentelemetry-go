@@ -118,7 +118,12 @@ func (processPIDDetector) Detect(context.Context) (*Resource, error) {
 
 // Detect returns a *Resource that describes the name of the process executable.
 func (processExecutableNameDetector) Detect(context.Context) (*Resource, error) {
-	executableName := filepath.Base(commandArgs()[0])
+	// A process can run with no arguments at all, not even its own name.
+	args := commandArgs()
+	if len(args) == 0 {
+		return Empty(), nil
+	}
+	executableName := filepath.Base(args[0])
 
 	return NewWithAttributes(semconv.SchemaURL, semconv.ProcessExecutableName(executableName)), nil
 }
