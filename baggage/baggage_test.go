@@ -1657,6 +1657,11 @@ func TestEncodedMemberLenMatchesMemberString(t *testing.T) {
 		},
 		{
 			name:     "invalid UTF-8",
+			member:   Member{key: "key", value: "aa\xffcc", hasData: true},
+			wantSize: len("key=aa%FFcc"),
+		},
+		{
+			name:     "replacement character",
 			member:   Member{key: "key", value: "aa\uFFFDcc", hasData: true},
 			wantSize: len("key=aa%EF%BF%BDcc"),
 		},
