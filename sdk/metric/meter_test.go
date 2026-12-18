@@ -236,7 +236,7 @@ func TestObservePerPipelineMeasures(t *testing.T) {
 	assert.NotEmpty(t, obs.pipeMeasures[pipes[0]], "kept pipeline must have measures")
 	assert.Empty(t, obs.pipeMeasures[pipes[1]], "dropped pipeline must have no measures")
 
-	_, err = meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+	reg, err := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
 		o.ObserveInt64(gauge, 7)
 		return nil
 	}, gauge)
@@ -250,9 +250,23 @@ func TestObservePerPipelineMeasures(t *testing.T) {
 	require.Len(t, g.DataPoints, 1)
 	assert.Equal(t, int64(7), g.DataPoints[0].Value)
 
+	// Collecting the dropping reader runs the callback for its pipeline. If
+	// that observation reached the kept pipeline's measures, the kept reader
+	// would still report it after the callback is gone.
 	var rm2 metricdata.ResourceMetrics
 	require.NoError(t, drop.Collect(t.Context(), &rm2))
 	assert.Empty(t, rm2.ScopeMetrics)
+
+	require.NoError(t, reg.Unregister())
+	var rm3 metricdata.ResourceMetrics
+	require.NoError(t, keep.Collect(t.Context(), &rm3))
+	for _, sm := range rm3.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			g, ok := m.Data.(metricdata.Gauge[int64])
+			require.True(t, ok)
+			assert.Empty(t, g.DataPoints, "kept reader got an observation from the dropping reader's callback")
+		}
+	}
 }
 
 func TestCallbackUnregisterConcurrency(t *testing.T) {
