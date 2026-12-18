@@ -14,22 +14,75 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
+const (
+	boundEntryBoundMask   uint32 = 1 << 31
+	boundEntryPendingMask uint32 = 1 << 30
+	boundEntryCycleMask   uint32 = boundEntryPendingMask - 1
+)
+
 // boundEntry holds a series value stored in [boundLimitedSyncMap] and tracks
-// whether it is bound (survives Clear) and whether it has recorded at least
-// one measurement in the current collection cycle.
+// whether it is bound (survives Clear), whether it has recorded at least one
+// measurement in the current collection cycle, and the cycle in which an
+// unbound entry was last active (for lazy reuse across delta cycles).
 type boundEntry[V any] struct {
 	val      V
 	measured atomic.Bool
-	bound    bool
+	// state packs boundEntryBoundMask, boundEntryPendingMask (set when a new
+	// non-overflow entry is pinned into a draining cold buffer so in-flight
+	// Measure calls still enforce the draining cycle's AggregationLimit), and,
+	// for unbound entries, the 30-bit cycle counter in which the entry was last
+	// active. Packing into one uint32 keeps boundEntry metadata at 8 bytes.
+	state atomic.Uint32
+}
+
+func (e *boundEntry[V]) isBound() bool {
+	return e.state.Load()&boundEntryBoundMask != 0
+}
+
+func (e *boundEntry[V]) isPendingBound() bool {
+	return e.state.Load()&boundEntryPendingMask != 0
+}
+
+func (e *boundEntry[V]) isFullyBound() bool {
+	return e.state.Load() == boundEntryBoundMask
+}
+
+func (e *boundEntry[V]) isActive(currentCycle uint32) bool {
+	s := e.state.Load()
+	return s == boundEntryBoundMask || s == currentCycle
+}
+
+func (e *boundEntry[V]) setBound() {
+	e.state.Store(boundEntryBoundMask)
+}
+
+func (e *boundEntry[V]) setPendingBound() {
+	e.state.Store(boundEntryBoundMask | boundEntryPendingMask)
+}
+
+func (e *boundEntry[V]) setCycle(cycle uint32) {
+	e.state.Store(cycle & boundEntryCycleMask)
 }
 
 // boundLimitedSyncMap extends [limitedSyncMap] so bound series remain resident
 // in the underlying [sync.Map] across [boundLimitedSyncMap.Clear] while unbound
-// series are deleted.
+// series are deleted or lazily reused across cycles.
 type boundLimitedSyncMap[V any] struct {
 	limitedSyncMap[*boundEntry[V]]
+	cycle            atomic.Uint32
+	draining         atomic.Bool
 	boundOverflow    bool
 	hasOverflowEntry bool
+}
+
+func (m *boundLimitedSyncMap[V]) currentCycle() uint32 {
+	return m.cycle.Load() & boundEntryCycleMask
+}
+
+func (m *boundLimitedSyncMap[V]) advanceCycle() uint32 {
+	prev := m.currentCycle()
+	m.cycle.Add(1)
+	return prev
 }
 
 func (m *boundLimitedSyncMap[V]) atLimitLocked() bool {
@@ -47,47 +100,86 @@ func (m *boundLimitedSyncMap[V]) LoadOrStoreAttr(
 	lazy lazyFilteredAttributes,
 	initValue func(*V, attribute.Set),
 ) *boundEntry[V] {
+	currentCycle := m.currentCycle()
 	distinct := lazy.Distinct()
 	if actual, loaded := m.Load(distinct); loaded {
-		return actual.(*boundEntry[V])
+		e := actual.(*boundEntry[V])
+		if e.isActive(currentCycle) {
+			return e
+		}
 	}
 	if m.aggLimit > 0 && m.overflow.Load() {
 		if actual, loaded := m.Load(overflowSet.Equivalent()); loaded {
-			return actual.(*boundEntry[V])
+			e := actual.(*boundEntry[V])
+			if e.isActive(currentCycle) {
+				return e
+			}
 		}
 	}
 
 	m.lenMux.Lock()
 	defer m.lenMux.Unlock()
 
-	if actual, loaded := m.Load(distinct); loaded {
-		return actual.(*boundEntry[V])
+	currentCycle = m.currentCycle()
+	actual, loaded := m.Load(distinct)
+	if loaded {
+		e := actual.(*boundEntry[V])
+		if e.isActive(currentCycle) {
+			return e
+		}
 	}
 
-	var fltrAttr attribute.Set
 	overflow := m.atLimitLocked()
 	if overflow {
-		fltrAttr = overflowSet
 		distinct = overflowSet.Equivalent()
-		if actual, loaded := m.Load(distinct); loaded {
+		actual, loaded = m.Load(distinct)
+		if loaded {
+			e := actual.(*boundEntry[V])
+			if e.isActive(currentCycle) {
+				m.overflow.Store(true)
+				return e
+			}
+			// Reuse stale unbound overflow entry, or activate a literal
+			// overflowSet entry pinned while this buffer was draining.
+			if e.isPendingBound() {
+				e.setBound()
+			} else {
+				e.setCycle(currentCycle)
+			}
+			m.len++
+			m.hasOverflowEntry = true
 			m.overflow.Store(true)
-			return actual.(*boundEntry[V])
+			return e
 		}
-	} else {
-		fltrAttr = lazy.Set()
+		e := &boundEntry[V]{}
+		e.setCycle(currentCycle)
+		initValue(&e.val, overflowSet)
+		m.Store(distinct, e)
+		m.len++
+		m.hasOverflowEntry = true
+		m.overflow.Store(true)
+		return e
+	}
+
+	if loaded {
+		// Reuse stale unbound concrete entry, or activate a concrete entry
+		// pinned while this buffer was draining (slot is available).
+		e := actual.(*boundEntry[V])
+		if e.isPendingBound() {
+			e.setBound()
+		} else {
+			e.setCycle(currentCycle)
+		}
+		m.len++
+		return e
 	}
 
 	e := &boundEntry[V]{}
-	initValue(&e.val, fltrAttr)
-	actual, loaded := m.LoadOrStore(distinct, e)
-	if !loaded {
-		m.len++
-	}
-	if overflow {
-		m.hasOverflowEntry = true
-		m.overflow.Store(true)
-	}
-	return actual.(*boundEntry[V])
+	e.setCycle(currentCycle)
+	initValue(&e.val, lazy.Set())
+	m.Store(distinct, e)
+	m.len++
+	return e
 }
 
 type pinPlan[V any] struct {
@@ -96,40 +188,66 @@ type pinPlan[V any] struct {
 	attrs           attribute.Set
 	overflow        bool
 	setOverflowFlag bool
+	incrementLen    bool
+	setHasOverflow  bool
 }
 
 func (m *boundLimitedSyncMap[V]) preparePinLocked(lazy lazyFilteredAttributes) pinPlan[V] {
+	currentCycle := m.currentCycle()
 	d := lazy.Distinct()
+	var stale *boundEntry[V]
 	if actual, loaded := m.Load(d); loaded {
 		e := actual.(*boundEntry[V])
-		overflow := m.hasOverflowEntry && d == overflowSet.Equivalent()
-		attrs := overflowSet
-		if !overflow {
-			attrs = lazy.Set()
+		if e.isActive(currentCycle) {
+			overflow := m.hasOverflowEntry && d == overflowSet.Equivalent()
+			attrs := overflowSet
+			if !overflow {
+				attrs = lazy.Set()
+			}
+			return pinPlan[V]{
+				existing: e,
+				d:        d,
+				attrs:    attrs,
+				overflow: overflow,
+			}
 		}
-		return pinPlan[V]{
-			existing: e,
-			d:        d,
-			attrs:    attrs,
-			overflow: overflow,
-		}
+		stale = e
 	}
 	if m.atLimitLocked() {
 		d = overflowSet.Equivalent()
 		if actual, loaded := m.Load(d); loaded {
 			e := actual.(*boundEntry[V])
+			if e.isActive(currentCycle) {
+				return pinPlan[V]{
+					existing:        e,
+					d:               d,
+					attrs:           overflowSet,
+					overflow:        m.boundOverflow || !e.isBound(),
+					setOverflowFlag: true,
+				}
+			}
 			return pinPlan[V]{
 				existing:        e,
 				d:               d,
 				attrs:           overflowSet,
-				overflow:        m.boundOverflow || !e.bound,
+				overflow:        true,
 				setOverflowFlag: true,
+				incrementLen:    true,
+				setHasOverflow:  true,
 			}
 		}
 		return pinPlan[V]{
 			d:        d,
 			attrs:    overflowSet,
 			overflow: true,
+		}
+	}
+	if stale != nil {
+		return pinPlan[V]{
+			existing:     stale,
+			d:            d,
+			attrs:        lazy.Set(),
+			incrementLen: true,
 		}
 	}
 	return pinPlan[V]{
@@ -140,11 +258,17 @@ func (m *boundLimitedSyncMap[V]) preparePinLocked(lazy lazyFilteredAttributes) p
 
 func (m *boundLimitedSyncMap[V]) commitPinLocked(plan pinPlan[V], e *boundEntry[V]) {
 	if plan.existing != nil {
-		if !e.bound {
-			e.bound = true
+		if !e.isBound() {
+			e.setBound()
 			if plan.overflow {
 				m.boundOverflow = true
 			}
+		}
+		if plan.incrementLen {
+			m.len++
+		}
+		if plan.setHasOverflow {
+			m.hasOverflowEntry = true
 		}
 		if plan.setOverflowFlag {
 			m.overflow.Store(true)
@@ -160,16 +284,39 @@ func (m *boundLimitedSyncMap[V]) commitPinLocked(plan pinPlan[V], e *boundEntry[
 	}
 }
 
+func (m *boundLimitedSyncMap[V]) loadFullyBoundConcrete(
+	d attribute.Distinct,
+) (*boundEntry[V], bool) {
+	if d == overflowSet.Equivalent() {
+		return nil, false
+	}
+	if actual, loaded := m.Load(d); loaded {
+		e := actual.(*boundEntry[V])
+		if e.isFullyBound() {
+			return e, true
+		}
+	}
+	return nil, false
+}
+
 func (m *boundLimitedSyncMap[V]) pin(
 	lazy lazyFilteredAttributes,
 	initValue func(*V, attribute.Set),
 ) *boundEntry[V] {
+	// Lock-free fast path for already fully bound concrete entries. Keeps
+	// overflow entries on the locked path and avoids deadlocking when a
+	// ReservoirFunc re-entrantly binds an already-bound concrete series.
+	if e, ok := m.loadFullyBoundConcrete(lazy.Distinct()); ok {
+		return e
+	}
+
 	m.lenMux.Lock()
 	defer m.lenMux.Unlock()
 	plan := m.preparePinLocked(lazy)
 	e := plan.existing
 	if e == nil {
-		e = &boundEntry[V]{bound: true}
+		e = &boundEntry[V]{}
+		e.setBound()
 		initValue(&e.val, plan.attrs)
 	}
 	m.commitPinLocked(plan, e)
@@ -179,15 +326,23 @@ func (m *boundLimitedSyncMap[V]) pin(
 func (m *boundLimitedSyncMap[V]) Clear() {
 	m.lenMux.Lock()
 	defer m.lenMux.Unlock()
+	currentCycle := m.currentCycle()
 	m.Range(func(key, value any) bool {
 		e := value.(*boundEntry[V])
-		if e.bound {
+		if e.isPendingBound() {
+			e.setBound()
+			m.len++
+			return true
+		}
+		if e.isBound() {
 			if e.measured.Load() {
 				e.measured.Store(false)
 			}
 		} else {
+			if e.state.Load() == currentCycle {
+				m.len--
+			}
 			m.Delete(key)
-			m.len--
 		}
 		return true
 	})
@@ -201,6 +356,14 @@ type boundHotColdMap[V any] struct {
 	hotColdWaitGroup
 	pinMux        sync.Mutex
 	hotColdValMap [2]boundLimitedSyncMap[V]
+	// promoteActiveCold lets pin() promote an active uncollected unbound entry
+	// in the cold buffer in-place rather than overwriting it when pin() runs
+	// concurrently with the post-flip drain wait before cold.lenMux is acquired.
+	// Callers enabling this must collect cold entries under cold.lenMux by
+	// resetting promoted entries' val and measured flags, activating any
+	// pending-bound entries, and advancing cold.cycle (instead of calling Clear,
+	// which does not reset val).
+	promoteActiveCold bool
 }
 
 func (m *boundHotColdMap[V]) init(limit int) {
@@ -220,6 +383,17 @@ func (m *boundHotColdMap[V]) pin(
 	lazy lazyFilteredAttributes,
 	initValue func(*V, attribute.Set),
 ) [2]*boundEntry[V] {
+	// Lock-free fast path when both buffers already hold a fully bound
+	// concrete entry. Keeps pending-bound and overflow entries on the locked
+	// path and avoids deadlocking when a ReservoirFunc re-entrantly binds an
+	// already-bound concrete series.
+	d := lazy.Distinct()
+	if e0, ok := m.hotColdValMap[0].loadFullyBoundConcrete(d); ok {
+		if e1, ok := m.hotColdValMap[1].loadFullyBoundConcrete(d); ok {
+			return [2]*boundEntry[V]{e0, e1}
+		}
+	}
+
 	m.pinMux.Lock()
 	defer m.pinMux.Unlock()
 
@@ -240,10 +414,18 @@ func (m *boundHotColdMap[V]) pin(
 
 	planHot := hot.preparePinLocked(lazy)
 	var eColdExisting *boundEntry[V]
+	coldWasActive := false
 	coldActual, coldLoaded := cold.Load(planHot.d)
 	if coldLoaded {
-		if e := coldActual.(*boundEntry[V]); e.bound {
+		e := coldActual.(*boundEntry[V])
+		if e.isBound() {
 			eColdExisting = e
+			coldWasActive = true
+		} else if e.state.Load() == cold.currentCycle() {
+			coldWasActive = true
+			if m.promoteActiveCold {
+				eColdExisting = e
+			}
 		}
 	}
 
@@ -252,12 +434,20 @@ func (m *boundHotColdMap[V]) pin(
 	// both maps remain untouched.
 	eHot := planHot.existing
 	if eHot == nil {
-		eHot = &boundEntry[V]{bound: true}
+		eHot = &boundEntry[V]{}
+		eHot.setBound()
 		initValue(&eHot.val, planHot.attrs)
 	}
 	eCold := eColdExisting
+	coldPending := false
 	if eCold == nil {
-		eCold = &boundEntry[V]{bound: true}
+		eCold = &boundEntry[V]{}
+		if !planHot.overflow && cold.draining.Load() {
+			eCold.setPendingBound()
+			coldPending = true
+		} else {
+			eCold.setBound()
+		}
 		initValue(&eCold.val, planHot.attrs)
 	}
 
@@ -265,9 +455,11 @@ func (m *boundHotColdMap[V]) pin(
 	hot.commitPinLocked(planHot, eHot)
 	if eColdExisting == nil {
 		cold.Store(planHot.d, eCold)
-		if !coldLoaded {
+		if !coldWasActive && !coldPending {
 			cold.len++
 		}
+	} else if !eColdExisting.isBound() {
+		eColdExisting.setBound()
 	}
 	if planHot.overflow {
 		cold.boundOverflow = true
@@ -403,12 +595,12 @@ func (s *boundDeltaSum[N]) collect(
 			dPts[i].Time = t
 			dPts[i].Value = e.val.n.load()
 			i++
-			if e.bound {
+			if e.isBound() {
 				e.val.n.reset()
 				e.measured.Store(false)
 			}
 		}
-		if !e.bound {
+		if !e.isBound() {
 			cold.Delete(key)
 			cold.len--
 		}
