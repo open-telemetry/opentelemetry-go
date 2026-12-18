@@ -16,6 +16,15 @@ type sumValue[N int64 | float64] struct {
 	n             atomicCounter[N]
 	res           FilteredExemplarReservoir[N]
 	attrs         attribute.Set
+	dropExemplars bool
+}
+
+// cumulativeSumValue is the value of a cumulative sum. Unlike sumValue, its
+// counter is safe to read while measurements are being recorded.
+type cumulativeSumValue[N int64 | float64] struct {
+	n             cumulativeCounter[N]
+	res           FilteredExemplarReservoir[N]
+	attrs         attribute.Set
 	startTime     time.Time
 	dropExemplars bool
 }
@@ -35,7 +44,6 @@ func newDeltaSum[N int64 | float64](
 			res:           res,
 			attrs:         attr,
 			dropExemplars: isDrop,
-			// delta aggregators ignore val.startTime, so we leave it zero to save a clock fetch.
 		}
 	}
 	resetFunc := func(v *sumValue[N]) {
@@ -122,7 +130,7 @@ func newCumulativeSum[N int64 | float64](
 	return &cumulativeSum[N]{
 		monotonic: monotonic,
 		start:     now(),
-		values:    limitedSyncMap[*sumValue[N]]{aggLimit: limit},
+		values:    limitedSyncMap[*cumulativeSumValue[N]]{aggLimit: limit},
 		newRes:    r,
 	}
 }
@@ -132,15 +140,15 @@ type cumulativeSum[N int64 | float64] struct {
 	monotonic bool
 	start     time.Time
 
-	values limitedSyncMap[*sumValue[N]]
+	values limitedSyncMap[*cumulativeSumValue[N]]
 	newRes func(attribute.Set) FilteredExemplarReservoir[N]
 }
 
 func (s *cumulativeSum[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
-	sv := s.values.LoadOrStoreAttr(lazy, func(attr attribute.Set) *sumValue[N] {
+	sv := s.values.LoadOrStoreAttr(lazy, func(attr attribute.Set) *cumulativeSumValue[N] {
 		r := s.newRes(attr)
 		_, isDrop := r.(*dropRes[N])
-		return &sumValue[N]{
+		return &cumulativeSumValue[N]{
 			res:           r,
 			attrs:         attr,
 			startTime:     now(),
@@ -175,7 +183,7 @@ func (s *cumulativeSum[N]) collect(
 
 	var i int
 	s.values.Range(func(_, value any) bool {
-		val := value.(*sumValue[N])
+		val := value.(*cumulativeSumValue[N])
 
 		startTime := s.start
 		if perSeriesStartTimeEnabled {

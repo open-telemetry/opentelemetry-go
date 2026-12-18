@@ -426,7 +426,7 @@ func (s *boundDeltaSum[N]) collect(
 }
 
 type boundCumulativeSumValue[N int64 | float64] struct {
-	sumValue[N]
+	cumulativeSumValue[N]
 	once sync.Once
 }
 
@@ -454,7 +454,11 @@ func newBoundCumulativeSum[N int64 | float64](
 }
 
 func (s *boundCumulativeSum[N]) initValue(v *boundCumulativeSumValue[N], attr attribute.Set) {
-	initBoundSumValue(&v.sumValue, attr, s.newRes)
+	r := s.newRes(attr)
+	_, isDrop := r.(*dropRes[N])
+	v.res = r
+	v.attrs = attr
+	v.dropExemplars = isDrop
 }
 
 func markCumulativeMeasured[N int64 | float64](e *boundEntry[boundCumulativeSumValue[N]]) {
