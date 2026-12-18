@@ -17,6 +17,8 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Added
 
+- Add `go.opentelemetry.io/otel/semconv/v1.46.0` and its metric convenience subpackages from OpenTelemetry Semantic Conventions v1.46.0.
+  See the [migration documentation](./semconv/v1.46.0/MIGRATION.md) for upgrading from `go.opentelemetry.io/otel/semconv/v1.45.0`. (#9871)
 - Add `DefaultCardinalityLimit` in `go.opentelemetry.io/otel/sdk/metric`. (#9856)
 - Add experimental `WithBinding` support for `Int64Counter`, `Float64Counter`, `Int64UpDownCounter`, and `Float64UpDownCounter` Sum aggregation in `go.opentelemetry.io/otel/sdk/metric/x`. (#9590)
 - Add the `go.opentelemetry.io/otel/auto/sdk` package to the `go.opentelemetry.io/otel` module.
