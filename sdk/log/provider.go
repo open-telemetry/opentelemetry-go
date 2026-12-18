@@ -91,6 +91,8 @@ type LoggerProvider struct {
 	attributeValueLengthLimit int
 	attributeValueDepthLimit  int
 	allowDupKeys              bool
+	instState                 atomic.Uint32
+	inst                      atomic.Pointer[loggerInstrumentation]
 
 	loggersMu                   sync.Mutex
 	loggers                     map[instrumentation.Scope]weak.Pointer[logger]
@@ -141,6 +143,17 @@ func (p *LoggerProvider) Logger(name string, opts ...log.LoggerOption) log.Logge
 
 	if p.stopped.Load() {
 		return noop.NewLoggerProvider().Logger(name, opts...)
+	}
+
+	// Meter creation can synchronously invoke diagnostics that construct a
+	// LoggerProvider. Register on first use to keep the constructor from
+	// triggering recursive diagnostics or reentering the meter forwarding lock
+	// during SetMeterProvider.
+	// Skip registration already in progress so a callback can also request a
+	// logger from this provider.
+	switch state := p.instState.Load(); state {
+	case loggerInstrumentationUninitialized, loggerInstrumentationRetry:
+		p.initInstrumentation(state)
 	}
 
 	cfg := log.NewLoggerConfig(opts...)

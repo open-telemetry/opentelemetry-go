@@ -97,15 +97,11 @@ func BenchmarkLoggerEmitObservability(b *testing.B) {
 		}
 	}
 
-	lp := NewLoggerProvider()
-	scope := instrumentation.Scope{}
-
-	b.Run("Disabled", run(newLogger(lp, scope)))
+	b.Run("Disabled", run(NewLoggerProvider().Logger("benchmark").(*logger)))
 
 	b.Run("Enabled", func(b *testing.B) {
 		b.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
-		run(newLogger(lp, scope))(b)
+		run(NewLoggerProvider().Logger("benchmark").(*logger))(b)
 	})
 
 	var rm metricdata.ResourceMetrics

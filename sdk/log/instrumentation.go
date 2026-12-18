@@ -15,13 +15,34 @@ import (
 	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
-// newRecordCounterIncr returns a function that increments the log record
-// counter metric. If observability is disabled, it returns nil.
-func newRecordCounterIncr() (func(context.Context), error) {
-	if !x.Observability.Enabled() {
-		return nil, nil
-	}
+type loggerInstrumentation struct {
+	created metric.Int64Counter
+}
 
+const (
+	loggerInstrumentationUninitialized uint32 = iota
+	loggerInstrumentationInProgress
+	loggerInstrumentationRetry
+	loggerInstrumentationDone
+)
+
+func (p *LoggerProvider) initInstrumentation(state uint32) {
+	if !p.instState.CompareAndSwap(state, loggerInstrumentationInProgress) {
+		return
+	}
+	if state == loggerInstrumentationUninitialized && !x.Observability.Enabled() {
+		p.instState.Store(loggerInstrumentationDone)
+		return
+	}
+	if err := p.registerInstrumentation(); err != nil {
+		// Error handlers may request a logger. Allow a retry only after the
+		// handler returns.
+		defer p.instState.Store(loggerInstrumentationRetry)
+		otel.Handle(err)
+	}
+}
+
+func (p *LoggerProvider) registerInstrumentation() error {
 	m := otel.GetMeterProvider().Meter(
 		"go.opentelemetry.io/otel/sdk/log",
 		metric.WithInstrumentationVersion(sdk.Version()),
@@ -30,10 +51,15 @@ func newRecordCounterIncr() (func(context.Context), error) {
 
 	created, err := otelconv.NewSDKLogCreated(m)
 	if err != nil {
-		err = fmt.Errorf("failed to create log created metric: %w", err)
-		return nil, err
+		return fmt.Errorf("failed to create log created metric: %w", err)
 	}
-	inst := created.Inst()
-	f := func(ctx context.Context) { inst.Add(ctx, 1) }
-	return f, nil
+	p.inst.Store(&loggerInstrumentation{created: created.Inst()})
+	p.instState.Store(loggerInstrumentationDone)
+	return nil
+}
+
+func (i *loggerInstrumentation) recordCreated(ctx context.Context) {
+	if i != nil {
+		i.created.Add(ctx, 1)
+	}
 }
