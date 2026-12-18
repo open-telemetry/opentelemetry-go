@@ -36,29 +36,24 @@ type meterProvider struct {
 // It is guaranteed by the caller that this happens only once.
 func (p *meterProvider) setDelegate(provider metric.MeterProvider) {
 	p.mtx.Lock()
-	defer p.mtx.Unlock()
-
 	p.delegate = provider
+	metersSnapshot := p.meters
+	p.meters = nil
+	p.mtx.Unlock()
 
-	if len(p.meters) == 0 {
-		return
-	}
-
-	for _, meter := range p.meters {
+	for _, meter := range metersSnapshot {
 		meter.setDelegate(provider)
 	}
-
-	p.meters = nil
 }
 
 // Meter implements MeterProvider.
 func (p *meterProvider) Meter(name string, opts ...metric.MeterOption) metric.Meter {
 	p.mtx.Lock()
-	defer p.mtx.Unlock()
-
-	if p.delegate != nil {
-		return p.delegate.Meter(name, opts...)
+	if delegate := p.delegate; delegate != nil {
+		p.mtx.Unlock()
+		return delegate.Meter(name, opts...)
 	}
+	defer p.mtx.Unlock()
 
 	// At this moment it is guaranteed that no sdk is installed, save the meter in the meters map.
 
@@ -124,10 +119,12 @@ type instID struct {
 //
 // It is guaranteed by the caller that this happens only once.
 func (m *meter) setDelegate(provider metric.MeterProvider) {
+	// The provider may call back into m while constructing the delegate.
+	meter := provider.Meter(m.name, m.opts...)
+
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 
-	meter := provider.Meter(m.name, m.opts...)
 	m.delegate = meter
 
 	for _, inst := range m.instruments {

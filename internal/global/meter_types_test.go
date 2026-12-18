@@ -13,10 +13,14 @@ import (
 type testMeterProvider struct {
 	embedded.MeterProvider
 
-	count int
+	count   int
+	onMeter func(string)
 }
 
-func (p *testMeterProvider) Meter(string, ...metric.MeterOption) metric.Meter {
+func (p *testMeterProvider) Meter(name string, _ ...metric.MeterOption) metric.Meter {
+	if p.onMeter != nil {
+		p.onMeter(name)
+	}
 	p.count++
 	return &testMeter{}
 }

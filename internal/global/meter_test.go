@@ -39,6 +39,61 @@ func TestMeterProviderConcurrentSafe(*testing.T) {
 	<-done
 }
 
+func TestMeterProviderReentrantDelegateInstallation(t *testing.T) {
+	ResetForTest(t)
+	provider := MeterProvider().(*meterProvider)
+	cached := provider.Meter("startup").(*meter)
+	delegate := &testMeterProvider{onMeter: func(name string) {
+		if name != "startup" {
+			return
+		}
+		require.True(t, provider.mtx.TryLock(), "forwarding mutex held during delegate installation")
+		provider.mtx.Unlock()
+		assert.IsType(t, &testMeter{}, MeterProvider().Meter("diagnostics"))
+	}}
+
+	SetMeterProvider(delegate)
+
+	assert.IsType(t, &testMeter{}, cached.delegate)
+	assert.Equal(t, 2, delegate.count)
+}
+
+func TestMeterProviderReentrantDelegatedLookup(t *testing.T) {
+	provider := new(meterProvider)
+	delegate := &testMeterProvider{onMeter: func(name string) {
+		if name != "startup" {
+			return
+		}
+		require.True(t, provider.mtx.TryLock(), "forwarding mutex held during delegate lookup")
+		provider.mtx.Unlock()
+		assert.IsType(t, &testMeter{}, provider.Meter("diagnostics"))
+	}}
+	provider.setDelegate(delegate)
+
+	assert.IsType(t, &testMeter{}, provider.Meter("startup"))
+	assert.Equal(t, 2, delegate.count)
+}
+
+func TestMeterReentrantInstrumentCreationDuringDelegateInstallation(t *testing.T) {
+	provider := new(meterProvider)
+	cached := provider.Meter("startup").(*meter)
+	var counter metric.Int64Counter
+	delegate := &testMeterProvider{onMeter: func(string) {
+		require.True(t, cached.mtx.TryLock(), "meter mutex held during delegate meter creation")
+		cached.mtx.Unlock()
+		var err error
+		counter, err = cached.Int64Counter("diagnostics")
+		require.NoError(t, err)
+	}}
+
+	provider.setDelegate(delegate)
+
+	got := cached.delegate.(*testMeter)
+	assert.Equal(t, 1, got.siCount)
+	require.NotNil(t, counter)
+	assert.True(t, counter.Enabled(t.Context()), "instrument created during installation was not delegated")
+}
+
 var zeroCallback metric.Callback = func(context.Context, metric.Observer) error {
 	return nil
 }
