@@ -485,9 +485,10 @@ func TestDropInvalidAttrs(t *testing.T) {
 		for i := range 1000 {
 			in = append(in, attribute.Int("k"+strconv.Itoa(i), i))
 		}
-		in[500] = invalid
+		in[10] = invalid
 		got, dropped := dropInvalidAttrs(in, 128)
-		if want := slices.Clone(in[:128]); !slices.Equal(got, want) || dropped != 1000-128 {
+		want := append(slices.Clone(in[:10]), in[11:129]...)
+		if !slices.Equal(got, want) || dropped != 1000-128 {
 			t.Errorf("dropInvalidAttrs: len = %d, dropped = %d; want the first 128 attributes and %d",
 				len(got), dropped, 1000-128)
 		}
@@ -520,6 +521,100 @@ func TestDropInvalidAttrs(t *testing.T) {
 		got, dropped := dropInvalidAttrs([]attribute.KeyValue{invalid, invalid}, -1)
 		if got != nil || dropped != 2 {
 			t.Errorf("dropInvalidAttrs = %v, %d; want nil, 2", got, dropped)
+		}
+	})
+
+	many := func(n int) []attribute.KeyValue {
+		out := make([]attribute.KeyValue, n)
+		for i := range out {
+			out[i] = attribute.Int("k"+strconv.Itoa(i), i)
+		}
+		return out
+	}
+
+	t.Run("AllInvalidDoesNotAllocate", func(t *testing.T) {
+		in := make([]attribute.KeyValue, 1000)
+		for i := range in {
+			in[i] = invalid
+		}
+		for _, limit := range []int{-1, 1, 128} {
+			var got []attribute.KeyValue
+			var dropped int
+			allocs := testing.AllocsPerRun(100, func() {
+				got, dropped = dropInvalidAttrs(in, limit)
+			})
+			if allocs != 0 {
+				t.Errorf("limit %d: allocations = %v, want 0", limit, allocs)
+			}
+			if got != nil || dropped != len(in) {
+				t.Errorf("limit %d: dropInvalidAttrs = %v, %d; want nil, %d", limit, got, dropped, len(in))
+			}
+		}
+	})
+
+	t.Run("ZeroLimitDropsEverything", func(t *testing.T) {
+		for _, in := range [][]attribute.KeyValue{nil, {a, b}, {invalid, a}} {
+			if got, dropped := dropInvalidAttrs(in, 0); got != nil || dropped != len(in) {
+				t.Errorf("dropInvalidAttrs(%v, 0) = %v, %d; want nil, %d", in, got, dropped, len(in))
+			}
+		}
+	})
+
+	t.Run("MostlyInvalidSizesTheNewSliceToTheValidOnes", func(t *testing.T) {
+		in := many(1000)
+		for i := range in {
+			in[i] = invalid
+		}
+		in[700] = a
+		orig := slices.Clone(in)
+		got, dropped := dropInvalidAttrs(in, -1)
+		if !slices.Equal(got, []attribute.KeyValue{a}) || dropped != 999 {
+			t.Errorf("dropInvalidAttrs: got %v, %d; want [a], 999", got, dropped)
+		}
+		if cap(got) != 1 {
+			t.Errorf("cap = %d, want 1", cap(got))
+		}
+		if !slices.Equal(in, orig) {
+			t.Errorf("input modified")
+		}
+
+		// A few valid attributes spread through the input, with a limit.
+		in[100] = b
+		in[900] = b
+		got, dropped = dropInvalidAttrs(in, 2)
+		if !slices.Equal(got, []attribute.KeyValue{b, a}) || dropped != 998 {
+			t.Errorf("limit 2: got %v, %d; want [b a], 998", got, dropped)
+		}
+		if cap(got) != 2 {
+			t.Errorf("limit 2: cap = %d, want 2", cap(got))
+		}
+	})
+
+	t.Run("ValidPrefixOfLimitLeavesTruncationToTheCaller", func(t *testing.T) {
+		// The first 128 attributes are valid, so nothing has to be filtered:
+		// the input is returned as is, and the caller truncates it to 128.
+		in := many(1000)
+		in[500] = invalid
+		got, dropped := dropInvalidAttrs(in, 128)
+		if len(got) != len(in) || &got[0] != &in[0] || dropped != 0 {
+			t.Errorf("dropInvalidAttrs: len = %d, dropped = %d; want the input slice and 0", len(got), dropped)
+		}
+
+		// An invalid attribute inside the first 128 is still filtered out,
+		// and valid attributes after the first 128 fill the gap.
+		in[10] = invalid
+		got, dropped = dropInvalidAttrs(in, 128)
+		want := append(slices.Clone(in[:10]), in[11:129]...)
+		if !slices.Equal(got, want) || dropped != 1000-128 {
+			t.Errorf(
+				"dropInvalidAttrs: len = %d, dropped = %d; want 128 attributes and %d",
+				len(got),
+				dropped,
+				1000-128,
+			)
+		}
+		if cap(got) != 128 {
+			t.Errorf("cap = %d, want 128", cap(got))
 		}
 	})
 }

@@ -569,67 +569,101 @@ func (s *recordingSpan) AddEvent(name string, o ...trace.EventOption) {
 // This method assumes s.mu.Lock is held by the caller.
 func (s *recordingSpan) addEvent(name string, o ...trace.EventOption) {
 	c := trace.NewEventConfig(o...)
-	// Drop invalid attributes first, like SetAttributes does, so they are
-	// counted as dropped and do not take up room under the count limit.
-	attrs, invalid := dropInvalidAttrs(c.Attributes(), -1)
-	attrs, _, _ = attrnorm.KeyValuesDedupLimitDepth(
-		attrs,
-		s.tracer.provider.spanLimits.AttributeValueDepthLimit,
-	)
-	e := Event{Name: name, Attributes: attrs, DroppedAttributeCount: invalid, Time: c.Timestamp()}
-
-	// Discard attributes over limit.
+	attrs := c.Attributes()
 	limit := s.tracer.provider.spanLimits.AttributePerEventCountLimit
+	dropped := 0
 	if limit == 0 {
-		// Drop all attributes.
-		e.DroppedAttributeCount += len(e.Attributes)
-		e.Attributes = nil
-	} else if limit > 0 && len(e.Attributes) > limit {
-		// Drop over capacity.
-		e.DroppedAttributeCount += len(e.Attributes) - limit
-		e.Attributes = e.Attributes[:limit]
+		// The count limit drops every attribute, so there is no need to look
+		// at them or normalize them.
+		dropped = len(attrs)
+		attrs = nil
+	} else {
+		// Drop invalid attributes first, like SetAttributes does, so they are
+		// counted as dropped and do not take up room under the count limit.
+		// The limit is passed along so the new slice is not larger than the
+		// attributes that are kept.
+		attrs, dropped = dropInvalidAttrs(attrs, limit)
+
+		// Apply the per-event attribute count limit before normalizing, so
+		// that normalization only looks at the attributes that will be kept.
+		// Top-level keys are not deduplicated, so truncating here keeps the
+		// same attributes as truncating afterwards.
+		if limit > 0 && len(attrs) > limit {
+			dropped += len(attrs) - limit
+			attrs = attrs[:limit]
+		}
+
+		attrs, _, _ = attrnorm.KeyValuesDedupLimitDepth(
+			attrs,
+			s.tracer.provider.spanLimits.AttributeValueDepthLimit,
+		)
 	}
 
-	s.events.add(e)
+	s.events.add(Event{Name: name, Attributes: attrs, DroppedAttributeCount: dropped, Time: c.Timestamp()})
 }
 
 // dropInvalidAttrs returns attrs without its invalid attributes, and the
 // number of attributes it dropped.
 //
-// When every attribute is valid, attrs itself is returned and nothing is
-// allocated. Otherwise the result is a new slice and attrs is not modified,
-// so it is safe to call with a slice the caller still owns.
+// A limit of 0 drops every attribute and returns nil, len(attrs). A negative
+// limit keeps every valid attribute. A positive limit keeps at most limit
+// valid attributes, and counts the invalid and the over-limit attributes
+// together in the returned number.
 //
-// A negative limit keeps every valid attribute. Otherwise at most limit
-// attributes are kept, and the new slice is never larger than that, so it does
-// not retain more memory than it uses. The attributes over the limit are
-// counted in the returned number, as dropped. The limit is only applied when
-// a new slice is made: when every attribute is valid, attrs is returned in
-// full.
+// When no invalid attribute has to be removed from the attributes that can be
+// kept, attrs itself is returned and nothing is allocated: either every
+// attribute is valid, or limit is positive and the first limit attributes are
+// valid. In the second case the caller truncates attrs to limit and counts the
+// rest as dropped, so invalid attributes after the first limit do not matter.
+//
+// Otherwise the result is a new slice, sized exactly to the attributes kept,
+// and attrs is not modified, so it is safe to call with a slice the caller
+// still owns. If no attribute is kept, nil is returned and nothing is
+// allocated.
 func dropInvalidAttrs(attrs []attribute.KeyValue, limit int) ([]attribute.KeyValue, int) {
-	first := slices.IndexFunc(attrs, func(kv attribute.KeyValue) bool { return !kv.Valid() })
+	if limit == 0 {
+		return nil, len(attrs)
+	}
+
+	// Only the first limit attributes can be kept, so an invalid attribute
+	// after them does not need to be looked for.
+	scan := attrs
+	if limit > 0 && len(scan) > limit {
+		scan = attrs[:limit]
+	}
+	first := slices.IndexFunc(scan, func(kv attribute.KeyValue) bool { return !kv.Valid() })
 	if first < 0 {
 		return attrs, 0
 	}
 
-	size := len(attrs) - 1
-	if limit >= 0 {
-		size = min(size, limit)
-	}
-	kept := make([]attribute.KeyValue, 0, size)
-	for _, kv := range attrs {
-		if len(kept) == size {
+	// attrs[:first] are valid. Count the valid attributes that will be kept,
+	// so the new slice is no larger than needed.
+	valid := first
+	for _, kv := range attrs[first+1:] {
+		if limit > 0 && valid == limit {
 			break
 		}
 		if kv.Valid() {
-			kept = append(kept, kv)
+			valid++
 		}
 	}
-	dropped := len(attrs) - len(kept)
-	if len(kept) == 0 {
-		return nil, dropped
+	if valid == 0 {
+		return nil, len(attrs)
 	}
-	return kept, dropped
+
+	kept := make([]attribute.KeyValue, valid)
+	copy(kept, attrs[:first])
+	i := first
+	for _, kv := range attrs[first+1:] {
+		if i == valid {
+			break
+		}
+		if kv.Valid() {
+			kept[i] = kv
+			i++
+		}
+	}
+	return kept, len(attrs) - valid
 }
 
 // SetName sets the name of this span. If this span is not being recorded than
