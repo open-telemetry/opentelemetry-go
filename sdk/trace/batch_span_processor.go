@@ -442,20 +442,17 @@ func (bsp *batchSpanProcessor) enqueueBlocking(sd ReadOnlySpan) {
 		return
 	}
 
-	// Fast path: Shutdown sets stopped before enqueueStopCh can close. Check
-	// stopped and attempt a non-blocking send so the common non-full path
-	// avoids runtime.selectgo contending on enqueueStopCh.
-	if bsp.stopped.Load() {
-		return
-	}
+	// Fast path: OnEnd already checks stopped (matching enqueueDrop). Attempt a
+	// non-blocking send so the common non-full path avoids runtime.selectgo
+	// contending on enqueueStopCh. If drainQueue has already exited, a
+	// concurrent caller past OnEnd's check may land sd in an available queue
+	// slot (here or in the select below) without exporting it, and still return.
 	select {
 	case bsp.queue <- sd:
 		return
 	default:
 	}
 
-	// If drainQueue has already exited, both cases may be ready and sd may
-	// land in queue without being exported; the caller still returns.
 	select {
 	case bsp.queue <- sd:
 	case <-bsp.enqueueStopCh:

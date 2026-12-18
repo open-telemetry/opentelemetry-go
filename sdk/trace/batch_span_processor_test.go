@@ -936,25 +936,37 @@ func TestBatchSpanProcessorEnqueueAfterShutdown(t *testing.T) {
 	})
 
 	t.Run("BufferedQueue", func(t *testing.T) {
-		for _, tc := range enqueue {
-			t.Run(tc.name, func(t *testing.T) {
-				bsp := NewBatchSpanProcessor(
-					&testBatchExporter{},
-					WithBlocking(),
-					WithBatchTimeout(time.Hour),
-					WithMaxQueueSize(1),
-					WithMaxExportBatchSize(1),
-				).(*batchSpanProcessor)
-				require.NoError(t, bsp.Shutdown(t.Context()))
+		t.Run("OnEnd", func(t *testing.T) {
+			bsp := NewBatchSpanProcessor(
+				&testBatchExporter{},
+				WithBlocking(),
+				WithBatchTimeout(time.Hour),
+				WithMaxQueueSize(1),
+				WithMaxExportBatchSize(1),
+			).(*batchSpanProcessor)
+			require.NoError(t, bsp.Shutdown(t.Context()))
 
-				for range 100 {
-					enqueued, err := tc.fn(t, bsp)
-					assert.NoError(t, err)
-					assert.False(t, enqueued)
-					assert.Empty(t, bsp.queue, "enqueue accepted data after Shutdown")
-				}
-			})
-		}
+			bsp.OnEnd(span)
+			assert.Empty(t, bsp.queue, "OnEnd accepted data after Shutdown")
+		})
+
+		t.Run("ForceFlush", func(t *testing.T) {
+			bsp := NewBatchSpanProcessor(
+				&testBatchExporter{},
+				WithBlocking(),
+				WithBatchTimeout(time.Hour),
+				WithMaxQueueSize(1),
+				WithMaxExportBatchSize(1),
+			).(*batchSpanProcessor)
+			require.NoError(t, bsp.Shutdown(t.Context()))
+
+			for range 100 {
+				enqueued, err := bsp.enqueueForceFlush(t.Context(), make(chan struct{}))
+				assert.NoError(t, err)
+				assert.False(t, enqueued)
+				assert.Empty(t, bsp.queue, "enqueueForceFlush accepted data after Shutdown")
+			}
+		})
 	})
 }
 
