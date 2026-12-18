@@ -758,17 +758,17 @@ func (b Baggage) String() string {
 			continue
 		}
 		if sb.Len() > 0 {
-			sb.WriteString(listDelimiter)
+			_, _ = sb.WriteString(listDelimiter)
 		}
-		sb.WriteString(k)
-		sb.WriteString(keyValueDelimiter)
-		sb.WriteString(valueEscape(v.Value()))
+		_, _ = sb.WriteString(k)
+		_, _ = sb.WriteString(keyValueDelimiter)
+		_, _ = sb.WriteString(valueEscape(v.Value()))
 		if md := v.Metadata(); md != "" {
-			sb.WriteString(propertyDelimiter)
-			sb.WriteString(md)
+			_, _ = sb.WriteString(propertyDelimiter)
+			_, _ = sb.WriteString(md)
 		} else if props := v.Properties(); len(props) > 0 {
-			sb.WriteString(propertyDelimiter)
-			sb.WriteString(fromInternalProperties(props).String())
+			_, _ = sb.WriteString(propertyDelimiter)
+			_, _ = sb.WriteString(fromInternalProperties(props).String())
 		}
 	}
 	return sb.String()
