@@ -1,20 +1,22 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package sdk
+package autosdk
 
 import (
 	"context"
 	"math"
+	"reflect"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 
+	"go.opentelemetry.io/otel/internal/autosdk/internal/telemetry"
 	"go.opentelemetry.io/otel/trace"
-
-	"go.opentelemetry.io/otel/auto/sdk/internal/telemetry"
 )
 
 const tName = "tracer.name"
@@ -67,6 +69,42 @@ func TestTracerStartAddsSpanToCtx(t *testing.T) {
 	assert.Same(t, s, trace.SpanFromContext(ctx))
 }
 
+func TestTracerStartSiblingsHookCtx(t *testing.T) {
+	originalStart := start
+	t.Cleanup(func() { start = originalStart })
+
+	hookCtxs := map[trace.Span]context.Context{}
+	start = func(ctx context.Context, s *span, _ *trace.SpanContext, _ *bool, _ *trace.SpanContext) {
+		hookCtxs[s] = ctx
+	}
+
+	tr := TracerProvider().Tracer(tName)
+	ctx, parent := tr.Start(t.Context(), "parent")
+	_, a := tr.Start(ctx, "a")
+	_, b := tr.Start(ctx, "b")
+
+	assert.Same(t, parent, trace.SpanFromContext(hookCtxs[parent]))
+	assert.Same(t, a, trace.SpanFromContext(hookCtxs[a]))
+	assert.Same(t, b, trace.SpanFromContext(hookCtxs[b]))
+}
+
+func TestTracerStartSpanRetainsHookCtx(t *testing.T) {
+	originalStart := start
+	t.Cleanup(func() { start = originalStart })
+
+	var weakHookCtx weak.Pointer[byte]
+	start = func(ctx context.Context, _ *span, _ *trace.SpanContext, _ *bool, _ *trace.SpanContext) {
+		ctxAddr := (*byte)(reflect.ValueOf(ctx).UnsafePointer())
+		weakHookCtx = weak.Make(ctxAddr)
+	}
+
+	tr := TracerProvider().Tracer(tName)
+	_, s := tr.Start(t.Context(), "span")
+	runtime.GC()
+	assert.NotNil(t, weakHookCtx.Value(), "hook context collected while span is alive")
+	runtime.KeepAlive(s)
+}
+
 func TestTracerConcurrentSafe(t *testing.T) {
 	t.Parallel()
 
@@ -100,5 +138,31 @@ func TestTracerConcurrentSafe(t *testing.T) {
 
 		<-done0
 		<-done1
+	})
+}
+
+func BenchmarkTracerStart(b *testing.B) {
+	tr := TracerProvider().Tracer(tName)
+
+	b.Run("Recording", func(b *testing.B) {
+		ctx := b.Context()
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = tr.Start(ctx, "span.name")
+		}
+	})
+
+	b.Run("Dropped", func(b *testing.B) {
+		originalStart := start
+		b.Cleanup(func() { start = originalStart })
+		start = func(_ context.Context, _ *span, _ *trace.SpanContext, sampled *bool, _ *trace.SpanContext) {
+			*sampled = false
+		}
+
+		ctx := b.Context()
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = tr.Start(ctx, "span.name")
+		}
 	})
 }

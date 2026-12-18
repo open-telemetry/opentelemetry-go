@@ -25,10 +25,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"go.opentelemetry.io/otel/auto/sdk"
-
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/internal/autosdk"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/embedded"
 )
@@ -178,7 +177,7 @@ func (t *tracer) newSpan(
 	// should not be read from the global.
 
 	if *autoSpan {
-		tracer := sdk.TracerProvider().Tracer(t.name, t.opts...)
+		tracer := autosdk.TracerProvider().Tracer(t.name, t.opts...)
 		return tracer.Start(ctx, name, opts...)
 	}
 

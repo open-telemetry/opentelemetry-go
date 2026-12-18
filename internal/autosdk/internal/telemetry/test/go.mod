@@ -1,4 +1,4 @@
-module go.opentelemetry.io/otel/auto/sdk/internal/telemetry/test
+module go.opentelemetry.io/otel/internal/autosdk/internal/telemetry/test
 
 go 1.26.0
 

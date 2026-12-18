@@ -1,9 +1,10 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package sdk
+package autosdk
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -17,11 +18,10 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/internal/autosdk/internal/telemetry"
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
-
-	"go.opentelemetry.io/otel/auto/sdk/internal/telemetry"
 )
 
 type span struct {
@@ -33,6 +33,8 @@ type span struct {
 	mu     sync.Mutex
 	traces *telemetry.Traces
 	span   *telemetry.Span
+
+	hookCtx context.Context
 }
 
 func (s *span) SpanContext() trace.SpanContext {
@@ -40,6 +42,14 @@ func (s *span) SpanContext() trace.SpanContext {
 		return trace.SpanContext{}
 	}
 	// s.spanContext is immutable, do not acquire lock s.mu.
+	return s.spanContext
+}
+
+// started is an eBPF hook for supplying the span context after its storage has
+// been initialized and before the SDK copies it into the exported span.
+//
+//go:noinline
+func (s *span) started() trace.SpanContext {
 	return s.spanContext
 }
 
