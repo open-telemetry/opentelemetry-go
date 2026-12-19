@@ -413,10 +413,6 @@ func (r *PeriodicReader) ForceFlush(ctx context.Context) error {
 
 // Shutdown flushes pending telemetry and then stops the export pipeline.
 //
-// An export already in flight may use up to half of the time left on ctx (or
-// of the export timeout when ctx has no deadline) before it is canceled; the
-// final flush keeps the rest.
-//
 // This method is safe to call concurrently.
 func (r *PeriodicReader) Shutdown(ctx context.Context) error {
 	err := ErrReaderShutdown
@@ -432,19 +428,12 @@ func (r *PeriodicReader) Shutdown(ctx context.Context) error {
 
 		// Stop the run loop. Let a collect and export already in flight finish:
 		// with delta temporality its data has been removed from the SDK and
-		// would be lost if the export were canceled. The wait is bounded by the
-		// export timeout and by half of the time left on ctx, so that the final
-		// flush below keeps the other half; after that the export is canceled.
+		// would be lost if the export were canceled. It is still bounded by the
+		// export timeout and by ctx, after which it is canceled.
 		close(r.stop)
-		waitCtx := ctx
-		if deadline, ok := ctx.Deadline(); ok {
-			var cancelWait context.CancelFunc
-			waitCtx, cancelWait = context.WithDeadline(ctx, time.Now().Add(time.Until(deadline)/2))
-			defer cancelWait()
-		}
 		select {
 		case <-r.done:
-		case <-waitCtx.Done():
+		case <-ctx.Done():
 		}
 		r.cancel()
 		<-r.done
