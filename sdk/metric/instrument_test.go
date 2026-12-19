@@ -65,7 +65,7 @@ func BenchmarkInstrument(b *testing.B) {
 		in, _ = build.Sum(true)
 		meas = append(meas, in)
 
-		o := observable[int64]{measures: meas}
+		o := measures[int64](meas)
 
 		b.ReportAllocs()
 		b.ResetTimer()

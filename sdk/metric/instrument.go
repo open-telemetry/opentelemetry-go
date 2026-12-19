@@ -324,8 +324,7 @@ type observable[N int64 | float64] struct {
 	metric.Observable
 	observableID[N]
 
-	meter    *meter
-	measures measures[N]
+	meter *meter
 	// pipeMeasures holds the measures of this observable for each pipeline.
 	// It is only written while the observable is being created, before it
 	// is shared, and is read-only afterwards.
@@ -346,14 +345,8 @@ func newObservable[N int64 | float64](m *meter, kind InstrumentKind, name, desc,
 	}
 }
 
-// observe records the val for the set of attrs.
-func (o *observable[N]) observe(val N, s attribute.Set) {
-	o.measures.observe(val, s)
-}
-
 // appendMeasures adds meas, the measures of this observable for pipeline p.
 func (o *observable[N]) appendMeasures(p *pipeline, meas []aggregate.Measure[N]) {
-	o.measures = append(o.measures, meas...)
 	if o.pipeMeasures == nil {
 		o.pipeMeasures = make(map[*pipeline][]aggregate.Measure[N])
 	}
@@ -376,7 +369,7 @@ var errEmptyAgg = errors.New("no aggregators for observable instrument")
 // no-op because it does not have any aggregators. Also, an error is returned
 // if scope defines a Meter other than the one o was created by.
 func (o *observable[N]) registerable(m *meter) error {
-	if len(o.measures) == 0 {
+	if len(o.pipeMeasures) == 0 {
 		return errEmptyAgg
 	}
 	if m != o.meter {
