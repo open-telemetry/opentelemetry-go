@@ -219,13 +219,13 @@ func (c *httpClient) uploadLogs(ctx context.Context, data []*logpb.ResourceLogs)
 		}
 
 		statusCode = resp.StatusCode
-		respData, err := c.readResponse(resp)
-		if err != nil {
-			return err
-		}
+		respData, readErr := c.readResponse(resp)
 		if sc := resp.StatusCode; sc >= 200 && sc <= 299 {
 			// Success, do not retry.
 
+			if readErr != nil {
+				return readErr
+			}
 			if len(respData) == 0 {
 				return nil
 			}
@@ -253,11 +253,22 @@ func (c *httpClient) uploadLogs(ctx context.Context, data []*logpb.ResourceLogs)
 		// body, so we read it to include in the error
 		// message to be returned. It will help in
 		// debugging the actual issue.
-		respStr := strings.TrimSpace(string(respData))
-		if respStr == "" {
-			respStr = "(empty)"
+		// A body that cannot be read must not stop a retryable status from
+		// being retried. It is only used in the error message.
+		// An oversized response is not retried.
+		if errors.Is(readErr, internal.ErrResponseBodyTooLarge) {
+			return readErr
 		}
-		bodyErr := fmt.Errorf("body: %s", respStr)
+		var bodyErr error
+		if readErr != nil {
+			bodyErr = fmt.Errorf("failed to read response body: %w", readErr)
+		} else {
+			respStr := strings.TrimSpace(string(respData))
+			if respStr == "" {
+				respStr = "(empty)"
+			}
+			bodyErr = fmt.Errorf("body: %s", respStr)
+		}
 
 		switch resp.StatusCode {
 		case http.StatusTooManyRequests,

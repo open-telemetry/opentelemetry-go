@@ -15,6 +15,10 @@ import (
 	"strings"
 )
 
+// ErrResponseBodyTooLarge is wrapped by the error returned for a response body
+// larger than the configured limit.
+var ErrResponseBodyTooLarge = errors.New("response body too large")
+
 // CopyHTTPResponseBody copies the decoded response body, enforcing maxSize on
 // the decompressed bytes. The caller remains responsible for closing resp.Body.
 func CopyHTTPResponseBody(dst io.Writer, resp *http.Response, maxSize int64) error {
@@ -41,7 +45,7 @@ func CopyResponseBody(dst io.Writer, src io.Reader, maxSize int64) error {
 	var extra [1]byte
 	_, err := io.ReadFull(src, extra[:])
 	if err == nil {
-		return fmt.Errorf("response body too large: exceeded %d bytes", maxSize)
+		return fmt.Errorf("%w: exceeded %d bytes", ErrResponseBodyTooLarge, maxSize)
 	}
 	if errors.Is(err, io.EOF) {
 		return nil

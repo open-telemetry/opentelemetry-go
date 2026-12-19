@@ -33,6 +33,7 @@ func TestGzipResponses(t *testing.T) {
 		malformed bool
 		limit     int64
 		wantErr   string
+		retried   bool
 	}{
 		{name: "success", status: http.StatusOK, limit: 1024},
 		{name: "partial success", status: http.StatusOK, body: partial, limit: 1024, wantErr: "two rejected"},
@@ -60,6 +61,7 @@ func TestGzipResponses(t *testing.T) {
 		},
 		{
 			name:      "malformed retryable response",
+			retried:   true,
 			status:    http.StatusServiceUnavailable,
 			body:      []byte("not a gzip response"),
 			malformed: true,
@@ -114,7 +116,11 @@ func TestGzipResponses(t *testing.T) {
 				} else {
 					assert.ErrorContains(t, exportErr, tc.wantErr)
 				}
-				assert.Equal(t, int32(1), calls.Load(), "response must not be retried")
+				if tc.retried {
+					assert.Greater(t, calls.Load(), int32(1), "response must be retried")
+				} else {
+					assert.Equal(t, int32(1), calls.Load(), "response must not be retried")
+				}
 			})
 		}
 	}
