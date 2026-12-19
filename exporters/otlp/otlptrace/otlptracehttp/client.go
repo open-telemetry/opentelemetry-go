@@ -258,15 +258,23 @@ func (c *client) UploadTraces(ctx context.Context, protoSpans []*tracepb.Resourc
 		// body, so we read it to include in the error
 		// message to be returned. It will help in
 		// debugging the actual issue.
+		// A body that cannot be read must not stop a retryable status from
+		// being retried. It is only used in the error message.
 		var respData bytes.Buffer
+		var bodyErr error
 		if err := internal.CopyHTTPResponseBody(&respData, resp, c.cfg.MaxResponseSize); err != nil {
-			return err
+			// An oversized response is not retried.
+			if errors.Is(err, internal.ErrResponseBodyTooLarge) {
+				return err
+			}
+			bodyErr = fmt.Errorf("failed to read response body: %w", err)
+		} else {
+			respStr := strings.TrimSpace(respData.String())
+			if respStr == "" {
+				respStr = "(empty)"
+			}
+			bodyErr = fmt.Errorf("body: %s", respStr)
 		}
-		respStr := strings.TrimSpace(respData.String())
-		if respStr == "" {
-			respStr = "(empty)"
-		}
-		bodyErr := fmt.Errorf("body: %s", respStr)
 
 		switch statusCode {
 		case http.StatusTooManyRequests,
