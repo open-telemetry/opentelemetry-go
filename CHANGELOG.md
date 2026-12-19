@@ -47,6 +47,8 @@ with further details in the [versioning policy](VERSIONING.md).
 - Reject `AggregationExplicitBucketHistogram` boundaries containing NaN in `go.opentelemetry.io/otel/sdk/metric`. (#9647)
 - `NewBatchSpanProcessor` in `go.opentelemetry.io/otel/sdk/trace` no longer panics when `WithMaxQueueSize` or `WithMaxExportBatchSize` is given a negative size.
   The value of `OTEL_BSP_MAX_QUEUE_SIZE` or `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, or the default, is used instead. (#9758)
+- `NewBatchSpanProcessor` in `go.opentelemetry.io/otel/sdk/trace` no longer spins its worker goroutine when `WithBatchTimeout` or `OTEL_BSP_SCHEDULE_DELAY` is given a non-positive value.
+  The value of `OTEL_BSP_SCHEDULE_DELAY`, or the default, is used instead.
 - Warn about and ignore an unsupported `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` value in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, and interpret these variables case-insensitively in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9769)
   Previously, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp` used `http/protobuf` for an unsupported value, so a misspelled `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` overrode a valid `OTEL_EXPORTER_OTLP_PROTOCOL`.
 

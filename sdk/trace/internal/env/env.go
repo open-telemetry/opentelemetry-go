@@ -105,10 +105,10 @@ func positiveIntEnvOr(key string, defaultValue int) int {
 }
 
 // BatchSpanProcessorScheduleDelay returns the environment variable value for
-// the OTEL_BSP_SCHEDULE_DELAY key if it exists, otherwise defaultValue is
-// returned.
+// the OTEL_BSP_SCHEDULE_DELAY key if it exists and is a positive integer,
+// otherwise defaultValue is returned.
 func BatchSpanProcessorScheduleDelay(defaultValue int) int {
-	return IntEnvOr(BatchSpanProcessorScheduleDelayKey, defaultValue)
+	return positiveIntEnvOr(BatchSpanProcessorScheduleDelayKey, defaultValue)
 }
 
 // BatchSpanProcessorExportTimeout returns the environment variable value for
