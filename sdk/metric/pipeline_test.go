@@ -96,19 +96,6 @@ func TestPipelineConcurrentSafe(t *testing.T) {
 		wg.Go(func() {
 			pipe.addMultiCallback(func(context.Context) error { return nil })
 		})
-
-		wg.Go(func() {
-			b := aggregate.Builder[int64]{
-				Temporality:      metricdata.CumulativeTemporality,
-				ReservoirFunc:    nil,
-				AggregationLimit: 0,
-			}
-			var oID observableID[int64]
-			m, _ := b.PrecomputedSum(false)
-			measures := []aggregate.Measure[int64]{}
-			measures = append(measures, m)
-			pipe.addInt64Measure(oID, measures)
-		})
 	}
 	wg.Wait()
 }
@@ -606,10 +593,8 @@ func TestPipelineProduceErrors(t *testing.T) {
 	pipe := newPipeline(nil, pipeReader, nil, exemplar.AlwaysOffFilter, 0, viewMatchingModeIndependent)
 
 	// Set up an observable with callbacks
-	var testObsID observableID[int64]
 	aggBuilder := aggregate.Builder[int64]{Temporality: metricdata.CumulativeTemporality}
 	measure, _ := aggBuilder.Sum(true)
-	pipe.addInt64Measure(testObsID, []aggregate.Measure[int64]{measure})
 
 	// Add an aggregation that just sets the data point value to the number of times the aggregation is invoked
 	aggCallCount := 0
@@ -639,9 +624,7 @@ func TestPipelineProduceErrors(t *testing.T) {
 		// Callback 1: cancels the context during execution but continues to populate data
 		func(ctx context.Context) error {
 			callbackCounts[0]++
-			for _, m := range pipe.int64Measures[testObsID] {
-				m(ctx, 123, *attribute.EmptySet())
-			}
+			measure(ctx, 123, *attribute.EmptySet())
 			return nil
 		},
 		// Callback 2: populates int64 observable data

@@ -157,12 +157,9 @@ func (m *meter) int64ObservableInstrument(
 				inst.dropAggregation = true
 				continue
 			}
-			inst.appendMeasures(in)
-
-			// Add the measures to the pipeline. It is required to maintain
-			// measures per pipeline to avoid calling the measure that
-			// is not part of the pipeline.
-			insert.pipeline.addInt64Measure(inst.observableID, in)
+			// Keep the measures per pipeline to avoid calling a measure
+			// that is not part of the pipeline.
+			inst.appendMeasures(insert.pipeline, in)
 			for _, cback := range callbacks {
 				inst := int64Observer{measures: in}
 				fn := cback
@@ -341,12 +338,9 @@ func (m *meter) float64ObservableInstrument(
 				inst.dropAggregation = true
 				continue
 			}
-			inst.appendMeasures(in)
-
-			// Add the measures to the pipeline. It is required to maintain
-			// measures per pipeline to avoid calling the measure that
-			// is not part of the pipeline.
-			insert.pipeline.addFloat64Measure(inst.observableID, in)
+			// Keep the measures per pipeline to avoid calling a measure
+			// that is not part of the pipeline.
+			inst.appendMeasures(insert.pipeline, in)
 			for _, cback := range callbacks {
 				inst := float64Observer{measures: in}
 				fn := cback
@@ -526,13 +520,13 @@ func (m *meter) RegisterCallback(f metric.Callback, insts ...metric.Observable) 
 
 	unregs := make([]func(), len(m.pipes))
 	for ix, pipe := range m.pipes {
-		reg := newObserver(pipe)
+		reg := newObserver()
 		for _, inst := range validInstruments {
 			switch o := inst.(type) {
 			case int64Observable:
-				reg.registerInt64(o.observableID)
+				reg.registerInt64(o.observableID, o.pipeMeasures[pipe])
 			case float64Observable:
-				reg.registerFloat64(o.observableID)
+				reg.registerFloat64(o.observableID, o.pipeMeasures[pipe])
 			}
 		}
 
@@ -544,28 +538,28 @@ func (m *meter) RegisterCallback(f metric.Callback, insts ...metric.Observable) 
 	return unregisterFuncs{f: unregs}, err
 }
 
+// observer records observations of the instruments registered with a
+// callback into the measures of a single pipeline.
 type observer struct {
 	embedded.Observer
 
-	pipe    *pipeline
-	float64 map[observableID[float64]]struct{}
-	int64   map[observableID[int64]]struct{}
+	float64 map[observableID[float64]][]aggregate.Measure[float64]
+	int64   map[observableID[int64]][]aggregate.Measure[int64]
 }
 
-func newObserver(p *pipeline) observer {
+func newObserver() observer {
 	return observer{
-		pipe:    p,
-		float64: make(map[observableID[float64]]struct{}),
-		int64:   make(map[observableID[int64]]struct{}),
+		float64: make(map[observableID[float64]][]aggregate.Measure[float64]),
+		int64:   make(map[observableID[int64]][]aggregate.Measure[int64]),
 	}
 }
 
-func (r observer) registerFloat64(id observableID[float64]) {
-	r.float64[id] = struct{}{}
+func (r observer) registerFloat64(id observableID[float64], m []aggregate.Measure[float64]) {
+	r.float64[id] = m
 }
 
-func (r observer) registerInt64(id observableID[int64]) {
-	r.int64[id] = struct{}{}
+func (r observer) registerInt64(id observableID[int64], m []aggregate.Measure[int64]) {
+	r.int64[id] = m
 }
 
 var (
@@ -583,7 +577,8 @@ func (r observer) ObserveFloat64(o metric.Float64Observable, v float64, opts ...
 		return
 	}
 
-	if _, registered := r.float64[oImpl.observableID]; !registered {
+	measures, registered := r.float64[oImpl.observableID]
+	if !registered {
 		if !oImpl.dropAggregation {
 			global.Error(
 				errUnregObserver, "failed to record",
@@ -597,9 +592,6 @@ func (r observer) ObserveFloat64(o metric.Float64Observable, v float64, opts ...
 	}
 	c := metric.NewObserveConfig(opts)
 	set := resolveAttributes(c.Attributes())
-	// Access to r.pipe.float64Measure is already guarded by a lock in pipeline.produce.
-	// TODO (#5946): Refactor pipeline and observable measures.
-	measures := r.pipe.float64Measures[oImpl.observableID]
 	for _, m := range measures {
 		m(context.Background(), v, set)
 	}
@@ -615,7 +607,8 @@ func (r observer) ObserveInt64(o metric.Int64Observable, v int64, opts ...metric
 		return
 	}
 
-	if _, registered := r.int64[oImpl.observableID]; !registered {
+	measures, registered := r.int64[oImpl.observableID]
+	if !registered {
 		if !oImpl.dropAggregation {
 			global.Error(
 				errUnregObserver, "failed to record",
@@ -629,9 +622,6 @@ func (r observer) ObserveInt64(o metric.Int64Observable, v int64, opts ...metric
 	}
 	c := metric.NewObserveConfig(opts)
 	set := resolveAttributes(c.Attributes())
-	// Access to r.pipe.int64Measures is already guarded b a lock in pipeline.produce.
-	// TODO (#5946): Refactor pipeline and observable measures.
-	measures := r.pipe.int64Measures[oImpl.observableID]
 	for _, m := range measures {
 		m(context.Background(), v, set)
 	}

@@ -158,6 +158,117 @@ func TestNoopCallbackUnregisterConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+// Observing from callbacks must be safe while other goroutines register and
+// unregister callbacks, create int64 and float64 observables, and collect.
+func TestObserveConcurrentSafeWithRegisterUnregisterCollect(t *testing.T) {
+	reader := NewManualReader()
+	provider := NewMeterProvider(WithReader(reader))
+	meter := provider.Meter("observe-concurrency")
+
+	ictr, err := meter.Int64ObservableCounter("int-counter")
+	require.NoError(t, err)
+	fctr, err := meter.Float64ObservableCounter("float-counter")
+	require.NoError(t, err)
+
+	const goroutines = 4
+	const iterations = 50
+
+	// Keep one observing callback registered for the whole test so every
+	// collection exercises the observe lookup paths, regardless of how the
+	// workers' own short-lived registrations interleave.
+	observe := func(_ context.Context, o metric.Observer) error {
+		o.ObserveInt64(ictr, 1)
+		o.ObserveFloat64(fctr, 1)
+		return nil
+	}
+	stable, err := meter.RegisterCallback(observe, ictr, fctr)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, stable.Unregister()) })
+
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() {
+			for range iterations {
+				reg, regErr := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+					o.ObserveInt64(ictr, 1)
+					o.ObserveFloat64(fctr, 1)
+					return nil
+				}, ictr, fctr)
+				assert.NoError(t, regErr)
+				assert.NoError(t, reg.Unregister())
+			}
+		})
+		wg.Go(func() {
+			for i := range iterations {
+				_, newErr := meter.Int64ObservableGauge(fmt.Sprintf("gauge-%d", i))
+				assert.NoError(t, newErr)
+				_, newErr = meter.Float64ObservableGauge(fmt.Sprintf("float-gauge-%d", i))
+				assert.NoError(t, newErr)
+			}
+		})
+		wg.Go(func() {
+			var rm metricdata.ResourceMetrics
+			for range iterations {
+				assert.NoError(t, reader.Collect(t.Context(), &rm))
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Each pipeline must record observations only into its own measures, and an
+// observable that is dropped by one reader must not affect the others.
+func TestObservePerPipelineMeasures(t *testing.T) {
+	keep := NewManualReader()
+	drop := NewManualReader(WithAggregationSelector(func(InstrumentKind) Aggregation {
+		return AggregationDrop{}
+	}))
+	provider := NewMeterProvider(WithReader(keep), WithReader(drop))
+	meter := provider.Meter("per-pipeline")
+
+	gauge, err := meter.Int64ObservableGauge("gauge")
+	require.NoError(t, err)
+
+	obs, ok := gauge.(int64Observable)
+	require.True(t, ok)
+	pipes := obs.meter.pipes
+	require.Len(t, pipes, 2)
+	assert.NotEmpty(t, obs.pipeMeasures[pipes[0]], "kept pipeline must have measures")
+	assert.Empty(t, obs.pipeMeasures[pipes[1]], "dropped pipeline must have no measures")
+
+	reg, err := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		o.ObserveInt64(gauge, 7)
+		return nil
+	}, gauge)
+	require.NoError(t, err)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, keep.Collect(t.Context(), &rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+	require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
+	g := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Gauge[int64])
+	require.Len(t, g.DataPoints, 1)
+	assert.Equal(t, int64(7), g.DataPoints[0].Value)
+
+	// Collecting the dropping reader runs the callback for its pipeline. If
+	// that observation reached the kept pipeline's measures, the kept reader
+	// would still report it after the callback is gone.
+	var rm2 metricdata.ResourceMetrics
+	require.NoError(t, drop.Collect(t.Context(), &rm2))
+	assert.Empty(t, rm2.ScopeMetrics)
+
+	require.NoError(t, reg.Unregister())
+	var rm3 metricdata.ResourceMetrics
+	require.NoError(t, keep.Collect(t.Context(), &rm3))
+	for _, sm := range rm3.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			g, ok := m.Data.(metricdata.Gauge[int64])
+			require.True(t, ok)
+			assert.Empty(t, g.DataPoints, "kept reader got an observation from the dropping reader's callback")
+		}
+	}
+}
+
 func TestCallbackUnregisterConcurrency(t *testing.T) {
 	reader := NewManualReader()
 	provider := NewMeterProvider(WithReader(reader))
