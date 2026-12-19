@@ -334,17 +334,50 @@ func TestFinishHistogramFloatSpecialValues(t *testing.T) {
 			require.Len(t, want, 1)
 			assert.Equal(t, want[0].BucketCounts, got[0].BucketCounts)
 			assert.Equal(t, want[0].Count, got[0].Count)
-			assert.True(t, math.IsNaN(got[0].Sum))
+			assert.Equal(t, uint64(5), got[0].Count)
+			assert.Equal(t, 14.5, got[0].Sum)
 			for _, pair := range [][2]metricdata.Extrema[float64]{{want[0].Min, got[0].Min}, {want[0].Max, got[0].Max}} {
 				wantValue, wantDefined := pair[0].Value()
 				gotValue, gotDefined := pair[1].Value()
 				assert.Equal(t, wantDefined, gotDefined)
-				if math.IsNaN(wantValue) {
-					assert.True(t, math.IsNaN(gotValue))
-				} else {
-					assert.Equal(t, wantValue, gotValue)
-				}
+				assert.Equal(t, wantValue, gotValue)
 			}
+		})
+	}
+}
+
+func TestFinishHistogramNonFiniteDoesNotCreateOrReactivateSeries(t *testing.T) {
+	var c clock
+	t.Cleanup(c.Register())
+	for _, temporality := range []metricdata.Temporality{metricdata.CumulativeTemporality, metricdata.DeltaTemporality} {
+		t.Run(temporality.String(), func(t *testing.T) {
+			c.Reset()
+			nonFinite := []float64{math.NaN(), math.Inf(-1), math.Inf(1)}
+			lazy := newLazyFilteredAttributes(alice, nil)
+			store := newFinishHistogram(finishHistogramBounds, false, false, temporality, 0, dropExemplars[float64])
+
+			for _, value := range nonFinite {
+				store.measure(t.Context(), value, lazy)
+				assert.Zero(t, store.values.Len(), "measurement %v created a series", value)
+			}
+			assert.Empty(t, finishHistogramPoints[float64](t, store.collect))
+
+			store.measure(t.Context(), 7, lazy)
+			store.finish(alice.Equivalent(), now())
+			for _, value := range nonFinite {
+				store.measure(t.Context(), value, lazy)
+			}
+			points := finishHistogramPoints[float64](t, store.collect)
+			require.Len(t, points, 1)
+			assert.Equal(t, uint64(1), points[0].Count)
+			assert.Equal(t, 7.0, points[0].Sum)
+			assert.Zero(t, store.values.Len())
+
+			for _, value := range nonFinite {
+				store.measure(t.Context(), value, lazy)
+				assert.Zero(t, store.values.Len(), "measurement %v reactivated a series", value)
+			}
+			assert.Empty(t, finishHistogramPoints[float64](t, store.collect))
 		})
 	}
 }

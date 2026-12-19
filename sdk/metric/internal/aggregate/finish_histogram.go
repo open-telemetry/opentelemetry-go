@@ -5,6 +5,7 @@ package aggregate
 
 import (
 	"context"
+	"math"
 	"slices"
 	"sort"
 	"sync/atomic"
@@ -102,6 +103,11 @@ func newFinishHistogram[N int64 | float64](
 }
 
 func (s *finishHistogram[N]) measure(ctx context.Context, value N, lazy lazyFilteredAttributes) {
+	// Ignore NaN and infinity.
+	if math.IsInf(float64(value), 0) || math.IsNaN(float64(value)) {
+		return
+	}
+
 	for {
 		if s.stopped.Load() {
 			return

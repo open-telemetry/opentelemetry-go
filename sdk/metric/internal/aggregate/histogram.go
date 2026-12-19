@@ -5,6 +5,7 @@ package aggregate
 
 import (
 	"context"
+	"math"
 	"slices"
 	"sort"
 	"sync/atomic"
@@ -108,6 +109,11 @@ func (s *deltaHistogram[N]) measure(
 	value N,
 	lazy lazyFilteredAttributes,
 ) {
+	// Ignore NaN and infinity.
+	if math.IsInf(float64(value), 0) || math.IsNaN(float64(value)) {
+		return
+	}
+
 	hotIdx := s.vals.start()
 	defer s.vals.done(hotIdx)
 
@@ -290,6 +296,11 @@ func (s *cumulativeHistogram[N]) measure(
 	value N,
 	lazy lazyFilteredAttributes,
 ) {
+	// Ignore NaN and infinity.
+	if math.IsInf(float64(value), 0) || math.IsNaN(float64(value)) {
+		return
+	}
+
 	h := s.values.LoadOrStoreAttr(lazy, func(attr attribute.Set) *hotColdHistogramPoint[N] {
 		r := s.newRes(attr)
 		_, isDrop := r.(*dropRes[N])

@@ -5,6 +5,7 @@ package aggregate
 
 import (
 	"context"
+	"math"
 	"sort"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/internal/x"
+	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
 )
@@ -607,6 +609,46 @@ func TestHistogramMinMaxUnset(t *testing.T) {
 	assert.False(t, defined, "Min should be invalid when not set")
 	_, defined = eh.DataPoints[0].Max.Value()
 	assert.False(t, defined, "Max should be invalid when not set")
+}
+
+func TestHistogramIgnoresNonFinite(t *testing.T) {
+	nonFinite := []float64{math.NaN(), math.Inf(1), math.Inf(-1)}
+
+	for _, temporality := range []metricdata.Temporality{
+		metricdata.DeltaTemporality,
+		metricdata.CumulativeTemporality,
+	} {
+		t.Run(temporality.String(), func(t *testing.T) {
+			b := Builder[float64]{
+				Temporality: temporality,
+				ReservoirFunc: func(attribute.Set) FilteredExemplarReservoir[float64] {
+					return NewFilteredExemplarReservoir[float64](
+						exemplar.AlwaysOnFilter,
+						exemplar.NewFixedSizeReservoir(10),
+					)
+				},
+			}
+			meas, comp := b.ExplicitBucketHistogram(bounds, false, false)
+
+			var dest metricdata.Aggregation
+			for _, v := range nonFinite {
+				meas(t.Context(), v, alice)
+			}
+			assert.Zero(t, comp(&dest), "only non-finite values should not create a data point")
+
+			for _, v := range append(nonFinite, 3, 2) {
+				meas(t.Context(), v, alice)
+			}
+			require.Equal(t, 1, comp(&dest))
+			dp := dest.(metricdata.Histogram[float64]).DataPoints[0]
+			assert.Equal(t, uint64(2), dp.Count)
+			assert.Equal(t, 5.0, dp.Sum)
+			assert.Equal(t, metricdata.NewExtrema(2.0), dp.Min)
+			assert.Equal(t, metricdata.NewExtrema(3.0), dp.Max)
+			assert.Equal(t, []uint64{0, 2, 0}, dp.BucketCounts)
+			assert.Len(t, dp.Exemplars, 2)
+		})
+	}
 }
 
 func BenchmarkHistogram(b *testing.B) {

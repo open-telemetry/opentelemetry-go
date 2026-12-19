@@ -45,6 +45,7 @@ with further details in the [versioning policy](VERSIONING.md).
 - Do not panic in `go.opentelemetry.io/otel/sdk/log` when the error set with `Record.SetErr` is a typed nil pointer. (#9650)
 - Do not panic in `go.opentelemetry.io/otel/sdk/trace` when `RecordError` is called with a typed nil pointer error. (#9652)
 - Reject `AggregationExplicitBucketHistogram` boundaries containing NaN in `go.opentelemetry.io/otel/sdk/metric`. (#9647)
+- Ignore NaN and infinite measurements in explicit bucket histograms in `go.opentelemetry.io/otel/sdk/metric`, the same as in exponential histograms. Before, one of them could make the sum, minimum and maximum of a cumulative stream unusable. (#9836)
 - `NewBatchSpanProcessor` in `go.opentelemetry.io/otel/sdk/trace` no longer panics when `WithMaxQueueSize` or `WithMaxExportBatchSize` is given a negative size.
   The value of `OTEL_BSP_MAX_QUEUE_SIZE` or `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, or the default, is used instead. (#9758)
 - Warn about and ignore an unsupported `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` value in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, and interpret these variables case-insensitively in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9769)
