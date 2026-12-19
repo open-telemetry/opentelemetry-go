@@ -256,6 +256,11 @@ func (c *httpClient) uploadLogs(ctx context.Context, data []*logpb.ResourceLogs)
 		respStr := strings.TrimSpace(string(respData))
 		if respStr == "" {
 			respStr = "(empty)"
+		} else {
+			// The body is chosen by the export destination and reaches the
+			// diagnostic log unaltered. Quote it so control characters cannot
+			// forge log records.
+			respStr = strconv.Quote(respStr)
 		}
 		bodyErr := fmt.Errorf("body: %s", respStr)
 
