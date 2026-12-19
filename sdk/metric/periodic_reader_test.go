@@ -507,7 +507,10 @@ func TestPeriodicReaderShutdownCancelsInFlightExportOnTimeout(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		start := time.Now()
-		_ = r.Shutdown(ctx)
+		err := r.Shutdown(ctx)
+		// The canceled in-flight export is not reported; the final flush of
+		// this test exporter succeeds.
+		assert.NoError(t, err)
 		assert.Equal(t, time.Second, time.Since(start), "Shutdown returns at the caller's deadline")
 		assert.True(t, canceled.Load(), "the in-flight export is canceled when ctx is done")
 	})

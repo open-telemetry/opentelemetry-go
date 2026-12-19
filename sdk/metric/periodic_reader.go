@@ -413,6 +413,9 @@ func (r *PeriodicReader) ForceFlush(ctx context.Context) error {
 
 // Shutdown flushes pending telemetry and then stops the export pipeline.
 //
+// An export already in flight may use the whole time left on ctx (or the
+// export timeout when ctx has no deadline) before it is canceled.
+//
 // This method is safe to call concurrently.
 func (r *PeriodicReader) Shutdown(ctx context.Context) error {
 	err := ErrReaderShutdown
