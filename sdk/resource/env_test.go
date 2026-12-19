@@ -101,7 +101,10 @@ func TestDetectEmptyKeyError(t *testing.T) {
 		},
 		{
 			name: "whitespace-only key",
-			env:  "   =dropped",
+			env:  "valid=1,   =dropped",
+			want: []attribute.KeyValue{
+				attribute.String("valid", "1"),
+			},
 		},
 		{
 			name: "empty key preserves valid attributes",
@@ -164,6 +167,13 @@ func TestResourceErrorRedaction(t *testing.T) {
 
 	t.Run("missing value", func(t *testing.T) {
 		t.Setenv(resourceAttrKey, "key=value,"+secret)
+		_, err := (&fromEnv{}).Detect(t.Context())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secret)
+	})
+
+	t.Run("missing key", func(t *testing.T) {
+		t.Setenv(resourceAttrKey, "="+secret)
 		_, err := (&fromEnv{}).Detect(t.Context())
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), secret)

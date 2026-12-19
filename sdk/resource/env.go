@@ -27,7 +27,7 @@ const (
 var (
 	// errMissingValue is returned when a resource value is missing.
 	errMissingValue = fmt.Errorf("%w: missing value", ErrPartialResource)
-	errMissingKey   = errors.New("missing key")
+	errMissingKey   = fmt.Errorf("%w: missing key", ErrPartialResource)
 )
 
 // fromEnv is a Detector that implements the Detector and collects
@@ -101,7 +101,7 @@ func constructOTResources(s string) (*Resource, error) {
 		err = errMissingValue
 	}
 	if missingKey {
-		err = errors.Join(err, fmt.Errorf("%w: %w", ErrPartialResource, errMissingKey))
+		err = errors.Join(err, errMissingKey)
 	}
 	return NewSchemaless(attrs...), err
 }
