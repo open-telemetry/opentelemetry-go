@@ -79,6 +79,10 @@ type pipeline struct {
 	views  []View
 
 	sync.Mutex
+	// int64Measures and float64Measures are guarded by sync.Mutex.
+	// Note: observer.ObserveInt64 / ObserveFloat64 read these maps without
+	// locking because they are only invoked from pipeline.produce while
+	// p.Lock() is held.
 	int64Measures    map[observableID[int64]][]aggregate.Measure[int64]
 	float64Measures  map[observableID[float64]][]aggregate.Measure[float64]
 	aggregations     map[instrumentation.Scope][]instrumentSync
