@@ -260,8 +260,9 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 	t.Run("colliding_repaired_series", func(t *testing.T) {
 		// Two distinct data points whose attribute values differ only in
 		// their invalid bytes export the same series once repaired. The
-		// registry rejects a collection holding duplicate series, so the
-		// later point is dropped and reported instead.
+		// registry rejects a collection holding duplicate series, and nothing
+		// tells the two points apart, so both are dropped and reported rather
+		// than one of them being picked by the order it arrived in.
 		ctx := t.Context()
 		handled := handledErrors(t)
 
@@ -276,15 +277,48 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		counter, err := provider.Meter("scope").Int64Counter("requests")
 		require.NoError(t, err)
 		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("user_agent", "Mozilla\xfe/5.0")))
-		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("user_agent", "Mozilla\xff/5.0")))
+		counter.Add(ctx, 2, otelmetric.WithAttributes(attribute.String("user_agent", "Mozilla\xff/5.0")))
 
-		got, err := registry.Gather()
+		for range 3 {
+			got, gErr := registry.Gather()
+			require.NoError(t, gErr)
+			assert.Empty(t, got)
+		}
+		assert.ErrorIs(t, handled(), errDuplicateSeries)
+	})
+
+	t.Run("colliding_repaired_series_prefers_unrepaired", func(t *testing.T) {
+		// One of the two points carries the replacement character itself, so
+		// it is the series the exporter would have exported had the other
+		// point's value been valid. Keeping it, rather than whichever point
+		// sdk/metric emitted first, keeps the exported value of a cumulative
+		// counter the same across scrapes.
+		ctx := t.Context()
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(WithRegisterer(registry), WithoutTargetInfo(), WithoutScopeInfo())
 		require.NoError(t, err)
-		require.Len(t, got, 1)
-		require.Len(t, got[0].Metric, 1)
-		require.Len(t, got[0].Metric[0].Label, 1)
-		assert.Equal(t, "user_agent", got[0].Metric[0].Label[0].GetName())
-		assert.Equal(t, "Mozilla\uFFFD/5.0", got[0].Metric[0].Label[0].GetValue())
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		counter, err := provider.Meter("scope").Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("user_agent", "Mozilla\xff/5.0")))
+		counter.Add(ctx, 7, otelmetric.WithAttributes(attribute.String("user_agent", "Mozilla\uFFFD/5.0")))
+
+		for range 3 {
+			got, gErr := registry.Gather()
+			require.NoError(t, gErr)
+			require.Len(t, got, 1)
+			require.Len(t, got[0].Metric, 1)
+			require.Len(t, got[0].Metric[0].Label, 1)
+			assert.Equal(t, "user_agent", got[0].Metric[0].Label[0].GetName())
+			assert.Equal(t, "Mozilla\uFFFD/5.0", got[0].Metric[0].Label[0].GetValue())
+			assert.Equal(t, 7.0, got[0].Metric[0].Counter.GetValue())
+		}
 		assert.ErrorIs(t, handled(), errDuplicateSeries)
 	})
 
@@ -333,7 +367,8 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 	t.Run("colliding_repaired_scopes", func(t *testing.T) {
 		// Repairing scope metadata can collapse two ScopeMetrics onto one
 		// series of the same metric, so the collision has to be tracked for
-		// the whole collection rather than per metric.
+		// the whole collection rather than per metric. Both scope names were
+		// repaired, so neither point is preferred.
 		ctx := t.Context()
 		handled := handledErrors(t)
 
@@ -353,18 +388,7 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 
 		got, err := registry.Gather()
 		require.NoError(t, err)
-		require.Len(t, got, 1)
-		require.Len(t, got[0].Metric, 1)
-
-		labels := map[string]string{}
-		for _, label := range got[0].Metric[0].Label {
-			labels[label.GetName()] = label.GetValue()
-		}
-		assert.Equal(t, map[string]string{
-			"otel_scope_name":       "scope\uFFFD",
-			"otel_scope_schema_url": "",
-			"otel_scope_version":    "",
-		}, labels)
+		assert.Empty(t, got)
 		assert.ErrorIs(t, handled(), errDuplicateSeries)
 	})
 
@@ -486,12 +510,129 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		}, labels)
 	})
 
+	t.Run("colliding_repaired_names_with_repaired_scope_label", func(t *testing.T) {
+		// The repair can also be on the appended label rather than on the key
+		// of the data point: the scope attribute key is repaired onto the name
+		// the data point already carries.
+		ctx := t.Context()
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+		)
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		meter := provider.Meter("scope", otelmetric.WithInstrumentationAttributes(
+			attribute.String("tag\xff", "scope"),
+		))
+		counter, err := meter.Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("otel_scope_tag\uFFFD", "point")))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Metric, 1)
+
+		labels := map[string]string{}
+		for _, label := range got[0].Metric[0].Label {
+			labels[label.GetName()] = label.GetValue()
+		}
+		assert.Equal(t, map[string]string{
+			"otel_scope_name":       "scope",
+			"otel_scope_schema_url": "",
+			"otel_scope_version":    "",
+			"otel_scope_tag\uFFFD":  "point;scope",
+		}, labels)
+	})
+
+	t.Run("constant_labels_keep_dedup_dormant", func(t *testing.T) {
+		// A label that is the same for every data point of a collection cannot
+		// collide two of them, so U+FFFD in a constant resource label must not
+		// arm the dedup buffer for every point of the scrape.
+		ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{UTF8Allowed: true}}
+		constant := keyVals{
+			keys: []string{"res\uFFFD"},
+			vals: []string{"v\uFFFD"},
+		}
+
+		dpkv, err := getAttrsWithKV(attribute.NewSet(attribute.String("ok", "fine")), constant, ln)
+		require.NoError(t, err)
+		assert.False(t, dpkv.hasRepl, "constant label armed the dedup buffer")
+		assert.False(t, dpkv.repaired)
+
+		// The labels of the point itself do arm it.
+		dpkv, err = getAttrsWithKV(attribute.NewSet(attribute.String("ok", invalid)), constant, ln)
+		require.NoError(t, err)
+		assert.True(t, dpkv.hasRepl)
+		assert.True(t, dpkv.repaired)
+	})
+
 	t.Run("exemplar_labels", func(t *testing.T) {
 		labels, err := attributesToLabels([]attribute.KeyValue{
 			attribute.String("user.agent", invalid),
 		}, labelNamer{})
 		require.NoError(t, err)
 		require.Equal(t, prometheus.Labels{"user_agent": "Mozilla\uFFFD/5.0"}, labels)
+	})
+
+	t.Run("exemplar_labels_utf8_allowed", func(t *testing.T) {
+		// A strategy that allows UTF-8 passes the exemplar label key through,
+		// so the key is repaired here rather than escaped.
+		labels, err := attributesToLabels([]attribute.KeyValue{
+			attribute.String("user.agent\xff", invalid),
+		}, labelNamer{LabelNamer: otlptranslator.LabelNamer{UTF8Allowed: true}})
+		require.NoError(t, err)
+		require.Equal(t, prometheus.Labels{"user.agent\uFFFD": "Mozilla\uFFFD/5.0"}, labels)
+	})
+
+	t.Run("metric_name", func(t *testing.T) {
+		// The SDK rejects invalid instrument names, but a Producer or an
+		// ignored ErrInstrumentName still reaches getName, and an invalid
+		// name makes prometheus.NewDesc fail every scrape.
+		c := &collector{metricNamer: otlptranslator.NewMetricNamer("", otlptranslator.NoTranslation)}
+		name, err := c.getName(metricdata.Metrics{
+			Name: "requests\xff",
+			Unit: "By\xff",
+			Data: metricdata.Sum[int64]{IsMonotonic: true},
+		})
+		require.NoError(t, err)
+		assert.True(t, utf8.ValidString(name), "name %q", name)
+		assert.Contains(t, name, "requests\uFFFD")
+	})
+
+	t.Run("namespace", func(t *testing.T) {
+		ctx := t.Context()
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithoutScopeInfo(),
+			WithNamespace("ns\xff"),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+		)
+		require.NoError(t, err)
+
+		provider := metric.NewMeterProvider(
+			metric.WithReader(exporter),
+			metric.WithResource(resource.Empty()),
+		)
+		counter, err := provider.Meter("scope").Int64Counter("requests")
+		require.NoError(t, err)
+		counter.Add(ctx, 1)
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.True(t, utf8.ValidString(got[0].GetName()), "name %q", got[0].GetName())
+		assert.Contains(t, got[0].GetName(), "ns\uFFFD")
 	})
 
 	t.Run("scrape_succeeds", func(t *testing.T) {
