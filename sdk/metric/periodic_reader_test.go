@@ -498,8 +498,7 @@ func TestPeriodicReaderShutdownCancelsInFlightExportOnTimeout(t *testing.T) {
 			},
 		}
 
-		r := NewPeriodicReader(exp, WithProducer(testExternalProducer{}))
-		r.register(testSDKProducer{})
+		mp := NewMeterProvider(WithReader(NewPeriodicReader(exp)))
 		<-started
 
 		// The export never finishes on its own, so the Shutdown deadline has
@@ -507,10 +506,11 @@ func TestPeriodicReaderShutdownCancelsInFlightExportOnTimeout(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		start := time.Now()
-		err := r.Shutdown(ctx)
-		// The canceled in-flight export is not reported; the final flush of
-		// this test exporter succeeds.
-		assert.NoError(t, err)
+		err := mp.Shutdown(ctx)
+		// The in-flight export uses the whole deadline, so the final
+		// collection sees an expired context and no second export happens.
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int64(1), calls.Load(), "no final export after the deadline")
 		assert.Equal(t, time.Second, time.Since(start), "Shutdown returns at the caller's deadline")
 		assert.True(t, canceled.Load(), "the in-flight export is canceled when ctx is done")
 	})
