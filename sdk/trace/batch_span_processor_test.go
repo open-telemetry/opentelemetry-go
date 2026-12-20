@@ -525,13 +525,19 @@ func TestBatchSpanProcessorBlockingOnEndDrainsOnHealthyShutdown(t *testing.T) {
 					bsp.OnEnd(spans[i])
 				}
 
+				var blockedOnEndDone atomic.Int32
 				for i := 1 + tc.queueSize; i < totalSpans; i++ {
 					span := spans[i]
 					wg.Go(func() {
 						bsp.OnEnd(span)
+						blockedOnEndDone.Add(1)
 					})
 				}
-				// Wait until all excess OnEnd calls are durably blocked on the full queue.
+				flushErr := make(chan error, 1)
+				wg.Go(func() {
+					flushErr <- bsp.ForceFlush(t.Context())
+				})
+				// Wait until all excess OnEnd calls and ForceFlush are durably blocked on the full queue.
 				synctest.Wait()
 
 				shutdownErr := make(chan error, 1)
@@ -540,6 +546,15 @@ func TestBatchSpanProcessorBlockingOnEndDrainsOnHealthyShutdown(t *testing.T) {
 				})
 				// Wait until Shutdown has signaled stop and is waiting for the in-flight export.
 				synctest.Wait()
+
+				// ForceFlush unblocks immediately on stopCh while blocked OnEnd calls keep waiting to be drained.
+				select {
+				case err := <-flushErr:
+					assert.NoError(t, err)
+				default:
+					t.Fatal("ForceFlush remained blocked after Shutdown started")
+				}
+				assert.Zero(t, blockedOnEndDone.Load(), "blocked OnEnd returned before exporter was released")
 
 				// New OnEnd calls after Shutdown starts should return immediately without blocking or being exported.
 				bsp.OnEnd(newReadOnlySpan(t, tr, "post-shutdown"))
