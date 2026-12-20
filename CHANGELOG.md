@@ -26,6 +26,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Fixed
 
+- Release the retained request context (`hookCtx`) after `Span.End` in `go.opentelemetry.io/otel/trace` auto-instrumentation spans to prevent memory leaks in long-lived applications. (#9837)
 - Prevent deadlocks in `go.opentelemetry.io/otel` when a delegate's `Logger` method requests another logger through the global provider during delegate installation or logger lookup. (#9794)
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
