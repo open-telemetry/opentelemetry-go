@@ -1519,3 +1519,36 @@ func TestViewMatchingModeComposableUnspecifiedStreamName(t *testing.T) {
 		}
 	})
 }
+
+func TestPipelineConcurrentRegisterCallbackAndProduce(t *testing.T) {
+	rdr := NewManualReader()
+	mp := NewMeterProvider(WithReader(rdr))
+	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
+
+	m := mp.Meter("test")
+	g, err := m.Int64ObservableGauge("concurrent_gauge")
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			reg, err := m.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+				o.ObserveInt64(g, 1)
+				return nil
+			}, g)
+			if err == nil {
+				_ = reg.Unregister()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			var rm metricdata.ResourceMetrics
+			_ = rdr.Collect(t.Context(), &rm)
+		}
+	}()
+	wg.Wait()
+}
