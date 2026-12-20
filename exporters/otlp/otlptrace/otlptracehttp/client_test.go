@@ -1163,6 +1163,38 @@ func TestResponseBodySizeLimitAfterDecompression(t *testing.T) {
 	assert.Equal(t, 1, calls, "request must not be retried after body-too-large error")
 }
 
+func TestErrorResponseBodyIsQuoted(t *testing.T) {
+	// The body of a failed export is chosen by the export destination and
+	// reaches the diagnostic log through otel.Handle.
+	body := "rejected\r\nFATAL app: shutting down\x1b[2J"
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+
+	client := otlptracehttp.NewClient(
+		otlptracehttp.WithEndpointURL(srv.URL),
+		otlptracehttp.WithInsecure(),
+		otlptracehttp.WithRetry(otlptracehttp.RetryConfig{Enabled: false}),
+	)
+	require.NoError(t, client.Start(t.Context()))
+	t.Cleanup(func() { _ = client.Stop(t.Context()) })
+
+	err := client.UploadTraces(t.Context(), []*tracepb.ResourceSpans{{}})
+	require.Error(t, err)
+	got := err.Error()
+	assert.Contains(t, got, `body: "rejected\r\nFATAL app: shutting down\x1b[2J"`)
+	assert.NotContains(t, got, "\r")
+	assert.NotContains(t, got, "\n")
+	assert.NotContains(t, got, "\x1b")
+	assert.Equal(t, 1, calls, "request must not be retried")
+}
+
 func TestRequestBodySizeLimit(t *testing.T) {
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
