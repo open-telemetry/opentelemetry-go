@@ -41,7 +41,7 @@ func TestGzipResponses(t *testing.T) {
 			status:  http.StatusBadRequest,
 			body:    []byte("rejected request"),
 			limit:   1024,
-			wantErr: "body: rejected request",
+			wantErr: `body: "rejected request"`,
 		},
 		{
 			name:    "decompressed size limit",

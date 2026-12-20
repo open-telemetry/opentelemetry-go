@@ -1448,6 +1448,38 @@ func TestMalformedGzipResponse(t *testing.T) {
 	assert.Equal(t, 1, calls, "malformed gzip must not be retried")
 }
 
+func TestErrorResponseBodyIsQuoted(t *testing.T) {
+	// The body of a failed export is chosen by the export destination and
+	// reaches the diagnostic log through otel.Handle.
+	body := "rejected\r\nFATAL app: shutting down\x1b[2J"
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+
+	opts := []Option{
+		WithEndpoint(srv.Listener.Addr().String()),
+		WithInsecure(),
+		WithRetry(RetryConfig{Enabled: false}),
+	}
+	c, err := newHTTPClient(t.Context(), newConfig(opts))
+	require.NoError(t, err)
+
+	err = c.UploadLogs(t.Context(), make([]*lpb.ResourceLogs, 1))
+	require.Error(t, err)
+	got := err.Error()
+	assert.Contains(t, got, `body: "rejected\r\nFATAL app: shutting down\x1b[2J"`)
+	assert.NotContains(t, got, "\r")
+	assert.NotContains(t, got, "\n")
+	assert.NotContains(t, got, "\x1b")
+	assert.Equal(t, 1, calls, "request must not be retried")
+}
+
 func TestRequestBodySizeLimit(t *testing.T) {
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -6,7 +6,10 @@
 
 package internal
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
 // PartialSuccess represents the underlying error for all handling
 // OTLP partial success messages.  Use `errors.Is(err,
@@ -22,9 +25,12 @@ var _ error = PartialSuccess{}
 
 // Error implements the error interface.
 func (ps PartialSuccess) Error() string {
-	msg := ps.ErrorMessage
-	if msg == "" {
-		msg = "empty message"
+	msg := "empty message"
+	if ps.ErrorMessage != "" {
+		// The message is chosen by the export destination and reaches the
+		// diagnostic log unaltered. Quote it so control characters cannot
+		// forge log records.
+		msg = strconv.Quote(ps.ErrorMessage)
 	}
 	return fmt.Sprintf("OTLP partial success: %s (%d %s rejected)", msg, ps.RejectedItems, ps.RejectedKind)
 }
