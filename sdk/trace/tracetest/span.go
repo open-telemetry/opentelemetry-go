@@ -93,7 +93,12 @@ func SpanStubFromReadOnlySpan(ro tracesdk.ReadOnlySpan) SpanStub {
 	}
 }
 
-// Snapshot returns a read-only copy of the SpanStub.
+// Snapshot returns a [tracesdk.ReadOnlySpan] backed by a shallow copy of the
+// SpanStub.
+//
+// Snapshot does not deep-copy Attributes, Events, or Links; the returned
+// snapshot retains references to those slices. Finish preparing the SpanStub
+// before using the snapshot.
 func (s SpanStub) Snapshot() tracesdk.ReadOnlySpan {
 	scopeOrLibrary := s.InstrumentationScope
 	if scopeOrLibrary.Name == "" && scopeOrLibrary.Version == "" && scopeOrLibrary.SchemaURL == "" {

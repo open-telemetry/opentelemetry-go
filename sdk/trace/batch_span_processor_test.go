@@ -265,6 +265,169 @@ func TestNewBatchSpanProcessorInvalidEnvSizes(t *testing.T) {
 	}
 }
 
+func TestNewBatchSpanProcessorNegativeOptionSizes(t *testing.T) {
+	for _, test := range []struct {
+		name, queue, batch string
+		options            []BatchSpanProcessorOption
+		wantQueue          int
+		wantBatch          int
+	}{
+		{
+			name:      "negative queue uses default",
+			options:   []BatchSpanProcessorOption{WithMaxQueueSize(-1)},
+			wantQueue: DefaultMaxQueueSize, wantBatch: DefaultMaxExportBatchSize,
+		},
+		{
+			name: "negative queue uses environment", queue: "100",
+			options:   []BatchSpanProcessorOption{WithMaxQueueSize(-1)},
+			wantQueue: 100, wantBatch: 100,
+		},
+		{
+			name:      "negative batch uses default",
+			options:   []BatchSpanProcessorOption{WithMaxExportBatchSize(-1)},
+			wantQueue: DefaultMaxQueueSize, wantBatch: DefaultMaxExportBatchSize,
+		},
+		{
+			name: "negative batch uses environment", batch: "64",
+			options:   []BatchSpanProcessorOption{WithMaxExportBatchSize(-1)},
+			wantQueue: DefaultMaxQueueSize, wantBatch: 64,
+		},
+		{
+			name: "both negative use environment", queue: "100", batch: "64",
+			options:   []BatchSpanProcessorOption{WithMaxQueueSize(-1), WithMaxExportBatchSize(-1)},
+			wantQueue: 100, wantBatch: 64,
+		},
+		{
+			name: "negative overrides earlier option", queue: "100",
+			options:   []BatchSpanProcessorOption{WithMaxQueueSize(7), WithMaxQueueSize(-1)},
+			wantQueue: 100, wantBatch: 100,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(env.BatchSpanProcessorMaxQueueSizeKey, test.queue)
+			t.Setenv(env.BatchSpanProcessorMaxExportBatchSizeKey, test.batch)
+			var processor SpanProcessor
+			require.NotPanics(t, func() {
+				processor = NewBatchSpanProcessor(&testBatchExporter{}, test.options...)
+			})
+			t.Cleanup(func() {
+				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+				assert.NoError(t, processor.Shutdown(context.Background()))
+			})
+			bsp := processor.(*batchSpanProcessor)
+			assert.Equal(t, test.wantQueue, bsp.o.MaxQueueSize)
+			assert.Equal(t, test.wantBatch, bsp.o.MaxExportBatchSize)
+		})
+	}
+}
+
+// gatedExporter blocks each export until release is closed.
+type gatedExporter struct {
+	started chan struct{}
+	release chan struct{}
+
+	mu    sync.Mutex
+	names []string
+}
+
+func newGatedExporter() *gatedExporter {
+	return &gatedExporter{started: make(chan struct{}, 16), release: make(chan struct{})}
+}
+
+func (e *gatedExporter) ExportSpans(ctx context.Context, spans []ReadOnlySpan) error {
+	e.mu.Lock()
+	for _, s := range spans {
+		e.names = append(e.names, s.Name())
+	}
+	e.mu.Unlock()
+	e.started <- struct{}{}
+	select {
+	case <-e.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (*gatedExporter) Shutdown(context.Context) error { return nil }
+
+func (e *gatedExporter) exported() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.names...)
+}
+
+// newZeroQueueBSP returns a processor with an unbuffered queue that exports
+// each span as soon as its worker receives it.
+func newZeroQueueBSP(
+	t *testing.T,
+	e SpanExporter,
+	opts ...BatchSpanProcessorOption,
+) (*batchSpanProcessor, trace.Tracer) {
+	opts = append([]BatchSpanProcessorOption{WithMaxQueueSize(0), WithMaxExportBatchSize(1)}, opts...)
+	bsp := NewBatchSpanProcessor(e, opts...).(*batchSpanProcessor)
+	tp := basicTracerProvider(t)
+	tp.RegisterSpanProcessor(bsp)
+	return bsp, tp.Tracer("zero queue")
+}
+
+func TestBatchSpanProcessorZeroQueueBlocking(t *testing.T) {
+	e := newGatedExporter()
+	bsp, tr := newZeroQueueBSP(t, e, WithBlocking())
+
+	// With an unbuffered queue, End returns only after the worker has
+	// received the span. The worker then blocks exporting it.
+	_, span := tr.Start(t.Context(), "first")
+	span.End()
+	<-e.started
+
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		_, span := tr.Start(t.Context(), "second")
+		span.End()
+	}()
+	assert.Never(t, func() bool {
+		select {
+		case <-ended:
+			return true
+		default:
+			return false
+		}
+	}, 100*time.Millisecond, 10*time.Millisecond, "End returned while the worker could not receive the span")
+
+	close(e.release)
+	<-ended
+	require.NoError(t, bsp.ForceFlush(t.Context()))
+	assert.Equal(t, []string{"first", "second"}, e.exported())
+	assert.Equal(t, uint32(0), bsp.dropped.Load())
+}
+
+func TestBatchSpanProcessorZeroQueueNonBlocking(t *testing.T) {
+	e := newGatedExporter()
+	bsp, tr := newZeroQueueBSP(t, e)
+
+	// A span is only accepted while the worker is waiting to receive it.
+	// Retry until the worker is ready instead of assuming it already is.
+	require.Eventually(t, func() bool {
+		before := bsp.dropped.Load()
+		_, span := tr.Start(t.Context(), "first")
+		span.End()
+		return bsp.dropped.Load() == before
+	}, 5*time.Second, time.Millisecond)
+	// The worker is now blocked exporting "first" and cannot receive.
+	<-e.started
+
+	before := bsp.dropped.Load()
+	_, span := tr.Start(t.Context(), "second")
+	span.End()
+	assert.Equal(t, before+1, bsp.dropped.Load(), "span ended while the worker is busy")
+
+	close(e.release)
+	require.NoError(t, bsp.ForceFlush(t.Context()))
+	assert.Equal(t, []string{"first"}, e.exported(), "ForceFlush does not recover dropped spans")
+}
+
 func TestNewBatchSpanProcessorWithEnvOptions(t *testing.T) {
 	options := []testOption{
 		{
@@ -709,13 +872,17 @@ var dropSpanMetricsView = sdkmetric.NewView(
 
 func TestBatchSpanProcessorMetricsDisabled(t *testing.T) {
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
-	tp := basicTracerProvider(t)
+
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+
 	reader := sdkmetric.NewManualReader()
 	meterProvider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(reader),
 		sdkmetric.WithView(dropSpanMetricsView),
 	)
 	otel.SetMeterProvider(meterProvider)
+	tp := basicTracerProvider(t)
 	me := newBlockingExporter()
 	t.Cleanup(func() {
 		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
@@ -753,14 +920,20 @@ func TestBatchSpanProcessorMetrics(t *testing.T) {
 	// Reset for deterministic component ID.
 	processorIDCounter.Store(componentID)
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-	tp := basicTracerProvider(t)
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into meterProvider.
 	reader := sdkmetric.NewManualReader()
 	meterProvider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(reader),
 		sdkmetric.WithView(dropSpanMetricsView),
 	)
 	otel.SetMeterProvider(meterProvider)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	tp := basicTracerProvider(t)
 	me := newBlockingExporter()
 	t.Cleanup(func() {
 		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
@@ -800,14 +973,20 @@ func TestBatchSpanProcessorBlockingMetrics(t *testing.T) {
 	// Reset for deterministic component ID.
 	processorIDCounter.Store(componentID)
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-	tp := basicTracerProvider(t)
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into meterProvider.
 	reader := sdkmetric.NewManualReader()
 	meterProvider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(reader),
 		sdkmetric.WithView(dropSpanMetricsView),
 	)
 	otel.SetMeterProvider(meterProvider)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	tp := basicTracerProvider(t)
 	me := newBlockingExporter()
 	t.Cleanup(func() {
 		//nolint:usetesting // required to avoid getting a canceled context at cleanup.
@@ -957,6 +1136,7 @@ func assertObsScopeMetrics(
 		},
 		Metrics: wantMetrics,
 	}
+	require.Len(t, gotResourceMetrics.ScopeMetrics, 1)
 	metricdatatest.AssertEqual(t, wantScopeMetric, gotResourceMetrics.ScopeMetrics[0], metricdatatest.IgnoreTimestamp())
 }
 

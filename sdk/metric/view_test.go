@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 )
@@ -448,7 +447,7 @@ func (a badAgg) err() error { return a.e }
 func TestNewViewAggregationErrorLogged(t *testing.T) {
 	tLog := testr.NewWithOptions(t, testr.Options{Verbosity: 6})
 	l := &logCounter{LogSink: tLog.GetSink()}
-	otel.SetLogger(logr.New(l))
+	setLogger(t, logr.New(l))
 
 	agg := badAgg{e: assert.AnError}
 	mask := Stream{Aggregation: agg}
@@ -460,7 +459,7 @@ func TestNewViewAggregationErrorLogged(t *testing.T) {
 
 func TestNewViewEmptyViewErrorLogged(t *testing.T) {
 	var got string
-	otel.SetLogger(funcr.New(func(_, args string) {
+	setLogger(t, funcr.New(func(_, args string) {
 		got = args
 	}, funcr.Options{Verbosity: 6}))
 
@@ -470,7 +469,7 @@ func TestNewViewEmptyViewErrorLogged(t *testing.T) {
 
 func TestNewViewMultiInstMatchErrorLogged(t *testing.T) {
 	var got string
-	otel.SetLogger(funcr.New(func(_, args string) {
+	setLogger(t, funcr.New(func(_, args string) {
 		got = args
 	}, funcr.Options{Verbosity: 6}))
 

@@ -6,11 +6,13 @@ package log
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
@@ -23,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/noop"
+	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/resource"
 )
 
@@ -642,6 +645,13 @@ func TestLoggerProviderLogger(t *testing.T) {
 		assert.IsType(t, noop.Logger{}, l)
 	})
 
+	t.Run("ZeroValueProvider", func(t *testing.T) {
+		var p LoggerProvider
+		l := p.Logger("scope")
+		require.NotNil(t, l)
+		require.Same(t, l, p.Logger("scope"))
+	})
+
 	t.Run("SameLoggers", func(t *testing.T) {
 		p := NewLoggerProvider()
 
@@ -669,6 +679,91 @@ func TestLoggerProviderLogger(t *testing.T) {
 		assert.Same(t, l1, l4)
 		assert.Same(t, l2, l5)
 	})
+}
+
+func TestLoggerProviderReleasesLoggers(t *testing.T) {
+	proc := newProcessor("test")
+	p := NewLoggerProvider(WithProcessor(proc))
+	live := p.Logger("scope")
+	const batchSize = 128
+
+	for batch := range 3 {
+		var discarded [batchSize]struct {
+			scope instrumentation.Scope
+			ptr   weak.Pointer[logger]
+		}
+		for i := range discarded {
+			opt := log.WithInstrumentationAttributes(attribute.Int("instance", batch*batchSize+i))
+			l := p.Logger("scope", opt).(*logger)
+			discarded[i].scope = l.instrumentationScope
+			discarded[i].ptr = weak.Make(l)
+		}
+
+		// Weak pointers may take more than one GC cycle to clear. Bound the
+		// number of cycles so a retained logger fails the test.
+		cleared := 0
+		for range 5 {
+			runtime.GC()
+			for cleared < batchSize && discarded[cleared].ptr.Value() == nil {
+				cleared++
+			}
+			if cleared == batchSize {
+				break
+			}
+		}
+		require.Equal(t, batchSize, cleared, "discarded logger %d in batch %d is still reachable", cleared, batch)
+
+		for i := range p.loggerCacheMissesUntilSweep {
+			p.Logger(fmt.Sprintf("sweep-%d-%d", batch, i))
+		}
+		for _, entry := range discarded {
+			require.NotContains(t, p.loggers, entry.scope)
+		}
+
+		require.Same(t, live, p.Logger("scope"))
+	}
+
+	require.True(t, live.Enabled(t.Context(), log.EnabledParameters{}))
+	live.Emit(t.Context(), log.Record{})
+	require.Len(t, proc.records, 1)
+	require.Equal(t, "scope", proc.records[0].InstrumentationScope().Name)
+}
+
+func TestLoggerProviderSweepRebuildsBelowQuarterOccupancy(t *testing.T) {
+	const peak = 64
+	p := NewLoggerProvider()
+	p.loggersMu.Lock()
+	defer p.loggersMu.Unlock()
+
+	live := newLogger(p, instrumentation.Scope{Name: "live"})
+	ptr := weak.Make(live)
+	original := make(map[instrumentation.Scope]weak.Pointer[logger], peak)
+	var scopes [peak]instrumentation.Scope
+	for i := range scopes {
+		scopes[i].Name = strconv.Itoa(i)
+		original[scopes[i]] = ptr
+	}
+	p.loggers = original
+
+	// Changes made through the original map reach the cache until it rebuilds.
+	previous := peak
+	for _, remaining := range []int{peak - 1, peak / 4, peak/4 - 1} {
+		for _, scope := range scopes[remaining:previous] {
+			original[scope] = weak.Pointer[logger]{}
+		}
+		p.sweepLoggers()
+		require.Len(t, p.loggers, remaining, "cache size after sweeping")
+		previous = remaining
+	}
+	delete(original, scopes[0])
+	require.Same(t, live, p.loggers[scopes[0]].Value())
+
+	// The rebuilt cache starts with a new peak size.
+	rebuilt := p.loggers
+	p.sweepLoggers()
+	delete(rebuilt, scopes[0])
+	require.NotContains(t, p.loggers, scopes[0])
+	runtime.KeepAlive(live)
 }
 
 func TestLoggerProviderShutdown(t *testing.T) {
@@ -846,22 +941,39 @@ func TestLoggerProviderShutdownConcurrentSafe(t *testing.T) {
 }
 
 func BenchmarkLoggerProviderLogger(b *testing.B) {
-	p := NewLoggerProvider()
-	names := make([]string, b.N)
-	for i := 0; i < b.N; i++ {
+	const batchSize = 4096
+	var names [batchSize]string
+	for i := range names {
 		names[i] = fmt.Sprintf("%d logger", i)
 	}
 
-	b.ResetTimer()
+	p := NewLoggerProvider()
+	var loggers [batchSize]log.Logger
+	i := 0
 	b.ReportAllocs()
-
-	loggers := make([]log.Logger, b.N)
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
+		// Bound cache growth while measuring one Logger call per iteration.
+		if i == batchSize {
+			runtime.KeepAlive(&loggers)
+			clear(loggers[:])
+			p = NewLoggerProvider()
+			i = 0
+		}
 		loggers[i] = p.Logger(names[i])
+		i++
 	}
+	runtime.KeepAlive(&loggers)
+}
 
-	b.StopTimer()
-	loggers[0].Enabled(b.Context(), log.EnabledParameters{})
+func BenchmarkLoggerProviderCachedLogger(b *testing.B) {
+	p := NewLoggerProvider()
+	l := p.Logger("scope")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		p.Logger("scope")
+	}
+	runtime.KeepAlive(l)
 }
 
 type testExperimentalOption struct {

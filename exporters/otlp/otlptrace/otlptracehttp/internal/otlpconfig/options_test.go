@@ -16,7 +16,9 @@ import (
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp/internal/envconfig"
 	"go.opentelemetry.io/otel/internal/global"
 )
@@ -682,6 +684,46 @@ func TestConfigs(t *testing.T) {
 			},
 		},
 		{
+			name: "Test Environment Protocol Case Insensitive",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_PROTOCOL": "HTTP/JSON",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) {
+				if grpcOption {
+					assert.Equal(t, ProtocolGRPC, c.Traces.Protocol)
+				} else {
+					assert.Equal(t, ProtocolHTTPJSON, c.Traces.Protocol)
+				}
+			},
+		},
+		{
+			name: "Test Environment Invalid Signal Specific Protocol",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_PROTOCOL":        "http/json",
+				"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/jsn",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) {
+				if grpcOption {
+					assert.Equal(t, ProtocolGRPC, c.Traces.Protocol)
+				} else {
+					assert.Equal(t, ProtocolHTTPJSON, c.Traces.Protocol)
+				}
+			},
+		},
+		{
+			name: "Test Environment Invalid Signal Specific Protocol Only",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/jsn",
+			},
+			asserts: func(t *testing.T, c *Config, grpcOption bool) {
+				if grpcOption {
+					assert.Equal(t, ProtocolGRPC, c.Traces.Protocol)
+				} else {
+					assert.Equal(t, ProtocolHTTPProtobuf, c.Traces.Protocol)
+				}
+			},
+		},
+		{
 			name: "Test Mixed Environment and With Protocol",
 			opts: []GenericOption{
 				WithProtocol(ProtocolHTTPProtobuf),
@@ -1009,6 +1051,38 @@ func TestCleanPath(t *testing.T) {
 	}
 }
 
+func TestWithEndpointURLRedaction(t *testing.T) {
+	const secret = "sentinel-credential"
+	var output string
+	original := global.GetLogger()
+	global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{}))
+	t.Cleanup(func() { global.SetLogger(original) })
+	_ = NewGRPCConfig(WithEndpointURL("https://user:" + secret + "@localhost/%XX"))
+	assert.Contains(t, output, "invalid URL")
+	assert.NotContains(t, output, secret)
+
+	output = ""
+	_ = NewHTTPConfig(WithEndpointURL("https://user:" + secret + "@localhost/%XX"))
+	assert.Contains(t, output, "invalid URL")
+	assert.NotContains(t, output, secret)
+}
+
+func TestWithHeadersDropsInvalidKeys(t *testing.T) {
+	const secret = "sentinel-credential"
+	var handled []error
+	original := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+	t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+	opts := []GenericOption{WithHeaders(map[string]string{"valid": "v", secret + " key": "v"})}
+	cfg := NewHTTPConfig(asHTTPOptions(opts)...)
+	assert.Equal(t, map[string]string{"valid": "v"}, cfg.Traces.Headers)
+
+	require.Len(t, handled, 1)
+	assert.Contains(t, handled[0].Error(), "invalid header key")
+	assert.NotContains(t, handled[0].Error(), secret)
+}
+
 func TestWithEnvCompressionInvalidValue(t *testing.T) {
 	var output strings.Builder
 	origLogger := global.GetLogger()
@@ -1025,8 +1099,31 @@ func TestWithEnvCompressionInvalidValue(t *testing.T) {
 	reader.Apply(WithEnvCompression("COMPRESSION", func(Compression) { called = true }))
 	assert.False(t, called, "invalid values must not override existing configuration")
 	assert.Contains(t, output.String(), "OTEL_EXPORTER_OTLP_COMPRESSION")
-	assert.Contains(t, output.String(), "BoGuS")
+	assert.NotContains(t, output.String(), "BoGuS")
 	assert.Contains(t, output.String(), "Supported values:")
 	assert.Contains(t, output.String(), "gzip")
 	assert.Contains(t, output.String(), "none")
+}
+
+func TestWithEnvProtocolInvalidValue(t *testing.T) {
+	var output strings.Builder
+	origLogger := global.GetLogger()
+	t.Cleanup(func() { global.SetLogger(origLogger) })
+	global.SetLogger(funcr.New(func(_, message string) {
+		output.WriteString(message)
+	}, funcr.Options{Verbosity: 1}))
+
+	reader := envconfig.EnvOptionsReader{
+		Namespace: "OTEL_EXPORTER_OTLP",
+		GetEnv:    func(string) string { return "BoGuS" },
+	}
+	called := false
+	reader.Apply(WithEnvProtocol("PROTOCOL", func(Protocol) { called = true }))
+	assert.False(t, called, "invalid values must not override existing configuration")
+	assert.Contains(t, output.String(), "OTEL_EXPORTER_OTLP_PROTOCOL")
+	assert.NotContains(t, output.String(), "BoGuS")
+	assert.Contains(t, output.String(), "Supported values:")
+	assert.Contains(t, output.String(), "http/protobuf")
+	assert.Contains(t, output.String(), "http/json")
+	assert.NotContains(t, output.String(), "grpc")
 }

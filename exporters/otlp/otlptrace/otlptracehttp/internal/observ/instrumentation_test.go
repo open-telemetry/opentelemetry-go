@@ -118,14 +118,16 @@ func TestNewInstrumentationObservabilityDisabled(t *testing.T) {
 func setup(t *testing.T) (*observ.Instrumentation, func() metricdata.ScopeMetrics) {
 	t.Helper()
 
-	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
-
 	original := otel.GetMeterProvider()
 	t.Cleanup(func() { otel.SetMeterProvider(original) })
 
+	// Create ManualReader before enabling observability so it does not
+	// record its own collection metrics into mp.
 	r := metric.NewManualReader()
 	mp := metric.NewMeterProvider(metric.WithReader(r))
 	otel.SetMeterProvider(mp)
+
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	inst, err := observ.NewInstrumentation(ID, Endpoint, otlpconfig.ProtocolHTTPProtobuf)
 	require.NoError(t, err)
@@ -376,6 +378,7 @@ func TestBaseAttrsError(t *testing.T) {
 
 		assert.Equal(t, 8, l.level, "expected Debug log level")
 		assert.Equal(t, "failed to parse endpoint", l.msg)
+		assert.Empty(t, l.keysAndValues, "diagnostic must not include the raw "+"endpoint")
 	}
 }
 

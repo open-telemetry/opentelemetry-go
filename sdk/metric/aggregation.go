@@ -6,6 +6,7 @@ package metric
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 )
 
@@ -84,9 +85,9 @@ type AggregationExplicitBucketHistogram struct {
 	// Boundaries are the increasing bucket boundary values. Boundary values
 	// define bucket upper bounds. Buckets are exclusive of their lower
 	// boundary and inclusive of their upper bound (except at positive
-	// infinity). A measurement is defined to fall into the greatest-numbered
-	// bucket with a boundary that is greater than or equal to the
-	// measurement. As an example, boundaries defined as:
+	// infinity). A measurement is defined to fall into the first bucket
+	// whose upper bound is greater than or equal to the measurement. As an
+	// example, boundaries defined as:
 	//
 	// []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 1000}
 	//
@@ -113,17 +114,11 @@ var errHist = fmt.Errorf("%w: explicit bucket histogram", errAgg)
 
 // err returns an error for any misconfiguration.
 func (h AggregationExplicitBucketHistogram) err() error {
-	if len(h.Boundaries) <= 1 {
-		return nil
-	}
-
-	// Check boundaries are monotonic.
-	i := h.Boundaries[0]
-	for _, j := range h.Boundaries[1:] {
-		if i >= j {
+	for i, b := range h.Boundaries {
+		// NaN compares false to everything, so it must be rejected explicitly.
+		if math.IsNaN(b) || (i > 0 && h.Boundaries[i-1] >= b) {
 			return fmt.Errorf("%w: non-monotonic boundaries: %v", errHist, h.Boundaries)
 		}
-		i = j
 	}
 
 	return nil

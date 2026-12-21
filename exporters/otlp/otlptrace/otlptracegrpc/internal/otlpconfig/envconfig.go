@@ -106,13 +106,8 @@ func getOptionsFromEnv() []GenericOption {
 		envconfig.WithCertPool("CERTIFICATE", func(p *x509.CertPool) { tlsConf.RootCAs = p }),
 		envconfig.WithCertPool("TRACES_CERTIFICATE", func(p *x509.CertPool) { tlsConf.RootCAs = p }),
 		envconfig.WithClientCert(
-			"CLIENT_CERTIFICATE",
-			"CLIENT_KEY",
-			func(c tls.Certificate) { tlsConf.Certificates = []tls.Certificate{c} },
-		),
-		envconfig.WithClientCert(
-			"TRACES_CLIENT_CERTIFICATE",
-			"TRACES_CLIENT_KEY",
+			[]string{"TRACES_CLIENT_CERTIFICATE", "CLIENT_CERTIFICATE"},
+			[]string{"TRACES_CLIENT_KEY", "CLIENT_KEY"},
 			func(c tls.Certificate) { tlsConf.Certificates = []tls.Certificate{c} },
 		),
 		withTLSConfig(tlsConf, func(c *tls.Config) { opts = append(opts, WithTLSClientConfig(c)) }),
@@ -162,9 +157,7 @@ func WithEnvCompression(n string, fn func(Compression)) func(e *envconfig.EnvOpt
 				cp = NoCompression
 			default:
 				global.Warn(
-					e.Namespace+"_"+n+" is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
-					"value",
-					v,
+					e.Namespace + "_" + n + " is set to an invalid value, ignoring. Supported values: \"gzip\", \"none\".",
 				)
 				return
 			}
@@ -178,14 +171,19 @@ func WithEnvCompression(n string, fn func(Compression)) func(e *envconfig.EnvOpt
 func WithEnvProtocol(n string, fn func(Protocol)) func(e *envconfig.EnvOptionsReader) {
 	return func(e *envconfig.EnvOptionsReader) {
 		if v, ok := e.GetEnvValue(n); ok {
-			protocol := ProtocolHTTPProtobuf
-			switch v {
-			case "grpc":
+			var protocol Protocol
+			switch {
+			case strings.EqualFold(v, "grpc"):
 				protocol = ProtocolGRPC
-			case "http/protobuf":
+			case strings.EqualFold(v, "http/protobuf"):
 				protocol = ProtocolHTTPProtobuf
-			case "http/json":
+			case strings.EqualFold(v, "http/json"):
 				protocol = ProtocolHTTPJSON
+			default:
+				global.Warn(
+					e.Namespace + "_" + n + " is set to an invalid value, ignoring. The OTLP/gRPC exporter always uses \"grpc\".",
+				)
+				return
 			}
 
 			fn(protocol)

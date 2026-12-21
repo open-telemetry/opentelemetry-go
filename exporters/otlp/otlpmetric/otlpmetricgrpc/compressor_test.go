@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc/internal/oconf"
@@ -21,7 +22,7 @@ func TestCompressorToCompression(t *testing.T) {
 		{"gzip", oconf.GzipCompression, false},
 		{"none", oconf.NoCompression, false},
 		{"", oconf.NoCompression, false},
-		{"unknown", oconf.NoCompression, true},
+		{"sentinel-credential", oconf.NoCompression, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.compressor, func(t *testing.T) {
@@ -32,7 +33,8 @@ func TestCompressorToCompression(t *testing.T) {
 
 			assert.Equal(t, tc.want, compressorToCompression(tc.compressor))
 			if tc.wantErr {
-				assert.Len(t, errs, 1)
+				require.Len(t, errs, 1)
+				assert.NotContains(t, errs[0].Error(), "sentinel-credential")
 			} else {
 				assert.Empty(t, errs)
 			}

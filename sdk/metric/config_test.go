@@ -272,11 +272,9 @@ func TestWithViewMatchingMode(t *testing.T) {
 	assert.Equal(t, viewMatchingModeComposable, c.viewMatchingMode)
 
 	var handledErr error
-	origHandler := otel.GetErrorHandler()
-	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+	setErrorHandler(t, otel.ErrorHandlerFunc(func(err error) {
 		handledErr = err
 	}))
-	t.Cleanup(func() { otel.SetErrorHandler(origHandler) })
 
 	cInvalid := newConfig([]Option{testViewMatchingModeOption{mode: 99}})
 	assert.Equal(t, viewMatchingModeIndependent, cInvalid.viewMatchingMode)
@@ -382,7 +380,7 @@ func TestWithCardinalityLimit(t *testing.T) {
 	}{
 		{
 			name:          "default limit",
-			expectedLimit: defaultCardinalityLimit,
+			expectedLimit: DefaultCardinalityLimit,
 		},
 		{
 			name:          "cardinality limit from option",

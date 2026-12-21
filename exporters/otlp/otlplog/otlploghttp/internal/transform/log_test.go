@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	cpb "go.opentelemetry.io/proto/slim/otlp/common/v1"
 	lpb "go.opentelemetry.io/proto/slim/otlp/logs/v1"
@@ -316,6 +318,48 @@ var (
 func TestResourceLogs(t *testing.T) {
 	want := pbResourceLogsList
 	assert.ElementsMatch(t, want, ResourceLogs(records))
+}
+
+func TestResourceLogsInvalidUTF8(t *testing.T) {
+	const invalid = "test-\xff"
+	const fixed = "test-\uFFFD"
+
+	record := logtest.RecordFactory{
+		EventName:    invalid,
+		SeverityText: invalid,
+		Body:         attribute.StringValue(invalid),
+		Attributes:   []attribute.KeyValue{attribute.String("key-\xff", invalid)},
+		InstrumentationScope: &instrumentation.Scope{
+			Name:      invalid,
+			Version:   invalid,
+			SchemaURL: invalid,
+		},
+		Resource: resource.NewWithAttributes(invalid, attribute.String("r-\xff", invalid)),
+	}.NewRecord()
+
+	got := ResourceLogs([]log.Record{record})
+	require.Len(t, got, 1)
+	rl := got[0]
+	assert.Equal(t, fixed, rl.SchemaUrl)
+	require.Len(t, rl.Resource.Attributes, 1)
+	assert.Equal(t, "r-\uFFFD", rl.Resource.Attributes[0].Key)
+	require.Len(t, rl.ScopeLogs, 1)
+	sl := rl.ScopeLogs[0]
+	assert.Equal(t, fixed, sl.SchemaUrl)
+	assert.Equal(t, fixed, sl.Scope.Name)
+	assert.Equal(t, fixed, sl.Scope.Version)
+	require.Len(t, sl.LogRecords, 1)
+	lr := sl.LogRecords[0]
+	assert.Equal(t, fixed, lr.EventName)
+	assert.Equal(t, fixed, lr.SeverityText)
+	assert.Equal(t, []byte(invalid), lr.Body.GetBytesValue())
+	require.Len(t, lr.Attributes, 1)
+	assert.Equal(t, "key-\uFFFD", lr.Attributes[0].Key)
+	assert.Equal(t, []byte(invalid), lr.Attributes[0].Value.GetBytesValue())
+
+	// The exported request must be encodable.
+	_, err := proto.Marshal(rl)
+	assert.NoError(t, err)
 }
 
 func TestSeverityNumber(t *testing.T) {

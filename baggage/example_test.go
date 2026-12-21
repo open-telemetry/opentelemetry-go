@@ -61,3 +61,24 @@ func ExampleContextWithoutBaggage() {
 	// 1
 	// 0
 }
+
+func ExampleProperty_Value() {
+	keyOnly, err := baggage.NewKeyProperty("flag")
+	if err != nil {
+		panic(err)
+	}
+
+	empty, err := baggage.NewKeyValuePropertyRaw("note", "")
+	if err != nil {
+		panic(err)
+	}
+
+	_, ok := keyOnly.Value()
+	fmt.Println(ok)
+
+	_, ok = empty.Value()
+	fmt.Println(ok)
+	// Output:
+	// false
+	// true
+}

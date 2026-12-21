@@ -68,7 +68,7 @@ func firstInt(defaultValue int, keys ...string) int {
 
 		intValue, err := strconv.Atoi(value)
 		if err != nil {
-			global.Info("Got invalid value, number value expected.", key, value)
+			global.Info("Got invalid value, number value expected.", "environment variable", key)
 			return defaultValue
 		}
 
@@ -88,7 +88,7 @@ func IntEnvOr(key string, defaultValue int) int {
 
 	intValue, err := strconv.Atoi(value)
 	if err != nil {
-		global.Info("Got invalid value, number value expected.", key, value)
+		global.Info("Got invalid value, number value expected.", "environment variable", key)
 		return defaultValue
 	}
 
@@ -98,7 +98,7 @@ func IntEnvOr(key string, defaultValue int) int {
 func positiveIntEnvOr(key string, defaultValue int) int {
 	value := IntEnvOr(key, defaultValue)
 	if value <= 0 {
-		global.Warn("Got invalid value, positive number expected.", key, value)
+		global.Warn("Got invalid value, positive number expected.", "environment variable", key)
 		return defaultValue
 	}
 	return value

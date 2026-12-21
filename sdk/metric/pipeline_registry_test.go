@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/internal/aggregate"
@@ -654,7 +653,7 @@ func (l *logCounter) ErrorN() int {
 func TestResolveAggregatorsDuplicateErrors(t *testing.T) {
 	tLog := testr.NewWithOptions(t, testr.Options{Verbosity: 6})
 	l := &logCounter{LogSink: tLog.GetSink()}
-	otel.SetLogger(logr.New(l))
+	setLogger(t, logr.New(l))
 
 	renameView := NewView(Instrument{Name: "bar"}, Stream{Name: "foo"})
 	readers := []Reader{NewManualReader()}

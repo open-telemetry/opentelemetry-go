@@ -88,14 +88,14 @@ func getenv[T ~int | ~int64](key string) resolver[T] {
 		if v := os.Getenv(key); v != "" {
 			n, err := strconv.Atoi(v)
 			if err != nil {
-				otel.Handle(fmt.Errorf("invalid %s value %s: %w", key, v, err))
+				otel.Handle(fmt.Errorf("invalid value for %s: invalid integer", key))
 			} else {
 				switch any(s.Value).(type) {
 				case time.Duration:
 					// OTel duration envar are in millisecond.
 					d := time.Duration(n)
 					if d > math.MaxInt64/time.Millisecond || d < math.MinInt64/time.Millisecond {
-						otel.Handle(fmt.Errorf("invalid %s value %s: duration overflows time.Duration", key, v))
+						otel.Handle(fmt.Errorf("invalid value for %s: duration overflows time.Duration", key))
 						return s
 					}
 					s.Value = T(d * time.Millisecond)

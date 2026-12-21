@@ -186,25 +186,19 @@ func hashValue(h xxhash.Hash, v Value) xxhash.Hash {
 	case FLOAT64SLICE:
 		h = h.Uint64(float64SliceID)
 		switch vals := v.slice.(type) {
-		case [0]float64:
+		case [0]uint64:
 			h = h.Uint64(0)
-		case [1]float64:
-			h = h.Uint64(1)
-			h = h.Float64(vals[0])
-		case [2]float64:
-			h = h.Uint64(2)
-			h = h.Float64(vals[0])
-			h = h.Float64(vals[1])
-		case [3]float64:
-			h = h.Uint64(3)
-			h = h.Float64(vals[0])
-			h = h.Float64(vals[1])
-			h = h.Float64(vals[2])
+		case [1]uint64:
+			h = h.Uint64(1).Uint64(vals[0])
+		case [2]uint64:
+			h = h.Uint64(2).Uint64(vals[0]).Uint64(vals[1])
+		case [3]uint64:
+			h = h.Uint64(3).Uint64(vals[0]).Uint64(vals[1]).Uint64(vals[2])
 		default:
 			rv := reflect.ValueOf(v.slice)
 			h = h.Uint64(uint64(rv.Len())) // nolint:gosec // A length is never negative.
 			for i := 0; i < rv.Len(); i++ {
-				h = h.Float64(rv.Index(i).Float())
+				h = h.Uint64(rv.Index(i).Uint())
 			}
 		}
 	case STRINGSLICE:

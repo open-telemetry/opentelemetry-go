@@ -17,8 +17,19 @@ import (
 type containerIDProvider func() (string, error)
 
 var (
-	containerID         containerIDProvider = getContainerIDFromCGroup
-	cgroupContainerIDRe                     = regexp.MustCompile(`^.*/(?:.*[-:])?([0-9a-f]+)(?:\.|\s*$)`)
+	containerID containerIDProvider = getContainerIDFromCGroup
+	// Container runtimes that generate IDs name cgroups with the full 64 hex
+	// character container ID, optionally wrapped in a prefix and a suffix
+	// such as "docker-<id>.scope". Shorter hex strings in that position, such
+	// as the session number in "session-2.scope", are not container IDs.
+	// Semantic conventions allow abbreviated IDs, but those never appear in
+	// cgroup paths.
+	cgroupContainerIDRe = regexp.MustCompile(`^.*/(?:.*[-:])?([0-9a-f]{64})(?:\.|\s*$)`)
+	// Runtimes such as containerd also accept caller-chosen IDs of any length
+	// and use them as the whole last element of the cgroup path, for example
+	// "/default/deadbeef". systemd unit names always have a suffix, so they do
+	// not match this form.
+	cgroupBareContainerIDRe = regexp.MustCompile(`^.*/([0-9a-f]+)\s*$`)
 )
 
 type cgroupContainerIDDetector struct{}
@@ -81,9 +92,10 @@ func getContainerIDFromReader(reader io.Reader) string {
 
 // getContainerIDFromLine returns the id of the container from one string line.
 func getContainerIDFromLine(line string) string {
-	matches := cgroupContainerIDRe.FindStringSubmatch(line)
-	if len(matches) <= 1 {
-		return ""
+	for _, re := range []*regexp.Regexp{cgroupContainerIDRe, cgroupBareContainerIDRe} {
+		if matches := re.FindStringSubmatch(line); len(matches) > 1 {
+			return matches[1]
+		}
 	}
-	return matches[1]
+	return ""
 }

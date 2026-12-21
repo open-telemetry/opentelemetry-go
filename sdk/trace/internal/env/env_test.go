@@ -6,7 +6,10 @@ package env
 import (
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+
+	"go.opentelemetry.io/otel/internal/global"
 )
 
 func TestEnvParse(t *testing.T) {
@@ -112,6 +115,21 @@ func TestEnvParse(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestPositiveIntWarningRedaction(t *testing.T) {
+	for _, value := range []string{"-123456789", "0"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv(BatchSpanProcessorMaxQueueSizeKey, value)
+			var output string
+			original := global.GetLogger()
+			global.SetLogger(funcr.New(func(_, message string) { output += message }, funcr.Options{Verbosity: 1}))
+			t.Cleanup(func() { global.SetLogger(original) })
+			assert.Equal(t, 7, BatchSpanProcessorMaxQueueSize(7))
+			assert.Contains(t, output, BatchSpanProcessorMaxQueueSizeKey)
+			assert.NotContains(t, output, value)
 		})
 	}
 }

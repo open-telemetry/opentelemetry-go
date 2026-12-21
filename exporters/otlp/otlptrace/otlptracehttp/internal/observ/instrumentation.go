@@ -181,7 +181,7 @@ func BaseAttrs(id int64, endpoint string, protocol otlpconfig.Protocol) []attrib
 	host, port, err := parseEndpoint(endpoint)
 	if err != nil || (host == "" && port < 0) {
 		if err != nil {
-			global.Debug("failed to parse endpoint", "endpoint", endpoint, "error", err)
+			global.Debug("failed to parse endpoint")
 		}
 		return []attribute.KeyValue{
 			semconv.OTelComponentName(ComponentName(id, protocol)),

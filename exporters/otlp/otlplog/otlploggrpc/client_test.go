@@ -699,6 +699,30 @@ func TestConfig(t *testing.T) {
 		require.Contains(t, got, additionalKey)
 		assert.Equal(t, []string{headers[key]}, got[key])
 	})
+
+	t.Run("WithHeaders rejects keys invalid for gRPC", func(t *testing.T) {
+		const secret = "sentinel-credential"
+		var handled []error
+		original := otel.GetErrorHandler()
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+		t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+		// A valid HTTP header name that gRPC metadata rejects.
+		exp, coll := factoryFunc(nil, WithHeaders(map[string]string{"valid": "v", secret + "%": "v"}))
+		t.Cleanup(coll.srv.Stop)
+
+		ctx := t.Context()
+		require.NoError(t, exp.Export(ctx, make([]log.Record, 1)))
+		require.NoError(t, exp.Shutdown(ctx))
+
+		got := metadata.Join(coll.headers)
+		assert.Equal(t, []string{"v"}, got["valid"])
+		require.Len(t, handled, 1)
+		assert.NotContains(t, handled[0].Error(), secret)
+		for k := range got {
+			assert.NotContains(t, k, secret)
+		}
+	})
 }
 
 // SetExporterID sets the exporter ID counter to v and returns the previous
