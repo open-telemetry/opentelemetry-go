@@ -702,6 +702,13 @@ force flushing telemetry, shutting down a signal provider) the context cancellat
 should be honored. This means all work done on behalf of the user provided context
 should be canceled.
 
+### Panics
+
+Follow Google's Go Style Guide on
+[when to panic](https://google.github.io/styleguide/go/best-practices.html#when-to-panic).
+Reserve panics for broken internal invariants where a fallback would hide a bug
+or produce incorrect results.
+
 ### Observability
 
 OpenTelemetry Go SDK components should be instrumented to enable users observability for the health and performance of the telemetry pipeline itself.
