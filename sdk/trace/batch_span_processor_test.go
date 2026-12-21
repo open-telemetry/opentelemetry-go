@@ -579,6 +579,7 @@ func TestBatchSpanProcessorBlockingOnEndUnblocksOnShutdown(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		shutdown func(*testing.T) (context.Context, context.CancelFunc)
+		timeout  time.Duration
 		wantErr  error
 	}{
 		{
@@ -586,6 +587,7 @@ func TestBatchSpanProcessorBlockingOnEndUnblocksOnShutdown(t *testing.T) {
 			shutdown: func(t *testing.T) (context.Context, context.CancelFunc) {
 				return context.WithTimeout(t.Context(), 20*time.Millisecond)
 			},
+			timeout: 20 * time.Millisecond,
 			wantErr: context.DeadlineExceeded,
 		},
 		{
@@ -609,13 +611,13 @@ func TestBatchSpanProcessorBlockingOnEndUnblocksOnShutdown(t *testing.T) {
 					WithMaxQueueSize(1),
 					WithMaxExportBatchSize(1),
 				)
-				var onEndWG sync.WaitGroup
+				var wg sync.WaitGroup
 				defer func() {
 					exporter.releaseExports()
 					//nolint:usetesting // required to avoid getting a canceled context at cleanup.
 					assert.NoError(t, bsp.Shutdown(context.Background()))
 					<-exporter.shutdownDone
-					onEndWG.Wait()
+					wg.Wait()
 				}()
 
 				tr := basicTracerProvider(t).Tracer(t.Name())
@@ -624,22 +626,64 @@ func TestBatchSpanProcessorBlockingOnEndUnblocksOnShutdown(t *testing.T) {
 				bsp.OnEnd(newReadOnlySpan(t, tr, "queued"))
 
 				onEndDone := make(chan struct{})
-				onEndWG.Go(func() {
+				wg.Go(func() {
 					defer close(onEndDone)
 					bsp.OnEnd(newReadOnlySpan(t, tr, "blocked"))
+				})
+				flushErr := make(chan error, 1)
+				wg.Go(func() {
+					flushErr <- bsp.ForceFlush(t.Context())
 				})
 				synctest.Wait()
 
 				shutdownCtx, cancel := tc.shutdown(t)
 				defer cancel()
-				assert.ErrorIs(t, bsp.Shutdown(shutdownCtx), tc.wantErr)
+				shutdownErr := make(chan error, 1)
+				wg.Go(func() {
+					shutdownErr <- bsp.Shutdown(shutdownCtx)
+				})
 				synctest.Wait()
 
+				// ForceFlush unblocks immediately on stopCh when Shutdown starts.
+				select {
+				case err := <-flushErr:
+					assert.NoError(t, err)
+				default:
+					t.Fatal("ForceFlush remained blocked after Shutdown started")
+				}
+
+				if tc.timeout > 0 {
+					select {
+					case <-onEndDone:
+						t.Fatal("OnEnd returned before Shutdown context expired")
+					default:
+					}
+					select {
+					case err := <-shutdownErr:
+						t.Fatalf("Shutdown returned before context expired: %v", err)
+					default:
+					}
+
+					time.Sleep(tc.timeout)
+					synctest.Wait()
+				}
+
+				select {
+				case err := <-shutdownErr:
+					assert.ErrorIs(t, err, tc.wantErr)
+				default:
+					t.Fatal("Shutdown did not return after context expired")
+				}
 				select {
 				case <-onEndDone:
 				default:
 					t.Fatal("OnEnd remained blocked after Shutdown")
 				}
+
+				exporter.releaseExports()
+				<-exporter.shutdownDone
+				wg.Wait()
+				assert.ElementsMatch(t, []string{"exporting", "queued"}, exporter.exportedSpans())
 			})
 		})
 	}
