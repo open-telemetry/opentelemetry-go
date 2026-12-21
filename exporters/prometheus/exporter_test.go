@@ -3685,6 +3685,31 @@ func TestExporterSelfInstrumentationExemplarHandling(t *testing.T) {
 	}
 }
 
+func TestExporterInstrumentationAtRegistration(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+
+	originalMP := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(originalMP) })
+	otel.SetMeterProvider(metric.NewMeterProvider())
+
+	reg := &instrumentationRegisterer{Registerer: prometheus.NewRegistry()}
+	exp, err := New(WithRegisterer(reg))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, exp.Shutdown(t.Context())) }()
+
+	assert.True(t, reg.initialized, "collector instrumentation must be initialized at registration")
+}
+
+type instrumentationRegisterer struct {
+	prometheus.Registerer
+	initialized bool
+}
+
+func (r *instrumentationRegisterer) Register(c prometheus.Collector) error {
+	r.initialized = c.(*collector).inst != nil
+	return r.Registerer.Register(c)
+}
+
 func TestExporterSelfInstrumentationInitErrors(t *testing.T) {
 	// Test when NewInstrumentation returns an error
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
