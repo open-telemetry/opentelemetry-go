@@ -275,8 +275,9 @@ func newCumulativeHistogram[N int64 | float64](
 	// complete control over the fix.
 	b := slices.Clone(boundaries)
 	slices.Sort(b)
+	start := now()
 	return &cumulativeHistogram[N]{
-		start:    now(),
+		start:    start,
 		noMinMax: noMinMax,
 		noSum:    noSum,
 		bounds:   b,

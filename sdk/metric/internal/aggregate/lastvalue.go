@@ -134,10 +134,11 @@ func newCumulativeLastValue[N int64 | float64](
 	limit int,
 	r func(attribute.Set) FilteredExemplarReservoir[N],
 ) *cumulativeLastValue[N] {
+	start := now()
 	return &cumulativeLastValue[N]{
 		values: limitedSyncMap[*lastValuePoint[N]]{aggLimit: limit},
 		newRes: r,
-		start:  now(),
+		start:  start,
 	}
 }
 
@@ -217,7 +218,6 @@ func newPrecomputedLastValue[N int64 | float64](
 	dlv := newDeltaLastValue[N](limit, r)
 	return &precomputedLastValue[N]{
 		deltaLastValue: dlv,
-		lastCollect:    dlv.start,
 	}
 }
 
@@ -227,7 +227,6 @@ type precomputedLastValue[N int64 | float64] struct {
 
 	startTimes     map[any]time.Time
 	nextStartTimes map[any]time.Time
-	lastCollect    time.Time
 }
 
 func (s *precomputedLastValue[N]) delta(
@@ -242,8 +241,7 @@ func (s *precomputedLastValue[N]) cumulative(
 	t := now()
 	if !x.PerSeriesStartTimestamps.Enabled() {
 		// Do not reset the start time.
-		n := s.copyAndClearDpts(dest, t, nil, s.lastCollect)
-		s.lastCollect = t
+		n := s.copyAndClearDpts(dest, t, nil, time.Time{})
 		return n
 	}
 	clear(s.nextStartTimes)
@@ -257,9 +255,8 @@ func (s *precomputedLastValue[N]) cumulative(
 		}
 		s.nextStartTimes[key] = startTime
 		return startTime
-	}, s.lastCollect)
+	}, time.Time{})
 	s.startTimes, s.nextStartTimes = s.nextStartTimes, s.startTimes
 	s.start = t
-	s.lastCollect = t
 	return n
 }

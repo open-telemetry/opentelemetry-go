@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/internal/reservoir"
 )
@@ -25,7 +26,9 @@ type FilteredExemplarReservoir[N int64 | float64] interface {
 	// The lazy parameter provides filtered attribute details when sampled,
 	// allowing dropped attributes to be computed only if the measurement is sampled.
 	Offer(ctx context.Context, val N, lazy lazyFilteredAttributes)
-	// Collect returns all the held exemplars in the reservoir.
+	// Collect returns held exemplars that this reservoir has not already
+	// exported. The returned samples are recorded, so a later call omits
+	// them even if the underlying reservoir still stores them.
 	Collect(dest *[]exemplar.Exemplar)
 }
 
@@ -38,6 +41,22 @@ type filteredExemplarReservoir[N int64 | float64] struct {
 	// reservoir.ConcurrentSafe in order to improve performance.
 	reservoirMux   sync.Mutex
 	concurrentSafe bool
+	// exported is the set of samples returned by the previous Collect. Dedup
+	// uses this identity, not the exemplar timestamp: an offer can take its
+	// timestamp and then pause until after Collect has copied the reservoir.
+	exported map[exportedKey]struct{}
+}
+
+// exportedKey identifies a sample that a collection already returned.
+// The timestamp is the Unix instant, matching time.Time.Equal, so a new offer
+// that reuses a reservoir slot stays distinct even when its timestamp is older
+// than the collection that missed it.
+type exportedKey struct {
+	unixNano int64
+	val      exemplar.Value
+	traceID  [16]byte
+	spanID   [8]byte
+	attrs    attribute.Distinct
 }
 
 // NewFilteredExemplarReservoir creates a [FilteredExemplarReservoir] which only offers values
@@ -73,4 +92,43 @@ func (f *filteredExemplarReservoir[N]) Collect(dest *[]exemplar.Exemplar) {
 		defer f.reservoirMux.Unlock()
 	}
 	f.reservoir.Collect(dest)
+	if len(*dest) == 0 {
+		f.exported = nil
+		return
+	}
+
+	prior := f.exported
+	next := make(map[exportedKey]struct{}, len(*dest))
+	n := 0
+	for _, e := range *dest {
+		id := snapshotKey(e)
+		next[id] = struct{}{}
+		if _, seen := prior[id]; seen {
+			continue
+		}
+		(*dest)[n] = e
+		n++
+	}
+	*dest = (*dest)[:n]
+	f.exported = next
+}
+
+func snapshotKey(e exemplar.Exemplar) exportedKey {
+	var id exportedKey
+	id.unixNano = e.Time.UnixNano()
+	id.val = e.Value
+	copy(id.traceID[:], e.TraceID)
+	copy(id.spanID[:], e.SpanID)
+	id.attrs = exportedAttrs(e.FilteredAttributes)
+	return id
+}
+
+func exportedAttrs(kvs []attribute.KeyValue) attribute.Distinct {
+	if len(kvs) == 0 {
+		return attribute.Distinct{}
+	}
+	cloned := make([]attribute.KeyValue, len(kvs))
+	copy(cloned, kvs)
+	set := attribute.NewSet(cloned...)
+	return set.Equivalent()
 }
