@@ -704,18 +704,10 @@ should be canceled.
 
 ### Panics
 
-A branch that the exported API cannot reach should panic when a fallback
-would silently produce incorrect results. For example, `hashValue` switches on
-`attribute.Value.Type()`, and only the `attribute` package can set the type a
-`Value` carries. Reaching its `default` case means an internal bug, such as a
-new `attribute.Type` without its hashing implementation, and a fallback hash
-could make distinct attribute sets compare equal.
-
-This section does not decide how code handles invalid values that a caller
-builds with the exported API.
-
-Adding or removing a panic needs agreement from the maintainers and
-approvers on the pull request.
+Follow Google's Go Style Guide on
+[when to panic](https://google.github.io/styleguide/go/best-practices.html#when-to-panic).
+Reserve panics for broken internal invariants where a fallback would hide a bug
+or produce incorrect results.
 
 ### Observability
 
