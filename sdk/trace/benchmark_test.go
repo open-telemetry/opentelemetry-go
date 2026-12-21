@@ -422,6 +422,43 @@ func BenchmarkSpanProcessorOnEnd(b *testing.B) {
 	}
 }
 
+func BenchmarkBatchSpanProcessorBlockingOnEnd(b *testing.B) {
+	for _, bb := range []struct {
+		batchSize  int
+		spansCount int
+	}{
+		{batchSize: 10, spansCount: 10},
+		{batchSize: 10, spansCount: 100},
+		{batchSize: 100, spansCount: 10},
+		{batchSize: 100, spansCount: 100},
+	} {
+		b.Run(fmt.Sprintf("batch: %d, spans: %d", bb.batchSize, bb.spansCount), func(b *testing.B) {
+			bsp := sdktrace.NewBatchSpanProcessor(
+				tracetest.NewNoopExporter(),
+				sdktrace.WithBlocking(),
+				sdktrace.WithMaxExportBatchSize(bb.batchSize),
+			)
+			b.Cleanup(func() {
+				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+				_ = bsp.Shutdown(context.Background())
+			})
+			snap := tracetest.SpanStub{
+				SpanContext: trace.NewSpanContext(trace.SpanContextConfig{
+					TraceFlags: trace.FlagsSampled,
+				}),
+			}.Snapshot()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				for range bb.spansCount {
+					bsp.OnEnd(snap)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkSpanProcessorVerboseLogging(b *testing.B) {
 	b.Cleanup(func(l logr.Logger) func() {
 		return func() { global.SetLogger(l) }
