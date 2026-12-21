@@ -768,7 +768,7 @@ func (b Baggage) String() string {
 		}
 		_, _ = sb.WriteString(k)
 		_, _ = sb.WriteString(keyValueDelimiter)
-		_, _ = sb.WriteString(valueEscape(v.Value()))
+		writeEscapedValue(&sb, v.Value())
 		if md := v.Metadata(); md != "" {
 			_, _ = sb.WriteString(propertyDelimiter)
 			_, _ = sb.WriteString(md)
@@ -1157,16 +1157,45 @@ func validateValueChar(c int32) bool {
 // encodedMemberLen returns the length of the member once encoded by
 // [Member.String], without building the string.
 func encodedMemberLen(key, value, metadata string) int {
-	n := len(key) + 1 + len(value)
+	n := len(key) + 1 + escapedValueLen(value)
+	if metadata != "" {
+		n += 1 + len(metadata)
+	}
+	return n
+}
+
+func escapedValueLen(value string) int {
+	n := len(value)
 	for i := 0; i < len(value); i++ {
 		if shouldEscape(value[i]) {
 			n += 2
 		}
 	}
-	if metadata != "" {
-		n += 1 + len(metadata)
-	}
 	return n
+}
+
+const upperhex = "0123456789ABCDEF"
+
+// writeEscapedValue appends to the header without allocating a string per member.
+func writeEscapedValue(sb *strings.Builder, s string) {
+	n := escapedValueLen(s)
+	if n == len(s) {
+		sb.WriteString(s)
+		return
+	}
+	sb.Grow(n)
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if shouldEscape(c) {
+			sb.WriteString(s[start:i])
+			sb.WriteByte('%')
+			sb.WriteByte(upperhex[c>>4])
+			sb.WriteByte(upperhex[c&15])
+			start = i + 1
+		}
+	}
+	sb.WriteString(s[start:])
 }
 
 // valueEscape escapes the string so it can be safely placed inside a baggage value,
@@ -1175,22 +1204,14 @@ func encodedMemberLen(key, value, metadata string) int {
 // The implementation is based on:
 // https://github.com/golang/go/blob/f6509cf5cdbb5787061b784973782933c47f1782/src/net/url/url.go#L285.
 func valueEscape(s string) string {
-	hexCount := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if shouldEscape(c) {
-			hexCount++
-		}
-	}
-
-	if hexCount == 0 {
+	required := escapedValueLen(s)
+	if required == len(s) {
 		return s
 	}
 
 	var buf [64]byte
 	var t []byte
 
-	required := len(s) + 2*hexCount
 	if required <= len(buf) {
 		t = buf[:required]
 	} else {
@@ -1201,7 +1222,6 @@ func valueEscape(s string) string {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if shouldEscape(s[i]) {
-			const upperhex = "0123456789ABCDEF"
 			t[j] = '%'
 			t[j+1] = upperhex[c>>4]
 			t[j+2] = upperhex[c&15]

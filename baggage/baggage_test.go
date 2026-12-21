@@ -717,6 +717,17 @@ func TestBaggageParseValue(t *testing.T) {
 	}
 }
 
+func TestWriteEscapedValue(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; i < 256; i++ {
+		s := "a" + string([]byte{byte(i)}) + "% z"
+		sb.Reset()
+		sb.WriteString("key=")
+		writeEscapedValue(&sb, s)
+		require.Equal(t, "key="+valueEscape(s), sb.String())
+	}
+}
+
 func TestBaggageString(t *testing.T) {
 	testcases := []struct {
 		name    string
