@@ -27,7 +27,7 @@ with further details in the [versioning policy](VERSIONING.md).
 ### Fixed
 
 - Fix `go.opentelemetry.io/otel/exporters/prometheus` dropping a data point, and failing the whole scrape with the default `promhttp` handler, when one of its attribute keys maps to the same label name as a scope label (such as `otel_scope_name`) or a resource label added with `WithResourceAsConstantLabels`.
-  The values are now concatenated with `;` in the lexicographical order of the original keys, as the specification requires for colliding label names.
+  The values are now concatenated with `;` in the lexicographical order of the original keys, as the specification requires for colliding label names. (#9879)
 - Prevent deadlocks in `go.opentelemetry.io/otel` when a delegate's `Logger` method requests another logger through the global provider during delegate installation or logger lookup. (#9794)
 - Retry transient OTLP/HTTP network failures, including EOF, connection reset, connection refused, and timeouts, in `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`. (#9496)
 - Preserve separator byte counts when overwriting duplicate keys in `Parse` in `go.opentelemetry.io/otel/baggage`, ensuring encoded results stay within the 8192-byte W3C Baggage limit. (#9691)
