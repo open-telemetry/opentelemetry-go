@@ -2948,17 +2948,17 @@ func TestEscapingErrorHandling(t *testing.T) {
 			},
 		},
 		{
-			name: "sum constructor error via duplicate label name",
+			name: "sum constructor error via invalid label value",
 			record: func(ctx context.Context, meter otelmetric.Meter) error {
 				c, err := meter.Int64Counter("sum_metric_dup")
 				if err != nil {
 					return err
 				}
-				// Duplicate variable label name with scope label to make Desc invalid.
-				c.Add(ctx, 1, otelmetric.WithAttributes(attribute.String(scopeNameLabel, "x")))
+				// A label value that is not valid UTF-8 makes the constructor fail.
+				c.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("bad", "\xff")))
 				return nil
 			},
-			expectGatherErrContains: "duplicate label",
+			expectGatherErrContains: "not valid UTF-8",
 			checkMetricFamilies: func(t testing.TB, mfs []*dto.MetricFamily) {
 				require.NotEmpty(t, mfs)
 				other := 0
@@ -2975,16 +2975,16 @@ func TestEscapingErrorHandling(t *testing.T) {
 			},
 		},
 		{
-			name: "gauge constructor error via duplicate label name",
+			name: "gauge constructor error via invalid label value",
 			record: func(ctx context.Context, meter otelmetric.Meter) error {
 				g, err := meter.Float64Gauge("gauge_metric_dup")
 				if err != nil {
 					return err
 				}
-				g.Record(ctx, 1.0, otelmetric.WithAttributes(attribute.String(scopeNameLabel, "x")))
+				g.Record(ctx, 1.0, otelmetric.WithAttributes(attribute.String("bad", "\xff")))
 				return nil
 			},
-			expectGatherErrContains: "duplicate label",
+			expectGatherErrContains: "not valid UTF-8",
 			checkMetricFamilies: func(t testing.TB, mfs []*dto.MetricFamily) {
 				require.NotEmpty(t, mfs)
 				other := 0
@@ -3001,16 +3001,16 @@ func TestEscapingErrorHandling(t *testing.T) {
 			},
 		},
 		{
-			name: "histogram constructor error via duplicate label name",
+			name: "histogram constructor error via invalid label value",
 			record: func(ctx context.Context, meter otelmetric.Meter) error {
 				h, err := meter.Float64Histogram("hist_metric_dup")
 				if err != nil {
 					return err
 				}
-				h.Record(ctx, 1.23, otelmetric.WithAttributes(attribute.String(scopeNameLabel, "x")))
+				h.Record(ctx, 1.23, otelmetric.WithAttributes(attribute.String("bad", "\xff")))
 				return nil
 			},
-			expectGatherErrContains: "duplicate label",
+			expectGatherErrContains: "not valid UTF-8",
 			checkMetricFamilies: func(t testing.TB, mfs []*dto.MetricFamily) {
 				require.NotEmpty(t, mfs)
 				other := 0
@@ -4144,4 +4144,290 @@ func TestExporterSelfInstrumentationBatchInflight(t *testing.T) {
 	}
 	assert.Zero(t, endInflight, "inflight should return to 0 after scrape completes")
 	assert.Equal(t, int64(5), endExported, "exported should record all 5 data points")
+}
+
+func TestAttributeCollidesWithExporterLabels(t *testing.T) {
+	tests := []struct {
+		name     string
+		strategy otlptranslator.TranslationStrategyOption
+		key      string
+		want     map[string]string
+	}{
+		{
+			name:     "scope label, same key",
+			strategy: otlptranslator.UnderscoreEscapingWithSuffixes,
+			key:      "otel_scope_name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "attr;scope-name",
+				"service_name":          "api",
+			},
+		},
+		{
+			name:     "scope label, key sanitized to the same label",
+			strategy: otlptranslator.UnderscoreEscapingWithSuffixes,
+			key:      "otel.scope.name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "attr;scope-name",
+				"service_name":          "api",
+			},
+		},
+		{
+			name:     "resource label, key sanitized to the same label",
+			strategy: otlptranslator.UnderscoreEscapingWithSuffixes,
+			key:      "service.name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "scope-name",
+				"service_name":          "attr;api",
+			},
+		},
+		{
+			name:     "resource label sorts before an attribute with a different spelling",
+			strategy: otlptranslator.UnderscoreEscapingWithSuffixes,
+			key:      "service_name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "scope-name",
+				"service_name":          "api;attr",
+			},
+		},
+		{
+			name:     "scope label with UTF-8 names",
+			strategy: otlptranslator.NoUTF8EscapingWithSuffixes,
+			key:      "otel_scope_name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "attr;scope-name",
+				"service.name":          "api",
+			},
+		},
+		{
+			name:     "resource label with UTF-8 names",
+			strategy: otlptranslator.NoUTF8EscapingWithSuffixes,
+			key:      "service.name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "scope-name",
+				"service.name":          "attr;api",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := prometheus.NewRegistry()
+			exporter, err := New(
+				WithRegisterer(registry),
+				WithoutTargetInfo(),
+				WithTranslationStrategy(tt.strategy),
+				WithResourceAsConstantLabels(func(attribute.KeyValue) bool { return true }),
+			)
+			require.NoError(t, err)
+
+			provider := metric.NewMeterProvider(
+				metric.WithReader(exporter),
+				metric.WithResource(resource.NewSchemaless(attribute.String("service.name", "api"))),
+			)
+			meter := provider.Meter("scope-name")
+
+			colliding, err := meter.Int64Counter("colliding")
+			require.NoError(t, err)
+			colliding.Add(t.Context(), 1, otelmetric.WithAttributes(attribute.String(tt.key, "attr")))
+			other, err := meter.Int64Counter("other")
+			require.NoError(t, err)
+			other.Add(t.Context(), 1)
+
+			// A data point with colliding label names must neither fail the
+			// scrape nor take the other metrics down with it.
+			got, err := registry.Gather()
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+
+			var labels map[string]string
+			for _, mf := range got {
+				if !strings.HasPrefix(mf.GetName(), "colliding") {
+					continue
+				}
+				require.Len(t, mf.Metric, 1)
+				labels = map[string]string{}
+				for _, l := range mf.Metric[0].Label {
+					labels[l.GetName()] = l.GetValue()
+				}
+			}
+			assert.Equal(t, tt.want, labels)
+		})
+	}
+}
+
+func TestExporterLabelsCollideWithEachOther(t *testing.T) {
+	// The scope label otel_scope_name and a resource attribute copied to the
+	// same label name, with and without a data point attribute of that name.
+	tests := []struct {
+		name  string
+		attrs []attribute.KeyValue
+		want  string
+	}{
+		{name: "scope and resource labels", want: "scope-name;res"},
+		{
+			name:  "scope and resource labels and an attribute",
+			attrs: []attribute.KeyValue{attribute.String("otel_scope_name", "attr")},
+			want:  "attr;scope-name;res",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := prometheus.NewRegistry()
+			exporter, err := New(
+				WithRegisterer(registry),
+				WithoutTargetInfo(),
+				WithTranslationStrategy(otlptranslator.UnderscoreEscapingWithSuffixes),
+				WithResourceAsConstantLabels(func(attribute.KeyValue) bool { return true }),
+			)
+			require.NoError(t, err)
+
+			provider := metric.NewMeterProvider(
+				metric.WithReader(exporter),
+				metric.WithResource(resource.NewSchemaless(attribute.String("otel_scope_name", "res"))),
+			)
+			counter, err := provider.Meter("scope-name").Int64Counter("collide")
+			require.NoError(t, err)
+			counter.Add(t.Context(), 1, otelmetric.WithAttributes(tt.attrs...))
+
+			got, err := registry.Gather()
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Len(t, got[0].Metric, 1)
+			labels := map[string]string{}
+			for _, l := range got[0].Metric[0].Label {
+				labels[l.GetName()] = l.GetValue()
+			}
+			assert.Equal(t, tt.want, labels["otel_scope_name"])
+		})
+	}
+}
+
+func TestAppendExtraLabelsLargeSets(t *testing.T) {
+	// More labels than maxLinearScanAttrs take the map lookup path; the result
+	// must match the linear scan.
+	attrs := make([]attribute.KeyValue, 0, maxLinearScanAttrs+2)
+	for i := range maxLinearScanAttrs + 1 {
+		attrs = append(attrs, attribute.String(fmt.Sprintf("attr_%03d", i), "v"))
+	}
+	attrs = append(attrs, attribute.String("shared", "attr"))
+
+	scope := keyVals{keys: []string{"shared"}, vals: []string{"first"}}
+	res := keyVals{}
+	for i := range maxLinearScanAttrs + 1 {
+		res.keys = append(res.keys, fmt.Sprintf("extra_%03d", i))
+		res.vals = append(res.vals, "e")
+	}
+	res.keys = append(res.keys, "shared")
+	res.vals = append(res.vals, "second")
+	extra := mergeAddedLabels(scope, res)
+
+	ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{UTF8Allowed: true}}
+	keys, values, err := getAttrsWithKV(attribute.NewSet(attrs...), extra, ln)
+	require.NoError(t, err)
+
+	require.Len(t, keys, len(attrs)+maxLinearScanAttrs+1)
+	seen := map[string]string{}
+	for i, k := range keys {
+		_, dup := seen[k]
+		require.False(t, dup, "duplicate label %q", k)
+		seen[k] = values[i]
+	}
+	assert.Equal(t, "attr;first;second", seen["shared"])
+}
+
+func TestMergeAddedLabels(t *testing.T) {
+	for _, n := range []int{3, maxLinearScanAttrs + 2} {
+		scope := keyVals{keys: []string{"otel_scope_name", "other"}, vals: []string{"s", "o"}}
+		res := keyVals{
+			keys: []string{"otel_scope_name", "r"},
+			vals: []string{"r1;r2", "x"},
+			// otel.scope.name sorts before otel_scope_name, otel_scope_name after.
+			parts: map[string][]labelPart{
+				"otel_scope_name": {{key: "otel.scope.name", val: "r1"}, {key: "otel_scope_name", val: "r2"}},
+			},
+		}
+		for i := range n {
+			scope.keys = append(scope.keys, fmt.Sprintf("s%03d", i))
+			scope.vals = append(scope.vals, "v")
+			res.keys = append(res.keys, fmt.Sprintf("r%03d", i))
+			res.vals = append(res.vals, "v")
+		}
+
+		got := mergeAddedLabels(scope, res)
+		assert.Equal(t, "r1;s;r2", got.vals[0], "scope part sorts between the res keys")
+		assert.Equal(t, "o", got.vals[1])
+		assert.Len(t, got.keys, len(got.vals))
+		assert.Len(t, got.keys, len(scope.keys)+len(res.keys)-1)
+		// The res's parts are not modified.
+		assert.Len(t, res.parts["otel_scope_name"], 2)
+	}
+}
+
+func TestResourceKeysInterleaveWithAttributes(t *testing.T) {
+	// The resource attributes a.b and a_b both become the label a_b. The value
+	// of the data point attribute a/b is ordered between theirs, by original
+	// key.
+	registry := prometheus.NewRegistry()
+	exporter, err := New(
+		WithRegisterer(registry),
+		WithoutTargetInfo(),
+		WithoutScopeInfo(),
+		WithTranslationStrategy(otlptranslator.UnderscoreEscapingWithSuffixes),
+		WithResourceAsConstantLabels(func(attribute.KeyValue) bool { return true }),
+	)
+	require.NoError(t, err)
+
+	provider := metric.NewMeterProvider(
+		metric.WithReader(exporter),
+		metric.WithResource(resource.NewSchemaless(
+			attribute.String("a.b", "1"),
+			attribute.String("a_b", "3"),
+		)),
+	)
+	counter, err := provider.Meter("m").Int64Counter("interleave")
+	require.NoError(t, err)
+	counter.Add(t.Context(), 1, otelmetric.WithAttributes(attribute.String("a/b", "2")))
+
+	got, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Len(t, got[0].Metric, 1)
+	labels := map[string]string{}
+	for _, l := range got[0].Metric[0].Label {
+		labels[l.GetName()] = l.GetValue()
+	}
+	assert.Equal(t, map[string]string{"a_b": "1;2;3"}, labels)
+}
+
+func BenchmarkAppendExtraLabelsCollisions(b *testing.B) {
+	const n = 128
+	attrs := make([]attribute.KeyValue, 0, n)
+	var extra keyVals
+	for i := range n {
+		key := fmt.Sprintf("service.attr%03d", i)
+		attrs = append(attrs, attribute.String(key, "attr"))
+		extra.keys = append(extra.keys, fmt.Sprintf("service_attr%03d", i))
+		extra.vals = append(extra.vals, "res")
+	}
+	set := attribute.NewSet(attrs...)
+	ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{}}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ln.cache = map[string]string{}
+		if _, _, err := getAttrsWithKV(set, extra, ln); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
