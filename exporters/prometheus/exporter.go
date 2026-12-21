@@ -817,9 +817,71 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 			values[idx] = strings.Join(vals, ";")
 		}
 	}
-	keys = append(keys, kv.keys...)
-	values = append(values, kv.vals...)
+	return appendExtraLabels(keys, values, attrs, kv, labelNamer)
+}
+
+// appendExtraLabels appends the labels in kv, which the exporter adds to every
+// data point (the scope and resource labels), to the labels built from attrs.
+//
+// An attribute can map to the same label name as one of them, for example
+// otel_scope_name, or a resource attribute copied by
+// [WithResourceAsConstantLabels]. Prometheus rejects a metric with duplicate
+// label names, which drops the data point and, with the default promhttp
+// handler options, fails the whole scrape. The specification resolves the
+// collision as it does one between attributes: the values are concatenated,
+// separated by ";", in the lexicographical order of the original keys. The
+// original key of an added label is its name.
+func appendExtraLabels(
+	keys, values []string,
+	attrs attribute.Set,
+	kv keyVals,
+	labelNamer labelNamer,
+) ([]string, []string, error) {
+	nAttrs := len(keys)
+	for i, k := range kv.keys {
+		idx := slices.Index(keys[:nAttrs], k)
+		if idx < 0 {
+			keys = append(keys, k)
+			values = append(values, kv.vals[i])
+			continue
+		}
+		v, err := collidingValue(attrs, k, kv.vals[i], labelNamer)
+		if err != nil {
+			return nil, nil, err
+		}
+		values[idx] = v
+	}
 	return keys, values, nil
+}
+
+// collidingValue joins the values of the attributes of attrs that map to label
+// with the value of the exporter-added label of the same name. Values of equal
+// keys keep that order: the attributes first.
+func collidingValue(attrs attribute.Set, label, extra string, labelNamer labelNamer) (string, error) {
+	type pair struct{ key, val string }
+	pairs := make([]pair, 0, 2)
+	itr := attrs.Iter()
+	for itr.Next() {
+		attr := itr.Attribute()
+		key := string(attr.Key)
+		name := key
+		if !labelNamer.UTF8Allowed {
+			var err error
+			if name, err = labelNamer.build(key); err != nil {
+				return "", err
+			}
+		}
+		if name == label {
+			pairs = append(pairs, pair{key: key, val: attr.Value.String()})
+		}
+	}
+	pairs = append(pairs, pair{key: label, val: extra})
+	slices.SortStableFunc(pairs, func(a, b pair) int { return strings.Compare(a.key, b.key) })
+	vals := make([]string, len(pairs))
+	for i, p := range pairs {
+		vals[i] = p.val
+	}
+	return strings.Join(vals, ";"), nil
 }
 
 func appendScopeAttrs(kv keyVals, attrs attribute.Set, labelNamer labelNamer) (keyVals, error) {

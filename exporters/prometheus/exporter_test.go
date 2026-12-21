@@ -2948,17 +2948,17 @@ func TestEscapingErrorHandling(t *testing.T) {
 			},
 		},
 		{
-			name: "sum constructor error via duplicate label name",
+			name: "sum constructor error via invalid label value",
 			record: func(ctx context.Context, meter otelmetric.Meter) error {
 				c, err := meter.Int64Counter("sum_metric_dup")
 				if err != nil {
 					return err
 				}
-				// Duplicate variable label name with scope label to make Desc invalid.
-				c.Add(ctx, 1, otelmetric.WithAttributes(attribute.String(scopeNameLabel, "x")))
+				// A label value that is not valid UTF-8 makes the constructor fail.
+				c.Add(ctx, 1, otelmetric.WithAttributes(attribute.String("bad", "\xff")))
 				return nil
 			},
-			expectGatherErrContains: "duplicate label",
+			expectGatherErrContains: "not valid UTF-8",
 			checkMetricFamilies: func(t testing.TB, mfs []*dto.MetricFamily) {
 				require.NotEmpty(t, mfs)
 				other := 0
@@ -2975,16 +2975,16 @@ func TestEscapingErrorHandling(t *testing.T) {
 			},
 		},
 		{
-			name: "gauge constructor error via duplicate label name",
+			name: "gauge constructor error via invalid label value",
 			record: func(ctx context.Context, meter otelmetric.Meter) error {
 				g, err := meter.Float64Gauge("gauge_metric_dup")
 				if err != nil {
 					return err
 				}
-				g.Record(ctx, 1.0, otelmetric.WithAttributes(attribute.String(scopeNameLabel, "x")))
+				g.Record(ctx, 1.0, otelmetric.WithAttributes(attribute.String("bad", "\xff")))
 				return nil
 			},
-			expectGatherErrContains: "duplicate label",
+			expectGatherErrContains: "not valid UTF-8",
 			checkMetricFamilies: func(t testing.TB, mfs []*dto.MetricFamily) {
 				require.NotEmpty(t, mfs)
 				other := 0
@@ -3001,16 +3001,16 @@ func TestEscapingErrorHandling(t *testing.T) {
 			},
 		},
 		{
-			name: "histogram constructor error via duplicate label name",
+			name: "histogram constructor error via invalid label value",
 			record: func(ctx context.Context, meter otelmetric.Meter) error {
 				h, err := meter.Float64Histogram("hist_metric_dup")
 				if err != nil {
 					return err
 				}
-				h.Record(ctx, 1.23, otelmetric.WithAttributes(attribute.String(scopeNameLabel, "x")))
+				h.Record(ctx, 1.23, otelmetric.WithAttributes(attribute.String("bad", "\xff")))
 				return nil
 			},
-			expectGatherErrContains: "duplicate label",
+			expectGatherErrContains: "not valid UTF-8",
 			checkMetricFamilies: func(t testing.TB, mfs []*dto.MetricFamily) {
 				require.NotEmpty(t, mfs)
 				other := 0
@@ -4144,4 +4144,113 @@ func TestExporterSelfInstrumentationBatchInflight(t *testing.T) {
 	}
 	assert.Zero(t, endInflight, "inflight should return to 0 after scrape completes")
 	assert.Equal(t, int64(5), endExported, "exported should record all 5 data points")
+}
+
+func TestAttributeCollidesWithExporterLabels(t *testing.T) {
+	tests := []struct {
+		name     string
+		strategy otlptranslator.TranslationStrategyOption
+		key      string
+		want     map[string]string
+	}{
+		{
+			name:     "scope label, same key",
+			strategy: otlptranslator.UnderscoreEscapingWithSuffixes,
+			key:      "otel_scope_name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "attr;scope-name",
+				"service_name":          "api",
+			},
+		},
+		{
+			name:     "scope label, key sanitized to the same label",
+			strategy: otlptranslator.UnderscoreEscapingWithSuffixes,
+			key:      "otel.scope.name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "attr;scope-name",
+				"service_name":          "api",
+			},
+		},
+		{
+			name:     "resource label, key sanitized to the same label",
+			strategy: otlptranslator.UnderscoreEscapingWithSuffixes,
+			key:      "service.name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "scope-name",
+				"service_name":          "attr;api",
+			},
+		},
+		{
+			name:     "scope label with UTF-8 names",
+			strategy: otlptranslator.NoUTF8EscapingWithSuffixes,
+			key:      "otel_scope_name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "attr;scope-name",
+				"service.name":          "api",
+			},
+		},
+		{
+			name:     "resource label with UTF-8 names",
+			strategy: otlptranslator.NoUTF8EscapingWithSuffixes,
+			key:      "service.name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "scope-name",
+				"service.name":          "attr;api",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := prometheus.NewRegistry()
+			exporter, err := New(
+				WithRegisterer(registry),
+				WithoutTargetInfo(),
+				WithTranslationStrategy(tt.strategy),
+				WithResourceAsConstantLabels(func(attribute.KeyValue) bool { return true }),
+			)
+			require.NoError(t, err)
+
+			provider := metric.NewMeterProvider(
+				metric.WithReader(exporter),
+				metric.WithResource(resource.NewSchemaless(attribute.String("service.name", "api"))),
+			)
+			meter := provider.Meter("scope-name")
+
+			colliding, err := meter.Int64Counter("colliding")
+			require.NoError(t, err)
+			colliding.Add(t.Context(), 1, otelmetric.WithAttributes(attribute.String(tt.key, "attr")))
+			other, err := meter.Int64Counter("other")
+			require.NoError(t, err)
+			other.Add(t.Context(), 1)
+
+			// A data point with colliding label names must neither fail the
+			// scrape nor take the other metrics down with it.
+			got, err := registry.Gather()
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+
+			var labels map[string]string
+			for _, mf := range got {
+				if !strings.HasPrefix(mf.GetName(), "colliding") {
+					continue
+				}
+				require.Len(t, mf.Metric, 1)
+				labels = map[string]string{}
+				for _, l := range mf.Metric[0].Label {
+					labels[l.GetName()] = l.GetValue()
+				}
+			}
+			assert.Equal(t, tt.want, labels)
+		})
+	}
 }
