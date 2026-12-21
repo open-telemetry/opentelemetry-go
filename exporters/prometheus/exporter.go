@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -84,6 +85,31 @@ var _ metric.Reader = &Exporter{}
 type keyVals struct {
 	keys []string
 	vals []string
+
+	// parts holds, for a label that was built from more than one attribute key
+	// or from a key other than its name, the keys and values it was built
+	// from, in the order of the keys. The label's value is those values joined
+	// with ";". A label that is not in parts was built from a key equal to its
+	// name.
+	parts map[string][]labelPart
+}
+
+// labelPart is one contribution to a label's value: the original attribute key
+// and its value.
+type labelPart struct {
+	key, val string
+}
+
+// joinLabelParts concatenates the values of parts, separated by ";", in the
+// lexicographical order of their keys. Values with equal keys keep the order
+// they have in parts.
+func joinLabelParts(parts []labelPart) string {
+	slices.SortStableFunc(parts, func(a, b labelPart) int { return strings.Compare(a.key, b.key) })
+	vals := make([]string, len(parts))
+	for i, p := range parts {
+		vals[i] = p.val
+	}
+	return strings.Join(vals, ";")
 }
 
 // labelNamer wraps otlptranslator.LabelNamer with an optional per-scrape cache
@@ -329,9 +355,7 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 			}
 		}
 
-		kv.keys = append(kv.keys, c.resourceKeyVals.keys...)
-		kv.vals = append(kv.vals, c.resourceKeyVals.vals...)
-		kv = mergeDuplicateLabels(kv)
+		kv = mergeAddedLabels(kv, c.resourceKeyVals)
 
 		for k, m := range scopeMetrics.Metrics {
 			typ := c.metricType(m)
@@ -821,37 +845,61 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 	return appendExtraLabels(keys, values, attrs, kv, labelNamer)
 }
 
-// mergeDuplicateLabels merges the labels of kv, which the exporter adds to every
-// data point of a scope (the scope and resource labels), that have the same
-// name. A copied resource attribute can be named like a scope label, for
-// example otel.scope.name. The values are concatenated, separated by ";", in
-// the order of kv.
-func mergeDuplicateLabels(kv keyVals) keyVals {
+// mergeAddedLabels returns the labels the exporter adds to every data point of
+// a scope: the scope labels, then the resource labels. A copied resource
+// attribute can be named like a scope label, for example otel.scope.name. The
+// values of such a label are concatenated, separated by ";", in the
+// lexicographical order of the original keys, as the specification requires.
+// The original key of a scope label is its name.
+//
+// It appends to the slices of scope, and shares the read-only parts of
+// resource unless a label collides.
+func mergeAddedLabels(scope, res keyVals) keyVals {
+	kv := scope
+	kv.parts = res.parts
+	nScope := len(scope.keys)
+
 	var index map[string]int
-	if len(kv.keys) > maxLinearScanAttrs {
-		index = make(map[string]int, len(kv.keys))
+	if nScope > maxLinearScanAttrs && len(res.keys) > maxLinearScanAttrs {
+		index = make(map[string]int, nScope)
+		for i, k := range scope.keys {
+			index[k] = i
+		}
 	}
-	n := 0
-	for i, k := range kv.keys {
+
+	copied := false
+	for i, k := range res.keys {
 		idx := -1
 		if index != nil {
 			if j, ok := index[k]; ok {
 				idx = j
 			}
 		} else {
-			idx = slices.Index(kv.keys[:n], k)
+			idx = slices.Index(scope.keys[:nScope], k)
 		}
-		if idx >= 0 {
-			kv.vals[idx] += ";" + kv.vals[i]
+		if idx < 0 {
+			kv.keys = append(kv.keys, k)
+			kv.vals = append(kv.vals, res.vals[i])
 			continue
 		}
-		if index != nil {
-			index[k] = n
+
+		parts := []labelPart{{key: k, val: kv.vals[idx]}}
+		if rp, ok := res.parts[k]; ok {
+			parts = append(parts, rp...)
+		} else {
+			parts = append(parts, labelPart{key: k, val: res.vals[i]})
 		}
-		kv.keys[n], kv.vals[n] = k, kv.vals[i]
-		n++
+		if !copied {
+			kv.parts = maps.Clone(res.parts)
+			if kv.parts == nil {
+				kv.parts = make(map[string][]labelPart, 1)
+			}
+			copied = true
+		}
+		slices.SortStableFunc(parts, func(a, b labelPart) int { return strings.Compare(a.key, b.key) })
+		kv.parts[k] = parts
+		kv.vals[idx] = joinLabelParts(parts)
 	}
-	kv.keys, kv.vals = kv.keys[:n], kv.vals[:n]
 	return kv
 }
 
@@ -866,8 +914,9 @@ func mergeDuplicateLabels(kv keyVals) keyVals {
 // handler options, fails the whole scrape. The specification resolves the
 // collision as it does one between attributes: the values are concatenated,
 // separated by ";", in the lexicographical order of the original keys. The
-// original key of an added label is its name, so on equal keys the attribute
-// values come first.
+// original key of a scope label is its name, and that of a resource label is
+// the key of the resource attribute. On equal keys the attribute values come
+// first.
 func appendExtraLabels(
 	keys, values []string,
 	attrs attribute.Set,
@@ -886,6 +935,8 @@ func appendExtraLabels(
 		}
 	}
 
+	type collision struct{ idx, kvIdx int }
+	var collisions []collision
 	for i, k := range kv.keys {
 		idx := -1
 		if index != nil {
@@ -900,21 +951,17 @@ func appendExtraLabels(
 			values = append(values, kv.vals[i])
 			continue
 		}
-		v, err := collidingValue(attrs, k, kv.vals[i], labelNamer)
-		if err != nil {
-			return nil, nil, err
-		}
-		values[idx] = v
+		collisions = append(collisions, collision{idx: idx, kvIdx: i})
 	}
-	return keys, values, nil
-}
+	if len(collisions) == 0 {
+		return keys, values, nil
+	}
 
-// collidingValue joins the values of the attributes of attrs that map to label
-// with the value of the added label of the same name. Values of equal keys keep
-// that order: the attributes first.
-func collidingValue(attrs attribute.Set, label, extra string, labelNamer labelNamer) (string, error) {
-	type pair struct{ key, val string }
-	pairs := make([]pair, 0, 2)
+	// Group the attributes of the colliding labels in one pass.
+	groups := make(map[string][]labelPart, len(collisions))
+	for _, c := range collisions {
+		groups[keys[c.idx]] = nil
+	}
 	itr := attrs.Iter()
 	for itr.Next() {
 		attr := itr.Attribute()
@@ -923,20 +970,24 @@ func collidingValue(attrs attribute.Set, label, extra string, labelNamer labelNa
 		if !labelNamer.UTF8Allowed {
 			var err error
 			if name, err = labelNamer.build(key); err != nil {
-				return "", err
+				return nil, nil, err
 			}
 		}
-		if name == label {
-			pairs = append(pairs, pair{key: key, val: attr.Value.String()})
+		if parts, ok := groups[name]; ok {
+			groups[name] = append(parts, labelPart{key: key, val: attr.Value.String()})
 		}
 	}
-	pairs = append(pairs, pair{key: label, val: extra})
-	slices.SortStableFunc(pairs, func(a, b pair) int { return strings.Compare(a.key, b.key) })
-	vals := make([]string, len(pairs))
-	for i, p := range pairs {
-		vals[i] = p.val
+	for _, c := range collisions {
+		label := keys[c.idx]
+		parts := groups[label]
+		if added, ok := kv.parts[label]; ok {
+			parts = append(parts, added...)
+		} else {
+			parts = append(parts, labelPart{key: label, val: kv.vals[c.kvIdx]})
+		}
+		values[c.idx] = joinLabelParts(parts)
 	}
-	return strings.Join(vals, ";"), nil
+	return keys, values, nil
 }
 
 func appendScopeAttrs(kv keyVals, attrs attribute.Set, labelNamer labelNamer) (keyVals, error) {
@@ -1092,7 +1143,33 @@ func (c *collector) createResourceAttributes(res *resource.Resource) (keyVals, e
 		return keyVals{}, err
 	}
 
-	return keyVals{keys: resourceKeys, vals: resourceValues}, nil
+	kv := keyVals{keys: resourceKeys, vals: resourceValues}
+
+	// Keep the original keys, which decide the order of the values of a label
+	// when an attribute of a data point has the same label name.
+	ln := labelNamer{LabelNamer: c.labelNamer}
+	itr := resourceAttrs.Iter()
+	for itr.Next() {
+		attr := itr.Attribute()
+		key := string(attr.Key)
+		name := key
+		if !ln.UTF8Allowed {
+			if name, err = ln.build(key); err != nil {
+				return keyVals{}, err
+			}
+		}
+		if kv.parts == nil {
+			kv.parts = make(map[string][]labelPart)
+		}
+		kv.parts[name] = append(kv.parts[name], labelPart{key: key, val: attr.Value.String()})
+	}
+	// A label built from a key equal to its name needs no parts.
+	for name, parts := range kv.parts {
+		if len(parts) == 1 && parts[0].key == name {
+			delete(kv.parts, name)
+		}
+	}
+	return kv, nil
 }
 
 func (c *collector) validateMetrics(name, description string, metricType *dto.MetricType) (drop bool, help string) {

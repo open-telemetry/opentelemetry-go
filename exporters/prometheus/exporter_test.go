@@ -4187,6 +4187,17 @@ func TestAttributeCollidesWithExporterLabels(t *testing.T) {
 			},
 		},
 		{
+			name:     "resource label sorts before an attribute with a different spelling",
+			strategy: otlptranslator.UnderscoreEscapingWithSuffixes,
+			key:      "service_name",
+			want: map[string]string{
+				"otel_scope_schema_url": "",
+				"otel_scope_version":    "",
+				"otel_scope_name":       "scope-name",
+				"service_name":          "api;attr",
+			},
+		},
+		{
 			name:     "scope label with UTF-8 names",
 			strategy: otlptranslator.NoUTF8EscapingWithSuffixes,
 			key:      "otel_scope_name",
@@ -4311,14 +4322,15 @@ func TestAppendExtraLabelsLargeSets(t *testing.T) {
 	}
 	attrs = append(attrs, attribute.String("shared", "attr"))
 
-	extra := keyVals{}
+	scope := keyVals{keys: []string{"shared"}, vals: []string{"first"}}
+	res := keyVals{}
 	for i := range maxLinearScanAttrs + 1 {
-		extra.keys = append(extra.keys, fmt.Sprintf("extra_%03d", i))
-		extra.vals = append(extra.vals, "e")
+		res.keys = append(res.keys, fmt.Sprintf("extra_%03d", i))
+		res.vals = append(res.vals, "e")
 	}
-	extra.keys = append(extra.keys, "shared", "shared")
-	extra.vals = append(extra.vals, "first", "second")
-	extra = mergeDuplicateLabels(extra)
+	res.keys = append(res.keys, "shared")
+	res.vals = append(res.vals, "second")
+	extra := mergeAddedLabels(scope, res)
 
 	ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{UTF8Allowed: true}}
 	keys, values, err := getAttrsWithKV(attribute.NewSet(attrs...), extra, ln)
@@ -4334,18 +4346,88 @@ func TestAppendExtraLabelsLargeSets(t *testing.T) {
 	assert.Equal(t, "attr;first;second", seen["shared"])
 }
 
-func TestMergeDuplicateLabels(t *testing.T) {
+func TestMergeAddedLabels(t *testing.T) {
 	for _, n := range []int{3, maxLinearScanAttrs + 2} {
-		kv := keyVals{keys: []string{"a", "b", "a", "c", "b", "a"}, vals: []string{"1", "2", "3", "4", "5", "6"}}
-		for i := range n - len(kv.keys) {
-			kv.keys = append(kv.keys, fmt.Sprintf("k%03d", i))
-			kv.vals = append(kv.vals, "v")
+		scope := keyVals{keys: []string{"otel_scope_name", "other"}, vals: []string{"s", "o"}}
+		res := keyVals{
+			keys: []string{"otel_scope_name", "r"},
+			vals: []string{"r1;r2", "x"},
+			// otel.scope.name sorts before otel_scope_name, otel_scope_name after.
+			parts: map[string][]labelPart{
+				"otel_scope_name": {{key: "otel.scope.name", val: "r1"}, {key: "otel_scope_name", val: "r2"}},
+			},
 		}
-		got := mergeDuplicateLabels(kv)
-		assert.Equal(t, "1;3;6", got.vals[0])
-		assert.Equal(t, "2;5", got.vals[1])
-		assert.Equal(t, "4", got.vals[2])
-		assert.Equal(t, []string{"a", "b", "c"}, got.keys[:3])
+		for i := range n {
+			scope.keys = append(scope.keys, fmt.Sprintf("s%03d", i))
+			scope.vals = append(scope.vals, "v")
+			res.keys = append(res.keys, fmt.Sprintf("r%03d", i))
+			res.vals = append(res.vals, "v")
+		}
+
+		got := mergeAddedLabels(scope, res)
+		assert.Equal(t, "r1;s;r2", got.vals[0], "scope part sorts between the res keys")
+		assert.Equal(t, "o", got.vals[1])
 		assert.Len(t, got.keys, len(got.vals))
+		assert.Len(t, got.keys, len(scope.keys)+len(res.keys)-1)
+		// The res's parts are not modified.
+		assert.Len(t, res.parts["otel_scope_name"], 2)
+	}
+}
+
+func TestResourceKeysInterleaveWithAttributes(t *testing.T) {
+	// The resource attributes a.b and a_b both become the label a_b. The value
+	// of the data point attribute a/b is ordered between theirs, by original
+	// key.
+	registry := prometheus.NewRegistry()
+	exporter, err := New(
+		WithRegisterer(registry),
+		WithoutTargetInfo(),
+		WithoutScopeInfo(),
+		WithTranslationStrategy(otlptranslator.UnderscoreEscapingWithSuffixes),
+		WithResourceAsConstantLabels(func(attribute.KeyValue) bool { return true }),
+	)
+	require.NoError(t, err)
+
+	provider := metric.NewMeterProvider(
+		metric.WithReader(exporter),
+		metric.WithResource(resource.NewSchemaless(
+			attribute.String("a.b", "1"),
+			attribute.String("a_b", "3"),
+		)),
+	)
+	counter, err := provider.Meter("m").Int64Counter("interleave")
+	require.NoError(t, err)
+	counter.Add(t.Context(), 1, otelmetric.WithAttributes(attribute.String("a/b", "2")))
+
+	got, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Len(t, got[0].Metric, 1)
+	labels := map[string]string{}
+	for _, l := range got[0].Metric[0].Label {
+		labels[l.GetName()] = l.GetValue()
+	}
+	assert.Equal(t, map[string]string{"a_b": "1;2;3"}, labels)
+}
+
+func BenchmarkAppendExtraLabelsCollisions(b *testing.B) {
+	const n = 128
+	attrs := make([]attribute.KeyValue, 0, n)
+	var extra keyVals
+	for i := range n {
+		key := fmt.Sprintf("service.attr%03d", i)
+		attrs = append(attrs, attribute.String(key, "attr"))
+		extra.keys = append(extra.keys, fmt.Sprintf("service_attr%03d", i))
+		extra.vals = append(extra.vals, "res")
+	}
+	set := attribute.NewSet(attrs...)
+	ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{}}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		ln.cache = map[string]string{}
+		if _, _, err := getAttrsWithKV(set, extra, ln); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
