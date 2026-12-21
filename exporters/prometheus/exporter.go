@@ -331,6 +331,7 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 
 		kv.keys = append(kv.keys, c.resourceKeyVals.keys...)
 		kv.vals = append(kv.vals, c.resourceKeyVals.vals...)
+		kv = mergeDuplicateLabels(kv)
 
 		for k, m := range scopeMetrics.Metrics {
 			typ := c.metricType(m)
@@ -820,8 +821,43 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 	return appendExtraLabels(keys, values, attrs, kv, labelNamer)
 }
 
+// mergeDuplicateLabels merges the labels of kv, which the exporter adds to every
+// data point of a scope (the scope and resource labels), that have the same
+// name. A copied resource attribute can be named like a scope label, for
+// example otel.scope.name. The values are concatenated, separated by ";", in
+// the order of kv.
+func mergeDuplicateLabels(kv keyVals) keyVals {
+	var index map[string]int
+	if len(kv.keys) > maxLinearScanAttrs {
+		index = make(map[string]int, len(kv.keys))
+	}
+	n := 0
+	for i, k := range kv.keys {
+		idx := -1
+		if index != nil {
+			if j, ok := index[k]; ok {
+				idx = j
+			}
+		} else {
+			idx = slices.Index(kv.keys[:n], k)
+		}
+		if idx >= 0 {
+			kv.vals[idx] += ";" + kv.vals[i]
+			continue
+		}
+		if index != nil {
+			index[k] = n
+		}
+		kv.keys[n], kv.vals[n] = k, kv.vals[i]
+		n++
+	}
+	kv.keys, kv.vals = kv.keys[:n], kv.vals[:n]
+	return kv
+}
+
 // appendExtraLabels appends the labels in kv, which the exporter adds to every
-// data point (the scope and resource labels), to the labels built from attrs.
+// data point (the scope and resource labels, with unique names), to the labels
+// built from attrs.
 //
 // An attribute can map to the same label name as one of them, for example
 // otel_scope_name, or a resource attribute copied by
@@ -830,7 +866,8 @@ func getAttrsWithKV(attrs attribute.Set, kv keyVals, labelNamer labelNamer) ([]s
 // handler options, fails the whole scrape. The specification resolves the
 // collision as it does one between attributes: the values are concatenated,
 // separated by ";", in the lexicographical order of the original keys. The
-// original key of an added label is its name.
+// original key of an added label is its name, so on equal keys the attribute
+// values come first.
 func appendExtraLabels(
 	keys, values []string,
 	attrs attribute.Set,
@@ -838,8 +875,26 @@ func appendExtraLabels(
 	labelNamer labelNamer,
 ) ([]string, []string, error) {
 	nAttrs := len(keys)
+
+	// Look names up with a slice scan unless both sets can be large, where a
+	// map avoids comparing every label with every added label.
+	var index map[string]int
+	if nAttrs > maxLinearScanAttrs && len(kv.keys) > maxLinearScanAttrs {
+		index = make(map[string]int, nAttrs)
+		for i, k := range keys {
+			index[k] = i
+		}
+	}
+
 	for i, k := range kv.keys {
-		idx := slices.Index(keys[:nAttrs], k)
+		idx := -1
+		if index != nil {
+			if j, ok := index[k]; ok {
+				idx = j
+			}
+		} else {
+			idx = slices.Index(keys[:nAttrs], k)
+		}
 		if idx < 0 {
 			keys = append(keys, k)
 			values = append(values, kv.vals[i])
@@ -855,8 +910,8 @@ func appendExtraLabels(
 }
 
 // collidingValue joins the values of the attributes of attrs that map to label
-// with the value of the exporter-added label of the same name. Values of equal
-// keys keep that order: the attributes first.
+// with the value of the added label of the same name. Values of equal keys keep
+// that order: the attributes first.
 func collidingValue(attrs attribute.Set, label, extra string, labelNamer labelNamer) (string, error) {
 	type pair struct{ key, val string }
 	pairs := make([]pair, 0, 2)

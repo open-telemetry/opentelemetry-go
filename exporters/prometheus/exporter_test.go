@@ -4254,3 +4254,98 @@ func TestAttributeCollidesWithExporterLabels(t *testing.T) {
 		})
 	}
 }
+
+func TestExporterLabelsCollideWithEachOther(t *testing.T) {
+	// The scope label otel_scope_name and a resource attribute copied to the
+	// same label name, with and without a data point attribute of that name.
+	tests := []struct {
+		name  string
+		attrs []attribute.KeyValue
+		want  string
+	}{
+		{name: "scope and resource labels", want: "scope-name;res"},
+		{
+			name:  "scope and resource labels and an attribute",
+			attrs: []attribute.KeyValue{attribute.String("otel_scope_name", "attr")},
+			want:  "attr;scope-name;res",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := prometheus.NewRegistry()
+			exporter, err := New(
+				WithRegisterer(registry),
+				WithoutTargetInfo(),
+				WithTranslationStrategy(otlptranslator.UnderscoreEscapingWithSuffixes),
+				WithResourceAsConstantLabels(func(attribute.KeyValue) bool { return true }),
+			)
+			require.NoError(t, err)
+
+			provider := metric.NewMeterProvider(
+				metric.WithReader(exporter),
+				metric.WithResource(resource.NewSchemaless(attribute.String("otel_scope_name", "res"))),
+			)
+			counter, err := provider.Meter("scope-name").Int64Counter("collide")
+			require.NoError(t, err)
+			counter.Add(t.Context(), 1, otelmetric.WithAttributes(tt.attrs...))
+
+			got, err := registry.Gather()
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Len(t, got[0].Metric, 1)
+			labels := map[string]string{}
+			for _, l := range got[0].Metric[0].Label {
+				labels[l.GetName()] = l.GetValue()
+			}
+			assert.Equal(t, tt.want, labels["otel_scope_name"])
+		})
+	}
+}
+
+func TestAppendExtraLabelsLargeSets(t *testing.T) {
+	// More labels than maxLinearScanAttrs take the map lookup path; the result
+	// must match the linear scan.
+	attrs := make([]attribute.KeyValue, 0, maxLinearScanAttrs+2)
+	for i := range maxLinearScanAttrs + 1 {
+		attrs = append(attrs, attribute.String(fmt.Sprintf("attr_%03d", i), "v"))
+	}
+	attrs = append(attrs, attribute.String("shared", "attr"))
+
+	extra := keyVals{}
+	for i := range maxLinearScanAttrs + 1 {
+		extra.keys = append(extra.keys, fmt.Sprintf("extra_%03d", i))
+		extra.vals = append(extra.vals, "e")
+	}
+	extra.keys = append(extra.keys, "shared", "shared")
+	extra.vals = append(extra.vals, "first", "second")
+	extra = mergeDuplicateLabels(extra)
+
+	ln := labelNamer{LabelNamer: otlptranslator.LabelNamer{UTF8Allowed: true}}
+	keys, values, err := getAttrsWithKV(attribute.NewSet(attrs...), extra, ln)
+	require.NoError(t, err)
+
+	require.Len(t, keys, len(attrs)+maxLinearScanAttrs+1)
+	seen := map[string]string{}
+	for i, k := range keys {
+		_, dup := seen[k]
+		require.False(t, dup, "duplicate label %q", k)
+		seen[k] = values[i]
+	}
+	assert.Equal(t, "attr;first;second", seen["shared"])
+}
+
+func TestMergeDuplicateLabels(t *testing.T) {
+	for _, n := range []int{3, maxLinearScanAttrs + 2} {
+		kv := keyVals{keys: []string{"a", "b", "a", "c", "b", "a"}, vals: []string{"1", "2", "3", "4", "5", "6"}}
+		for i := range n - len(kv.keys) {
+			kv.keys = append(kv.keys, fmt.Sprintf("k%03d", i))
+			kv.vals = append(kv.vals, "v")
+		}
+		got := mergeDuplicateLabels(kv)
+		assert.Equal(t, "1;3;6", got.vals[0])
+		assert.Equal(t, "2;5", got.vals[1])
+		assert.Equal(t, "4", got.vals[2])
+		assert.Equal(t, []string{"a", "b", "c"}, got.keys[:3])
+		assert.Len(t, got.keys, len(got.vals))
+	}
+}
