@@ -335,3 +335,45 @@ func TestCumulativeSumExportsExemplarOfferedAcrossCollectionOnce(t *testing.T) {
 	assert.Equal(t, int64(7), got[0].Value)
 	assert.Empty(t, exemplars())
 }
+
+func TestFilteredReservoirDistinguishesFilteredAttributeIdentity(t *testing.T) {
+	ts := time.Unix(1, 0)
+	val := exemplar.NewValue[int64](1)
+
+	for _, tc := range []struct {
+		desc   string
+		first  []attribute.KeyValue
+		second []attribute.KeyValue
+	}{
+		{
+			desc:   "int vs string value",
+			first:  []attribute.KeyValue{attribute.Int64("id", 1)},
+			second: []attribute.KeyValue{attribute.String("id", "1")},
+		},
+		{
+			desc:   "equals sign in key vs value",
+			first:  []attribute.KeyValue{attribute.String("a=b", "c")},
+			second: []attribute.KeyValue{attribute.String("a", "b=c")},
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			inner := &notConcurrentSafeReservoir{}
+			res := NewFilteredExemplarReservoir[int64](exemplar.AlwaysOnFilter, inner)
+
+			inner.Offer(t.Context(), ts, val, tc.first)
+			var dest []exemplar.Exemplar
+			res.Collect(&dest)
+			require.Len(t, dest, 1)
+			assert.Equal(t, tc.first, dest[0].FilteredAttributes)
+
+			inner.Offer(t.Context(), ts, val, tc.second)
+			res.Collect(&dest)
+			require.Len(t, dest, 1)
+			assert.Equal(t, tc.second, dest[0].FilteredAttributes)
+
+			// An unchanged third collection is still suppressed.
+			res.Collect(&dest)
+			assert.Empty(t, dest)
+		})
+	}
+}

@@ -5,7 +5,6 @@ package aggregate
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 
@@ -57,7 +56,7 @@ type exportedKey struct {
 	val      exemplar.Value
 	traceID  [16]byte
 	spanID   [8]byte
-	attrs    string
+	attrs    attribute.Distinct
 }
 
 // NewFilteredExemplarReservoir creates a [FilteredExemplarReservoir] which only offers values
@@ -124,23 +123,12 @@ func snapshotKey(e exemplar.Exemplar) exportedKey {
 	return id
 }
 
-func exportedAttrs(kvs []attribute.KeyValue) string {
+func exportedAttrs(kvs []attribute.KeyValue) attribute.Distinct {
 	if len(kvs) == 0 {
-		return ""
+		return attribute.Distinct{}
 	}
-	emitted := make([]string, len(kvs))
-	n := 0
-	for i, kv := range kvs {
-		emitted[i] = kv.Value.Emit()
-		n += len(kv.Key) + len(emitted[i]) + 2
-	}
-	var b strings.Builder
-	b.Grow(n)
-	for i, kv := range kvs {
-		b.WriteString(string(kv.Key))
-		b.WriteByte('=')
-		b.WriteString(emitted[i])
-		b.WriteByte(0)
-	}
-	return b.String()
+	cloned := make([]attribute.KeyValue, len(kvs))
+	copy(cloned, kvs)
+	set := attribute.NewSet(cloned...)
+	return set.Equivalent()
 }
