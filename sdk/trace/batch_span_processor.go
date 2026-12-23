@@ -89,6 +89,7 @@ var _ SpanProcessor = (*batchSpanProcessor)(nil)
 //
 // If the exporter is nil, the span processor will perform no action.
 func NewBatchSpanProcessor(exporter SpanExporter, options ...BatchSpanProcessorOption) SpanProcessor {
+	batchTimeout := time.Duration(env.BatchSpanProcessorScheduleDelay(DefaultScheduleDelay)) * time.Millisecond
 	maxQueueSize := env.BatchSpanProcessorMaxQueueSize(DefaultMaxQueueSize)
 	maxExportBatchSize := env.BatchSpanProcessorMaxExportBatchSize(DefaultMaxExportBatchSize)
 
@@ -97,13 +98,18 @@ func NewBatchSpanProcessor(exporter SpanExporter, options ...BatchSpanProcessorO
 	}
 
 	o := BatchSpanProcessorOptions{
-		BatchTimeout:       time.Duration(env.BatchSpanProcessorScheduleDelay(DefaultScheduleDelay)) * time.Millisecond,
+		BatchTimeout:       batchTimeout,
 		ExportTimeout:      time.Duration(env.BatchSpanProcessorExportTimeout(DefaultExportTimeout)) * time.Millisecond,
 		MaxQueueSize:       maxQueueSize,
 		MaxExportBatchSize: maxExportBatchSize,
 	}
 	for _, opt := range options {
 		opt(&o)
+	}
+	// A non-positive batch timeout would make the export timer fire
+	// immediately on every reset, spinning the worker goroutine.
+	if o.BatchTimeout <= 0 {
+		o.BatchTimeout = batchTimeout
 	}
 	// Negative sizes would make the queue and batch allocations below panic.
 	if o.MaxQueueSize < 0 {
@@ -278,6 +284,10 @@ func WithMaxExportBatchSize(size int) BatchSpanProcessorOption {
 // WithBatchTimeout returns a BatchSpanProcessorOption that configures the
 // maximum delay allowed for a BatchSpanProcessor before it will export any
 // held span (whether the queue is full or not).
+//
+// If delay is not positive, the value of the OTEL_BSP_SCHEDULE_DELAY
+// environment variable is used, or the default if that is not set or
+// invalid.
 func WithBatchTimeout(delay time.Duration) BatchSpanProcessorOption {
 	return func(o *BatchSpanProcessorOptions) {
 		o.BatchTimeout = delay

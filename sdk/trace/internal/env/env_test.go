@@ -20,9 +20,10 @@ func TestEnvParse(t *testing.T) {
 		positive bool
 	}{
 		{
-			name: "BatchSpanProcessorScheduleDelay",
-			keys: []string{BatchSpanProcessorScheduleDelayKey},
-			f:    BatchSpanProcessorScheduleDelay,
+			name:     "BatchSpanProcessorScheduleDelay",
+			keys:     []string{BatchSpanProcessorScheduleDelayKey},
+			f:        BatchSpanProcessorScheduleDelay,
+			positive: true,
 		},
 
 		{

@@ -321,6 +321,59 @@ func TestNewBatchSpanProcessorNegativeOptionSizes(t *testing.T) {
 	}
 }
 
+func TestNewBatchSpanProcessorNonPositiveBatchTimeout(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		delay   string
+		options []BatchSpanProcessorOption
+		want    time.Duration
+	}{
+		{
+			name:    "negative option uses default",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(-time.Second)},
+			want:    DefaultScheduleDelay * time.Millisecond,
+		},
+		{
+			name:    "zero option uses default",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(0)},
+			want:    DefaultScheduleDelay * time.Millisecond,
+		},
+		{
+			name:    "negative option uses environment",
+			delay:   "250",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(-time.Second)},
+			want:    250 * time.Millisecond,
+		},
+		{
+			name:  "negative environment uses default",
+			delay: "-250",
+			want:  DefaultScheduleDelay * time.Millisecond,
+		},
+		{
+			name:  "zero environment uses default",
+			delay: "0",
+			want:  DefaultScheduleDelay * time.Millisecond,
+		},
+		{
+			name:    "positive option wins",
+			delay:   "250",
+			options: []BatchSpanProcessorOption{WithBatchTimeout(time.Second)},
+			want:    time.Second,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(env.BatchSpanProcessorScheduleDelayKey, test.delay)
+			processor := NewBatchSpanProcessor(&testBatchExporter{}, test.options...)
+			t.Cleanup(func() {
+				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+				assert.NoError(t, processor.Shutdown(context.Background()))
+			})
+			bsp := processor.(*batchSpanProcessor)
+			assert.Equal(t, test.want, bsp.o.BatchTimeout)
+		})
+	}
+}
+
 // gatedExporter blocks each export until release is closed.
 type gatedExporter struct {
 	started chan struct{}
