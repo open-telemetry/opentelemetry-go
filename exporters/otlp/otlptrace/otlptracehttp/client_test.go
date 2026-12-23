@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/proto"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -309,9 +310,34 @@ func TestTimeout(t *testing.T) {
 }
 
 func TestTimeoutBoundsRetry(t *testing.T) {
+	// The handler accepts the priming exports below and rejects the bounded
+	// export. A timed-out priming request can still reach the handler later,
+	// so calls counts only requests that carry the bounded export's span.
+	const boundedSpanName = "bounded"
 	var mu sync.Mutex
 	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		req := &coltracepb.ExportTraceServiceRequest{}
+		if err := proto.Unmarshal(body, req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var bounded bool
+		for _, rs := range req.GetResourceSpans() {
+			for _, ss := range rs.GetScopeSpans() {
+				for _, s := range ss.GetSpans() {
+					bounded = bounded || s.GetName() == boundedSpanName
+				}
+			}
+		}
+		if !bounded {
+			return
+		}
 		mu.Lock()
 		calls++
 		mu.Unlock()
@@ -335,8 +361,19 @@ func TestTimeoutBoundsRetry(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = exporter.Shutdown(t.Context()) })
 
+	// The first request can take longer than the timeout on a slow machine
+	// (connecting, cold code paths). Export until one export succeeds so
+	// that the export below spends its timeout on retries.
+	const primingAttempts = 100
+	for i := 0; ; i++ {
+		require.Less(t, i, primingAttempts, "priming export never succeeded")
+		if exporter.ExportSpans(ctx, otlptracetest.SingleReadOnlySpan()) == nil {
+			break
+		}
+	}
+
 	start := time.Now()
-	err = exporter.ExportSpans(ctx, otlptracetest.SingleReadOnlySpan())
+	err = exporter.ExportSpans(ctx, tracetest.SpanStubs{{Name: boundedSpanName}}.Snapshots())
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, context.DeadlineExceeded) {
