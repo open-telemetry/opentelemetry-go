@@ -58,6 +58,20 @@ func TestAggregationErr(t *testing.T) {
 				assert.ErrorIs(t, AggregationExplicitBucketHistogram{Boundaries: tc.boundaries}.err(), errAgg)
 			})
 		}
+
+		for _, tc := range []struct {
+			name       string
+			boundaries []float64
+		}{
+			{name: "OnlyPosInf", boundaries: []float64{math.Inf(1)}},
+			{name: "PosInfLast", boundaries: []float64{1, math.Inf(1)}},
+			{name: "OnlyNegInf", boundaries: []float64{math.Inf(-1)}},
+			{name: "NegInfFirst", boundaries: []float64{math.Inf(-1), 1}},
+		} {
+			t.Run("InfBoundary/"+tc.name, func(t *testing.T) {
+				assert.ErrorIs(t, AggregationExplicitBucketHistogram{Boundaries: tc.boundaries}.err(), errAgg)
+			})
+		}
 	})
 
 	t.Run("ExponentialHistogramOperation", func(t *testing.T) {

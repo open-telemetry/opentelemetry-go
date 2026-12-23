@@ -96,6 +96,9 @@ type AggregationExplicitBucketHistogram struct {
 	// (-∞, 0], (0, 5.0], (5.0, 10.0], (10.0, 25.0], (25.0, 50.0],
 	// (50.0, 75.0], (75.0, 100.0], (100.0, 250.0], (250.0, 500.0],
 	// (500.0, 1000.0], (1000.0, +∞)
+	//
+	// Boundaries must be finite and strictly increasing; non-finite or
+	// non-monotonic boundaries are invalid and will be ignored.
 	Boundaries []float64
 	// NoMinMax indicates whether to not record the min and max of the
 	// distribution. By default, these extrema are recorded.
@@ -115,8 +118,13 @@ var errHist = fmt.Errorf("%w: explicit bucket histogram", errAgg)
 // err returns an error for any misconfiguration.
 func (h AggregationExplicitBucketHistogram) err() error {
 	for i, b := range h.Boundaries {
-		// NaN compares false to everything, so it must be rejected explicitly.
-		if math.IsNaN(b) || (i > 0 && h.Boundaries[i-1] >= b) {
+		// The first and last buckets already extend to -Inf and +Inf, so
+		// boundaries must be finite. NaN also compares false to everything,
+		// so it must be rejected explicitly.
+		if math.IsNaN(b) || math.IsInf(b, 0) {
+			return fmt.Errorf("%w: non-finite boundaries: %v", errHist, h.Boundaries)
+		}
+		if i > 0 && h.Boundaries[i-1] >= b {
 			return fmt.Errorf("%w: non-monotonic boundaries: %v", errHist, h.Boundaries)
 		}
 	}
