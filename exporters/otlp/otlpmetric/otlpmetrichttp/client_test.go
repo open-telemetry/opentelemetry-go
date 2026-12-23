@@ -547,10 +547,10 @@ func TestConfig(t *testing.T) {
 			assert.ErrorContains(t, err, "exporter export timeout")
 		}
 		assert.Less(t, elapsed, 5*time.Second, "export retried until MaxElapsedTime")
-		assert.Positive(t, boundedRequests(), "collector received no requests")
 
+		// Let requests still in flight when Export returned be stored.
 		time.Sleep(50 * time.Millisecond)
-		_ = boundedRequests() // Discard requests still in flight when Export returned.
+		assert.Positive(t, boundedRequests(), "collector received no requests")
 		time.Sleep(50 * time.Millisecond)
 		assert.Zero(t, boundedRequests(), "requests continued after the export timeout")
 	})
