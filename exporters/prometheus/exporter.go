@@ -166,6 +166,7 @@ func New(opts ...Option) (*Exporter, error) {
 		}
 	}
 
+	inst, instErr := observ.NewInstrumentation(counter.NextExporterID())
 	collector := &collector{
 		reader:                   reader,
 		disableTargetInfo:        cfg.disableTargetInfo,
@@ -176,6 +177,7 @@ func New(opts ...Option) (*Exporter, error) {
 		metricNamer:              otlptranslator.NewMetricNamer(escapedNamespace, cfg.translationStrategy),
 		unitNamer:                otlptranslator.UnitNamer{UTF8Allowed: !cfg.translationStrategy.ShouldEscape()},
 		labelNamer:               labelNamer,
+		inst:                     inst,
 	}
 
 	if err := cfg.registerer.Register(collector); err != nil {
@@ -186,10 +188,7 @@ func New(opts ...Option) (*Exporter, error) {
 		Reader: reader,
 	}
 
-	var err error
-	collector.inst, err = observ.NewInstrumentation(counter.NextExporterID())
-
-	return e, err
+	return e, instErr
 }
 
 // Describe implements prometheus.Collector.
