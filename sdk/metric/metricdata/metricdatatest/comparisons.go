@@ -415,6 +415,9 @@ func equalExponentialHistogramDataPoints[N int64 | float64](
 		if a.ZeroCount != b.ZeroCount {
 			reasons = append(reasons, notEqualStr("ZeroCount", a.ZeroCount, b.ZeroCount))
 		}
+		if a.ZeroThreshold != b.ZeroThreshold {
+			reasons = append(reasons, notEqualStr("ZeroThreshold", a.ZeroThreshold, b.ZeroThreshold))
+		}
 
 		r := equalExponentialBuckets(a.PositiveBucket, b.PositiveBucket, cfg)
 		if len(r) > 0 {
