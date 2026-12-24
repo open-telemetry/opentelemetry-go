@@ -3710,6 +3710,31 @@ func (r *instrumentationRegisterer) Register(c prometheus.Collector) error {
 	return r.Registerer.Register(c)
 }
 
+type gatherOnRegister struct {
+	*prometheus.Registry
+	done chan struct{}
+}
+
+func (r *gatherOnRegister) Register(c prometheus.Collector) error {
+	err := r.Registry.Register(c)
+	go func() {
+		_, _ = r.Registry.Gather()
+		close(r.done)
+	}()
+	return err
+}
+
+func TestGatherDuringNewConcurrentSafe(t *testing.T) {
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	orig := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+	otel.SetMeterProvider(metric.NewMeterProvider())
+	reg := &gatherOnRegister{Registry: prometheus.NewRegistry(), done: make(chan struct{})}
+	_, err := New(WithRegisterer(reg))
+	require.NoError(t, err)
+	<-reg.done
+}
+
 func TestExporterSelfInstrumentationInitErrors(t *testing.T) {
 	// Test when NewInstrumentation returns an error
 	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
