@@ -16,6 +16,21 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 )
 
+func TestExponentialHistogramZeroThreshold(t *testing.T) {
+	a := metricdata.ExponentialHistogramDataPoint[int64]{ZeroThreshold: 0.125}
+	b := a
+	b.ZeroThreshold = 0.25
+	assert.NotEmpty(t, equalExponentialHistogramDataPoints(a, b, config{}))
+	assert.Empty(t, equalExponentialHistogramDataPoints(a, b, config{ignoreValue: true}))
+	assert.Empty(t, equalExponentialHistogramDataPoints(a, a, config{}))
+
+	x := metricdata.ExponentialHistogramDataPoint[float64]{ZeroThreshold: 0.125}
+	y := x
+	y.ZeroThreshold = 0.25
+	assert.NotEmpty(t, equalExponentialHistogramDataPoints(x, y, config{}))
+	assert.Empty(t, equalExponentialHistogramDataPoints(x, y, config{ignoreValue: true}))
+}
+
 var (
 	attrA = attribute.NewSet(attribute.Bool("A", true))
 	attrB = attribute.NewSet(attribute.Bool("B", true))
