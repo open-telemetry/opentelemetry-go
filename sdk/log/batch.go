@@ -158,7 +158,7 @@ func (b *BatchProcessor) process(interval time.Duration) {
 				req.respond(err)
 				return
 			case req := <-b.flush:
-				err := b.flushExporter(req.ctx)
+				err := b.flushExporter(req.ctx, buf)
 				req.respond(err)
 				continue
 			default:
@@ -173,7 +173,7 @@ func (b *BatchProcessor) process(interval time.Duration) {
 				req.respond(err)
 				return
 			case req := <-b.flush:
-				err := b.flushExporter(req.ctx)
+				err := b.flushExporter(req.ctx, buf)
 				req.respond(err)
 			case <-timer.C:
 				resetTimer(timer, interval)
@@ -214,18 +214,29 @@ func (b *BatchProcessor) exportBatch(buf []Record) {
 	}
 }
 
-func (b *BatchProcessor) flushExporter(ctx context.Context) error {
+// flushExporter exports the records queued when it is called and flushes the
+// exporter. Records are dequeued one batch at a time so that the ones not yet
+// passed to the exporter stay queued if ctx is done before all are exported.
+func (b *BatchProcessor) flushExporter(ctx context.Context, buf []Record) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	b.logDroppedRecords()
-	records := b.q.Flush()
-	err := b.exporter.Export(ctx, records)
-	clear(records)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return errors.Join(err, ctxErr)
+
+	var errs []error
+	// Only the worker dequeues, so at least pending records stay in the queue.
+	for pending := b.q.Len(); pending > 0; {
+		n, _ := b.q.Dequeue(buf[:min(pending, len(buf))])
+		pending -= n
+
+		errs = append(errs, b.exporter.Export(ctx, buf[:n]))
+		clear(buf[:n])
+		if err := ctx.Err(); err != nil {
+			// OnEmit has already triggered an export if a full batch is left.
+			return errors.Join(append(errs, err)...)
+		}
 	}
-	return errors.Join(err, b.exporter.ForceFlush(ctx))
+	return errors.Join(append(errs, b.exporter.ForceFlush(ctx))...)
 }
 
 func (b *BatchProcessor) shutdownExporter(ctx context.Context) error {

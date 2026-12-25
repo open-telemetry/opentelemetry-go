@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/stdr"
@@ -712,6 +713,64 @@ func TestBatchProcessorCanceledFlushRetainsQueue(t *testing.T) {
 	require.Len(t, records, 1, "exported batches")
 	require.Len(t, records[0], 1, "exported records")
 	assert.Equal(t, *r, records[0][0])
+}
+
+func TestBatchProcessorInterruptedFlushRetainsQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		flushCtx, interrupt := context.WithCancel(t.Context())
+		defer interrupt()
+
+		var got []int64
+		var batches []int
+		started, release := make(chan struct{}), make(chan struct{})
+		e := &testExporter{}
+		e.ExportFunc = func(_ context.Context, records []Record) error {
+			switch len(batches) {
+			case 0:
+				// Keep the worker busy so that records queue up for the flush.
+				close(started)
+				<-release
+			case 1:
+				// Interrupt the flush while it exports its first batch.
+				interrupt()
+			}
+			batches = append(batches, len(records))
+			for _, r := range records {
+				got = append(got, r.Body().AsInt64())
+			}
+			return nil
+		}
+		b := NewBatchProcessor(
+			e,
+			WithMaxQueueSize(10),
+			WithExportMaxBatchSize(2),
+			WithExportInterval(time.Hour),
+		)
+		emit := func(from, to int64) {
+			for i := from; i < to; i++ {
+				r := new(Record)
+				r.SetBody(attribute.Int64Value(i))
+				require.NoError(t, b.OnEmit(t.Context(), r))
+			}
+		}
+
+		emit(0, 2)
+		<-started
+		emit(2, 9)
+		flushed := make(chan error, 1)
+		go func() { flushed <- b.ForceFlush(flushCtx) }()
+		synctest.Wait()
+		close(release)
+		require.ErrorIs(t, <-flushed, context.Canceled)
+		assert.Zero(t, e.ForceFlushN(), "ForceFlush calls")
+
+		// Full batches left by the flush do not wait for the export interval.
+		synctest.Wait()
+		assert.Equal(t, []int{2, 2, 2, 2}, batches)
+
+		require.NoError(t, b.Shutdown(t.Context()))
+		assert.Equal(t, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8}, got, "exported records")
+	})
 }
 
 func TestBatchProcessorShutdownIncludesForceFlush(t *testing.T) {
