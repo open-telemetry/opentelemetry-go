@@ -292,7 +292,8 @@ func (c streamConfig[N]) resolveDefault(agg Aggregation) Aggregation {
 // histogram and boundaries is not nil. Otherwise, agg is returned unchanged.
 func withBoundaries(agg Aggregation, boundaries []float64) Aggregation {
 	if histAgg, ok := agg.(AggregationExplicitBucketHistogram); ok && boundaries != nil {
-		histAgg.Boundaries = boundaries
+		// The caller of WithExplicitBucketBoundaries may reuse its slice.
+		histAgg.Boundaries = slices.Clone(boundaries)
 		return histAgg
 	}
 	return agg

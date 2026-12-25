@@ -2508,6 +2508,28 @@ func TestComposableDefaultAggregationViewHonorsAdvice(t *testing.T) {
 	assertHistogramBucketPrecedence[float64](t, rm.ScopeMetrics[0].Metrics[0].Data, []float64{0, 2, 4}, false, 1, 3)
 }
 
+func TestAdvisoryBoundariesAreCopied(t *testing.T) {
+	for _, agg := range []Aggregation{nil, AggregationDefault{}} {
+		t.Run(fmt.Sprintf("%T", agg), func(t *testing.T) {
+			var got Aggregation
+			view := NewView(Instrument{Name: "histogram"}, Stream{
+				Aggregation: agg,
+				ExemplarReservoirProviderSelector: func(a Aggregation) exemplar.ReservoirProvider {
+					got = a
+					return DefaultExemplarReservoirProviderSelector(a)
+				},
+			})
+			meter := NewMeterProvider(WithReader(NewManualReader()), WithView(view)).Meter(t.Name())
+			boundaries := []float64{1, 2, 3}
+			_, err := meter.Float64Histogram("histogram", metric.WithExplicitBucketBoundaries(boundaries...))
+			require.NoError(t, err)
+
+			boundaries[0] = -1
+			assert.Equal(t, AggregationExplicitBucketHistogram{Boundaries: []float64{1, 2, 3}}, got)
+		})
+	}
+}
+
 func assertHistogramBucketPrecedence[N int64 | float64](
 	t *testing.T, data metricdata.Aggregation, boundaries []float64, expectedExponential bool,
 	wantCount uint64, wantSum N,
