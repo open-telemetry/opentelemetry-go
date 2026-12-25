@@ -106,6 +106,7 @@ func NewView(criteria Instrument, mask Stream) View {
 				Aggregation:                       agg,
 				AttributeFilter:                   mask.AttributeFilter,
 				ExemplarReservoirProviderSelector: mask.ExemplarReservoirProviderSelector,
+				CardinalityLimit:                  mask.CardinalityLimit,
 				enabled:                           mask.enabled,
 			}, true
 		}

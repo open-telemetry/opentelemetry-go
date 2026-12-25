@@ -262,6 +262,84 @@ func TestMeterProviderCardinalityLimit(t *testing.T) {
 	}
 }
 
+func TestMeterProviderViewCardinalityLimit(t *testing.T) {
+	const uniqueAttributesCount = 10
+
+	tests := []struct {
+		name           string
+		viewLimit      int
+		readerLimit    int
+		readerFallback bool
+		globalLimit    int
+		wantPoints     int
+	}{
+		{
+			name:           "view limit overrides reader selector",
+			viewLimit:      3,
+			readerLimit:    5,
+			readerFallback: false,
+			globalLimit:    7,
+			wantPoints:     3,
+		},
+		{
+			name:           "unspecified view limit uses reader selector",
+			viewLimit:      0,
+			readerLimit:    5,
+			readerFallback: false,
+			globalLimit:    7,
+			wantPoints:     5,
+		},
+		{
+			name:           "unspecified view limit uses global when reader falls back",
+			viewLimit:      0,
+			readerLimit:    5,
+			readerFallback: true,
+			globalLimit:    7,
+			wantPoints:     7,
+		},
+		{
+			name:           "negative view limit disables limit",
+			viewLimit:      -1,
+			readerLimit:    5,
+			readerFallback: false,
+			globalLimit:    7,
+			wantPoints:     uniqueAttributesCount,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := NewManualReader(WithCardinalityLimitSelector(
+				func(InstrumentKind) (int, bool) { return tt.readerLimit, tt.readerFallback },
+			))
+			mp := NewMeterProvider(
+				WithReader(reader),
+				WithCardinalityLimit(tt.globalLimit),
+				WithView(NewView(
+					Instrument{Name: "metric"},
+					Stream{CardinalityLimit: tt.viewLimit},
+				)),
+			)
+
+			counter, err := mp.Meter("test-meter").Int64Counter("metric")
+			require.NoError(t, err, "failed to create counter")
+
+			for i := range uniqueAttributesCount {
+				counter.Add(t.Context(), 1, api.WithAttributes(attribute.Int("key", i)))
+			}
+
+			var rm metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(t.Context(), &rm), "failed to collect metrics")
+			require.Len(t, rm.ScopeMetrics, 1, "expected 1 ScopeMetrics")
+			require.Len(t, rm.ScopeMetrics[0].Metrics, 1, "expected 1 Metric")
+
+			sumData, ok := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Sum[int64])
+			require.True(t, ok, "expected metricdata.Sum[int64]")
+			assert.Len(t, sumData.DataPoints, tt.wantPoints, "unexpected number of data points")
+		})
+	}
+}
+
 func TestMeterProviderPerInstrumentCardinalityLimits(t *testing.T) {
 	const uniqueAttributesCount = 10
 
