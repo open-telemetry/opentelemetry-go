@@ -272,8 +272,31 @@ type streamConfig[N int64 | float64] struct {
 	allowedKeys       []attribute.Key
 	optIn             bool
 	readerAggregation Aggregation
-	newAggregation    streamAggregationFactory[N]
-	yield             func(aggVal[N])
+	// boundaries are the advisory explicit bucket boundaries of the
+	// instrument. It is nil if none were provided.
+	boundaries     []float64
+	newAggregation streamAggregationFactory[N]
+	yield          func(aggVal[N])
+}
+
+// resolveDefault returns the aggregation a view selects with agg. If that is
+// the default aggregation, the advisory boundaries of the instrument apply.
+func (c streamConfig[N]) resolveDefault(agg Aggregation) Aggregation {
+	if _, ok := agg.(AggregationDefault); ok {
+		return withBoundaries(DefaultAggregationSelector(c.inst.Kind), c.boundaries)
+	}
+	return agg
+}
+
+// withBoundaries returns agg using boundaries if agg is an explicit bucket
+// histogram and boundaries is not nil. Otherwise, agg is returned unchanged.
+func withBoundaries(agg Aggregation, boundaries []float64) Aggregation {
+	if histAgg, ok := agg.(AggregationExplicitBucketHistogram); ok && boundaries != nil {
+		// The caller of WithExplicitBucketBoundaries may reuse its slice.
+		histAgg.Boundaries = slices.Clone(boundaries)
+		return histAgg
+	}
+	return agg
 }
 
 func (i *inserter[N]) forEachStream(cfg streamConfig[N]) error {
@@ -325,6 +348,7 @@ func (i *inserter[N]) independentInstrument(cfg streamConfig[N]) error {
 			continue
 		}
 		matched = true
+		stream.Aggregation = cfg.resolveDefault(stream.Aggregation)
 		agg := i.cachedAggregator(
 			cfg.inst.Scope,
 			cfg.inst.Kind,
@@ -476,7 +500,7 @@ func (i *inserter[N]) composableInstrument(cfg streamConfig[N], matches []Stream
 			}
 		}
 
-		resolved.Aggregation = resolveAggregation(inst, groupStreams)
+		resolved.Aggregation = cfg.resolveDefault(resolveAggregation(inst, groupStreams))
 		resolved.AttributeFilter = composeAttributeFilters(groupStreams)
 
 		agg := i.cachedAggregator(
@@ -954,16 +978,18 @@ func (r resolver[N]) HistogramAggregators(
 
 	var err error
 	for _, i := range r.inserters {
-		agg := i.readerDefaultAggregation(id.Kind)
-		if histAgg, ok := agg.(AggregationExplicitBucketHistogram); ok && boundaries != nil {
-			histAgg.Boundaries = boundaries
-			agg = histAgg
-		}
-		in, e := i.Instrument(id, allowedKeys, optIn, agg)
+		e := i.forEachStream(streamConfig[N]{
+			inst:              id,
+			allowedKeys:       allowedKeys,
+			optIn:             optIn,
+			readerAggregation: withBoundaries(i.readerDefaultAggregation(id.Kind), boundaries),
+			boundaries:        boundaries,
+			newAggregation:    i.newStreamAggregation,
+			yield:             func(agg aggVal[N]) { measures = append(measures, agg.Measure) },
+		})
 		if e != nil {
 			err = errors.Join(err, e)
 		}
-		measures = append(measures, in...)
 	}
 	return measures, err
 }
