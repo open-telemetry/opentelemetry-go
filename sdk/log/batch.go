@@ -224,11 +224,9 @@ func (b *BatchProcessor) flushExporter(ctx context.Context, buf []Record) error 
 	b.logDroppedRecords()
 
 	var errs []error
+	// Only the worker dequeues, so at least pending records stay in the queue.
 	for pending := b.q.Len(); pending > 0; {
 		n, _ := b.q.Dequeue(buf[:min(pending, len(buf))])
-		if n == 0 {
-			break
-		}
 		pending -= n
 
 		errs = append(errs, b.exporter.Export(ctx, buf[:n]))
