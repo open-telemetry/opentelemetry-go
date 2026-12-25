@@ -159,6 +159,13 @@ type Stream struct {
 	// If unspecified, [DefaultExemplarReservoirProviderSelector] is used.
 	ExemplarReservoirProviderSelector ExemplarReservoirProviderSelector
 
+	// CardinalityLimit is the maximum number of distinct attribute
+	// combinations retained by the stream's aggregators.
+	//
+	// A value of zero means the limit is unspecified and the existing
+	// defaults apply. A negative value disables the limit.
+	CardinalityLimit int
+
 	// enabled controls whether the stream is enabled when configured via
 	// experimental views in go.opentelemetry.io/otel/sdk/metric/x.
 	enabled *bool

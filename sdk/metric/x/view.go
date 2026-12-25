@@ -42,6 +42,12 @@ type Stream struct {
 	//
 	// If unspecified, [sdkmetric.DefaultExemplarReservoirProviderSelector] is used.
 	ExemplarReservoirProviderSelector sdkmetric.ExemplarReservoirProviderSelector
+	// CardinalityLimit is the maximum number of distinct attribute
+	// combinations retained by the stream's aggregators.
+	//
+	// A value of zero means the limit is unspecified and the existing
+	// defaults apply. A negative value disables the limit.
+	CardinalityLimit int
 	// Enabled controls whether the stream is enabled.
 	//
 	// If nil, the instrument's default enabled state is preserved (enabled for
@@ -77,6 +83,7 @@ func NewView(criteria sdkmetric.Instrument, mask Stream) View {
 		Aggregation:                       mask.Aggregation,
 		AttributeFilter:                   mask.AttributeFilter,
 		ExemplarReservoirProviderSelector: mask.ExemplarReservoirProviderSelector,
+		CardinalityLimit:                  mask.CardinalityLimit,
 	})
 	return func(inst sdkmetric.Instrument) (Stream, bool) {
 		s, match := baseView(inst)
@@ -95,6 +102,7 @@ func NewView(criteria sdkmetric.Instrument, mask Stream) View {
 			Aggregation:                       s.Aggregation,
 			AttributeFilter:                   s.AttributeFilter,
 			ExemplarReservoirProviderSelector: s.ExemplarReservoirProviderSelector,
+			CardinalityLimit:                  s.CardinalityLimit,
 			Enabled:                           e,
 		}, true
 	}
@@ -131,6 +139,7 @@ func (o viewOption) ExperimentalViews() []func(sdkmetric.Instrument) (sdkmetric.
 				Aggregation:                       s.Aggregation,
 				AttributeFilter:                   s.AttributeFilter,
 				ExemplarReservoirProviderSelector: s.ExemplarReservoirProviderSelector,
+				CardinalityLimit:                  s.CardinalityLimit,
 			}, enabled, true
 		})
 	}

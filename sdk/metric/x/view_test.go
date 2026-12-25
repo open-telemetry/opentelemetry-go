@@ -39,10 +39,11 @@ func TestNewView(t *testing.T) {
 		v := x.NewView(
 			sdkmetric.Instrument{Name: "req*"},
 			x.Stream{
-				Description: "overridden",
-				Unit:        "1",
-				Aggregation: sdkmetric.AggregationSum{},
-				Enabled:     &enabled,
+				Description:      "overridden",
+				Unit:             "1",
+				Aggregation:      sdkmetric.AggregationSum{},
+				CardinalityLimit: 5,
+				Enabled:          &enabled,
 			},
 		)
 		// Mutating the caller's bool after NewView must not affect the view.
@@ -56,6 +57,7 @@ func TestNewView(t *testing.T) {
 		assert.Equal(t, "overridden", got.Description)
 		assert.Equal(t, "1", got.Unit)
 		assert.Equal(t, sdkmetric.AggregationSum{}, got.Aggregation)
+		assert.Equal(t, 5, got.CardinalityLimit)
 
 		// Mutating the returned Stream.Enabled must not affect subsequent calls.
 		*got.Enabled = false
@@ -793,4 +795,63 @@ func TestOptInWithFinishAndMeterConfigurator(t *testing.T) {
 		})
 		assert.False(t, enabledOptIn.Enabled(t.Context()))
 	})
+}
+
+func TestViewCardinalityLimitComposableLastWins(t *testing.T) {
+	const uniqueAttributesCount = 10
+
+	tests := []struct {
+		name       string
+		limits     []int
+		wantPoints int
+	}{
+		{
+			name:       "last positive limit wins",
+			limits:     []int{5, 3},
+			wantPoints: 3,
+		},
+		{
+			name:       "unspecified limit is ignored",
+			limits:     []int{3, 0},
+			wantPoints: 3,
+		},
+		{
+			name:       "negative limit disables limit",
+			limits:     []int{3, -1},
+			wantPoints: uniqueAttributesCount,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			opts := []sdkmetric.Option{
+				sdkmetric.WithReader(reader),
+				x.WithViewMatchingMode(x.ViewMatchingModeComposable),
+			}
+			for _, limit := range tt.limits {
+				opts = append(opts, x.WithView(x.NewView(
+					sdkmetric.Instrument{Name: "metric"},
+					x.Stream{CardinalityLimit: limit},
+				)))
+			}
+			mp := sdkmetric.NewMeterProvider(opts...)
+
+			counter, err := mp.Meter("test-meter").Int64Counter("metric")
+			require.NoError(t, err, "failed to create counter")
+
+			for i := range uniqueAttributesCount {
+				counter.Add(t.Context(), 1, metric.WithAttributes(attribute.Int("key", i)))
+			}
+
+			var rm metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(t.Context(), &rm), "failed to collect metrics")
+			require.Len(t, rm.ScopeMetrics, 1, "expected 1 ScopeMetrics")
+			require.Len(t, rm.ScopeMetrics[0].Metrics, 1, "expected 1 Metric")
+
+			sumData, ok := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Sum[int64])
+			require.True(t, ok, "expected metricdata.Sum[int64]")
+			assert.Len(t, sumData.DataPoints, tt.wantPoints, "unexpected number of data points")
+		})
+	}
 }
