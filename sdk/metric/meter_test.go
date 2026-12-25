@@ -2306,6 +2306,7 @@ func TestHistogramBucketPrecedenceOrdering(t *testing.T) {
 		return AggregationExplicitBucketHistogram{Boundaries: readerBuckets}
 	})
 	exponential := AggregationBase2ExponentialHistogram{MaxSize: 160, MaxScale: 20}
+	defaultView := NewView(Instrument{Name: "*"}, Stream{Aggregation: AggregationDefault{}})
 	for _, tt := range []struct {
 		desc                     string
 		readerOpts               []ManualReaderOption
@@ -2394,6 +2395,34 @@ func TestHistogramBucketPrecedenceOrdering(t *testing.T) {
 			views:        []View{NewView(Instrument{Name: "*"}, Stream{Description: "view without aggregation"})},
 		},
 		{
+			desc:                     "default aggregation view uses default without advice",
+			readerOpts:               []ManualReaderOption{customReader},
+			views:                    []View{defaultView},
+			expectedBucketBoundaries: defaultBuckets,
+		},
+		{
+			desc:                     "default aggregation view honors advice",
+			readerOpts:               []ManualReaderOption{customReader},
+			histogramOpt:             metric.WithExplicitBucketBoundaries(adviceBuckets...),
+			views:                    []View{defaultView},
+			expectedBucketBoundaries: adviceBuckets,
+		},
+		{
+			desc:         "default aggregation view honors empty advice",
+			readerOpts:   []ManualReaderOption{customReader},
+			histogramOpt: metric.WithExplicitBucketBoundaries(),
+			views:        []View{defaultView},
+		},
+		{
+			desc: "default aggregation view honors advice with exponential reader",
+			readerOpts: []ManualReaderOption{WithAggregationSelector(func(InstrumentKind) Aggregation {
+				return exponential
+			})},
+			histogramOpt:             metric.WithExplicitBucketBoundaries(adviceBuckets...),
+			views:                    []View{defaultView},
+			expectedBucketBoundaries: adviceBuckets,
+		},
+		{
 			desc:         "exponential view overrides empty advice",
 			histogramOpt: metric.WithExplicitBucketBoundaries(),
 			views: []View{NewView(Instrument{Name: "*"}, Stream{
@@ -2456,6 +2485,27 @@ func TestHistogramBucketPrecedenceOrdering(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestComposableDefaultAggregationViewHonorsAdvice(t *testing.T) {
+	reader := NewManualReader()
+	meter := NewMeterProvider(
+		testViewMatchingModeOption{mode: int(viewMatchingModeComposable)},
+		WithView(
+			NewView(Instrument{Name: "*"}, Stream{Aggregation: AggregationBase2ExponentialHistogram{MaxSize: 160}}),
+			NewView(Instrument{Name: "histogram"}, Stream{Aggregation: AggregationDefault{}}),
+		),
+		WithReader(reader),
+	).Meter("TestComposableDefaultAggregationViewHonorsAdvice")
+	histogram, err := meter.Float64Histogram("histogram", metric.WithExplicitBucketBoundaries(0, 2, 4))
+	require.NoError(t, err)
+	histogram.Record(t.Context(), 3)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+	require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
+	assertHistogramBucketPrecedence[float64](t, rm.ScopeMetrics[0].Metrics[0].Data, []float64{0, 2, 4}, false, 1, 3)
 }
 
 func assertHistogramBucketPrecedence[N int64 | float64](
