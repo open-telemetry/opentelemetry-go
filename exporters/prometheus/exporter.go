@@ -94,12 +94,13 @@ type keyVals struct {
 	repairedKeys bool
 
 	// repaired reports whether replacing invalid UTF-8 produced one of the
-	// labels that can differ between the data points of a metric, and hasRepl
-	// whether one of those labels holds U+FFFD at all.
+	// labels that can differ between the data points of a metric, or the name
+	// of the metric itself, and hasRepl whether one of them holds U+FFFD at
+	// all.
 	//
-	// Only those labels can collide two data points. A label that is the same
-	// for every point of a collection, a constant resource label or the labels
-	// of its only scope, can neither create a collision nor break one, so it is
+	// Only those can collide two data points. A label that is the same for
+	// every point of a collection, a constant resource label or the labels of
+	// its only scope, can neither create a collision nor break one, so it is
 	// left out to keep the dedup buffer dormant when nothing else was repaired.
 	repaired bool
 	hasRepl  bool
@@ -204,22 +205,23 @@ type pendingSeries struct {
 	metric   prometheus.Metric
 }
 
-// seriesDedup resolves the data points of one collection whose exported labels
-// collide with another point of the same metric.
+// seriesDedup resolves the data points of one collection whose exported series
+// collides with another point of the same metric.
 //
-// Replacing invalid UTF-8 can map distinct attribute sets, scope names or scope
-// attributes onto a single series, and the client_golang registry rejects a
-// whole collection that contains duplicate series. Which of the colliding
-// points survives cannot depend on the order they arrive in: sdk/metric emits
-// scopes from a map and observable data points from alternating sync.Maps, so
-// keeping whichever arrived first would let a cumulative counter's value flip
-// between scrapes, which Prometheus reads as a counter reset. The points that
+// Replacing invalid UTF-8 can map distinct attribute sets, scope names, scope
+// attributes or metric names onto a single series, and the client_golang
+// registry rejects a whole collection that contains duplicate series. Which of
+// the colliding points survives cannot depend on the order they arrive in:
+// sdk/metric emits scopes from a map and observable data points from
+// alternating sync.Maps, so keeping whichever arrived first would let a
+// cumulative counter's value flip between scrapes, which Prometheus reads as a
+// counter reset. The points that
 // can collide are therefore held back until the collection is complete and
 // resolved by what they hold. A collision can cross ScopeMetrics, so the state
 // is kept for the whole collection rather than per metric.
 //
-// Only labels holding U+FFFD can take part in a collision, so the buffer stays
-// dormant, and allocates nothing, while no label was repaired.
+// Only a label or metric name holding U+FFFD can take part in a collision, so
+// the buffer stays dormant, and allocates nothing, while nothing was repaired.
 type seriesDedup struct {
 	pending map[string][]pendingSeries
 }
@@ -511,6 +513,7 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 	// Shared by every metric of this collection: repairing invalid UTF-8 can
 	// collide series that belong to different ScopeMetrics.
 	var dedup seriesDedup
+	multiMetric := hasMultipleMetrics(metrics)
 
 	for j, scopeMetrics := range metrics.ScopeMetrics {
 		if scopeMetrics.Scope.Name == bridgeScopeName {
@@ -579,7 +582,7 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 				exportErr = errors.Join(exportErr, errInvalidMetricType)
 				continue
 			}
-			name, e := c.getName(m)
+			name, nameRepaired, e := c.getName(m)
 			if e != nil {
 				reportError(ch, nil, e)
 				exportErr = errors.Join(
@@ -587,6 +590,17 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 					fmt.Errorf("failed to getAttrs for ScopeMetrics %d, Metrics %d: %w", j, k, e),
 				)
 				continue
+			}
+
+			// Repairing a metric name can collide two metrics of a collection
+			// onto one name, which makes two data points carrying the same
+			// labels the same series without either of their labels having
+			// been touched. A collection holding a single metric has nothing
+			// to collide with, so the name leaves the buffer dormant there.
+			mkv := kv
+			if multiMetric && strings.Contains(name, replacementChar) {
+				mkv.hasRepl = true
+				mkv.repaired = mkv.repaired || nameRepaired
 			}
 
 			drop, help := c.validateMetrics(name, m.Description, typ)
@@ -603,21 +617,21 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 			var n int64
 			switch v := m.Data.(type) {
 			case metricdata.Histogram[int64]:
-				n, e = addHistogramMetric(ch, v, m, name, kv, ln, &dedup)
+				n, e = addHistogramMetric(ch, v, m, name, mkv, ln, &dedup)
 			case metricdata.Histogram[float64]:
-				n, e = addHistogramMetric(ch, v, m, name, kv, ln, &dedup)
+				n, e = addHistogramMetric(ch, v, m, name, mkv, ln, &dedup)
 			case metricdata.ExponentialHistogram[int64]:
-				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln, &dedup)
+				n, e = addExponentialHistogramMetric(ch, v, m, name, mkv, ln, &dedup)
 			case metricdata.ExponentialHistogram[float64]:
-				n, e = addExponentialHistogramMetric(ch, v, m, name, kv, ln, &dedup)
+				n, e = addExponentialHistogramMetric(ch, v, m, name, mkv, ln, &dedup)
 			case metricdata.Sum[int64]:
-				n, e = addSumMetric(ch, v, m, name, kv, ln, &dedup)
+				n, e = addSumMetric(ch, v, m, name, mkv, ln, &dedup)
 			case metricdata.Sum[float64]:
-				n, e = addSumMetric(ch, v, m, name, kv, ln, &dedup)
+				n, e = addSumMetric(ch, v, m, name, mkv, ln, &dedup)
 			case metricdata.Gauge[int64]:
-				n, e = addGaugeMetric(ch, v, m, name, kv, ln, &dedup)
+				n, e = addGaugeMetric(ch, v, m, name, mkv, ln, &dedup)
 			case metricdata.Gauge[float64]:
-				n, e = addGaugeMetric(ch, v, m, name, kv, ln, &dedup)
+				n, e = addGaugeMetric(ch, v, m, name, mkv, ln, &dedup)
 			}
 			success += n
 			if e != nil {
@@ -629,6 +643,19 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 	dropped, flushErr := dedup.flush(ch)
 	success -= dropped
 	exportErr = errors.Join(exportErr, flushErr)
+}
+
+// hasMultipleMetrics reports whether rm holds more than one metric, across all
+// of its ScopeMetrics.
+func hasMultipleMetrics(rm *metricdata.ResourceMetrics) bool {
+	var n int
+	for _, sm := range rm.ScopeMetrics {
+		n += len(sm.Metrics)
+		if n > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // countDataPoints counts the total number of data points in a ResourceMetrics.
@@ -1196,8 +1223,9 @@ func (c *collector) createInfoMetric(name, description string, res *resource.Res
 }
 
 // getName returns the sanitized name, translated according to the selected
-// TranslationStrategy and namespace option.
-func (c *collector) getName(m metricdata.Metrics) (string, error) {
+// TranslationStrategy and namespace option, and reports whether replacing
+// invalid UTF-8 changed it.
+func (c *collector) getName(m metricdata.Metrics) (string, bool, error) {
 	translatorMetric := otlptranslator.Metric{
 		Name: m.Name,
 		Unit: m.Unit,
@@ -1205,13 +1233,14 @@ func (c *collector) getName(m metricdata.Metrics) (string, error) {
 	}
 	name, err := c.metricNamer.Build(translatorMetric)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	// A translation strategy that does not escape passes the name and the unit
 	// through, and an invalid metric name makes prometheus.NewDesc fail every
 	// scrape. The SDK rejects invalid instrument names, but a Producer or an
 	// ignored ErrInstrumentName still reaches here.
-	return validUTF8(name), nil
+	name, repaired := repairUTF8(name)
+	return name, repaired, nil
 }
 
 func (*collector) metricType(m metricdata.Metrics) *dto.MetricType {

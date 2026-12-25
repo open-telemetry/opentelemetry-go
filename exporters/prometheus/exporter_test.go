@@ -43,6 +43,26 @@ type producerFunc func(context.Context) ([]metricdata.ScopeMetrics, error)
 
 func (f producerFunc) Produce(ctx context.Context) ([]metricdata.ScopeMetrics, error) { return f(ctx) }
 
+// collidingNameProducer produces one monotonic sum per name, each holding a
+// single data point with no attributes, so the points differ only in the name
+// of the metric they belong to.
+func collidingNameProducer(names ...string) metric.Producer {
+	return producerFunc(func(context.Context) ([]metricdata.ScopeMetrics, error) {
+		sm := metricdata.ScopeMetrics{Scope: instrumentation.Scope{Name: "scope"}}
+		for i, name := range names {
+			sm.Metrics = append(sm.Metrics, metricdata.Metrics{
+				Name: name,
+				Data: metricdata.Sum[int64]{
+					Temporality: metricdata.CumulativeTemporality,
+					IsMonotonic: true,
+					DataPoints:  []metricdata.DataPoint[int64]{{Value: int64(i + 1)}},
+				},
+			})
+		}
+		return []metricdata.ScopeMetrics{sm}, nil
+	})
+}
+
 // Helper: scrape with ContinueOnError and return body + status.
 func scrapeWithContinueOnError(ctx context.Context, reg *prometheus.Registry) (int, string) {
 	h := promhttp.HandlerFor(
@@ -392,6 +412,58 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		assert.ErrorIs(t, handled(), errDuplicateSeries)
 	})
 
+	t.Run("colliding_repaired_metric_names", func(t *testing.T) {
+		// Repairing a metric name can collapse two metrics of a collection
+		// onto one name, so two points carrying the same labels become the
+		// same series without either of their labels being touched. Both
+		// names were repaired, so neither point is preferred.
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithoutScopeInfo(),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+			WithProducer(collidingNameProducer("requests\xfe", "requests\xff")),
+		)
+		require.NoError(t, err)
+		metric.NewMeterProvider(metric.WithReader(exporter), metric.WithResource(resource.Empty()))
+
+		got, err := registry.Gather()
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		assert.ErrorIs(t, handled(), errDuplicateSeries)
+	})
+
+	t.Run("colliding_repaired_metric_names_prefers_unrepaired", func(t *testing.T) {
+		// One of the two names carries the replacement character itself, so
+		// its point is the series the exporter would have exported had the
+		// other name been valid.
+		handled := handledErrors(t)
+
+		registry := prometheus.NewRegistry()
+		exporter, err := New(
+			WithRegisterer(registry),
+			WithoutTargetInfo(),
+			WithoutScopeInfo(),
+			WithTranslationStrategy(otlptranslator.NoTranslation),
+			WithProducer(collidingNameProducer("requests\xff", "requests\uFFFD")),
+		)
+		require.NoError(t, err)
+		metric.NewMeterProvider(metric.WithReader(exporter), metric.WithResource(resource.Empty()))
+
+		for range 3 {
+			got, gErr := registry.Gather()
+			require.NoError(t, gErr)
+			require.Len(t, got, 1)
+			assert.Equal(t, "requests\uFFFD", got[0].GetName())
+			require.Len(t, got[0].Metric, 1)
+			assert.Equal(t, 2.0, got[0].Metric[0].Counter.GetValue())
+		}
+		assert.ErrorIs(t, handled(), errDuplicateSeries)
+	})
+
 	t.Run("distinct_series_with_nul_in_label_values", func(t *testing.T) {
 		// A valid label value may hold any byte, NUL included, so the series
 		// identity cannot delimit its fields with one. These two points
@@ -597,7 +669,7 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		// ignored ErrInstrumentName still reaches getName, and an invalid
 		// name makes prometheus.NewDesc fail every scrape.
 		c := &collector{metricNamer: otlptranslator.NewMetricNamer("", otlptranslator.NoTranslation)}
-		name, err := c.getName(metricdata.Metrics{
+		name, repaired, err := c.getName(metricdata.Metrics{
 			Name: "requests\xff",
 			Unit: "By\xff",
 			Data: metricdata.Sum[int64]{IsMonotonic: true},
@@ -605,6 +677,15 @@ func TestInvalidUTF8Sanitized(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, utf8.ValidString(name), "name %q", name)
 		assert.Contains(t, name, "requests\uFFFD")
+		assert.True(t, repaired)
+
+		name, repaired, err = c.getName(metricdata.Metrics{
+			Name: "requests",
+			Data: metricdata.Sum[int64]{IsMonotonic: true},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "requests", name)
+		assert.False(t, repaired)
 	})
 
 	t.Run("namespace", func(t *testing.T) {
