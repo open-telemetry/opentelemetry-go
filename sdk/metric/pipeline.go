@@ -42,6 +42,15 @@ type instrumentSync struct {
 	compAgg     aggregate.ComputeAggregation
 }
 
+type pipelineOpt func(*pipeline)
+
+// withPool routes the pipeline's callbacks through pool; an option rather than
+// a required parameter because the pool exists only under the
+// OTEL_GO_X_PARALLEL_CALLBACKS experiment and it's optional at the moment.
+func withPool(pool *callbackPool) pipelineOpt {
+	return func(p *pipeline) { p.pool = pool }
+}
+
 func newPipeline(
 	res *resource.Resource,
 	reader Reader,
@@ -49,11 +58,12 @@ func newPipeline(
 	exemplarFilter exemplar.Filter,
 	cardinalityLimit int,
 	viewMatchingMode viewMatchingMode,
+	opts ...pipelineOpt,
 ) *pipeline {
 	if res == nil {
 		res = resource.Empty()
 	}
-	return &pipeline{
+	p := &pipeline{
 		resource:         res,
 		reader:           reader,
 		views:            views,
@@ -64,6 +74,10 @@ func newPipeline(
 		viewMatchingMode: viewMatchingMode,
 		// aggregations is lazy allocated when needed.
 	}
+	for _, opt := range opts {
+		opt(p)
+	}
+	return p
 }
 
 // pipeline connects all of the instruments created by a meter provider to a Reader.
@@ -87,6 +101,11 @@ type pipeline struct {
 	exemplarFilter   exemplar.Filter
 	cardinalityLimit int
 	viewMatchingMode viewMatchingMode
+
+	// pool is non-nil when the parallel-callbacks experiment is on; the
+	// MeterProvider owns and stops it. When set, runCallbacks fans the
+	// pipeline's callbacks out to pool's workers via a reused batch.
+	pool *callbackPool
 }
 
 // addInt64Measure adds a new int64 measure to the pipeline for each observer.
@@ -148,20 +167,7 @@ func (p *pipeline) produce(ctx context.Context, rm *metricdata.ResourceMetrics) 
 	p.Lock()
 	defer p.Unlock()
 
-	var err error
-	for _, c := range p.callbacks {
-		// TODO make the callbacks parallel. ( #3034 )
-		if e := c(ctx); e != nil {
-			err = errors.Join(err, e)
-		}
-	}
-	for e := p.multiCallbacks.Front(); e != nil; e = e.Next() {
-		// TODO make the callbacks parallel. ( #3034 )
-		f := e.Value.(multiCallback)
-		if e := f(ctx); e != nil {
-			err = errors.Join(err, e)
-		}
-	}
+	err := p.runCallbacks(ctx)
 
 	rm.Resource = p.resource
 	rm.ScopeMetrics = internal.ReuseSlice(rm.ScopeMetrics, len(p.aggregations))
@@ -189,6 +195,33 @@ func (p *pipeline) produce(ctx context.Context, rm *metricdata.ResourceMetrics) 
 
 	rm.ScopeMetrics = rm.ScopeMetrics[:i]
 
+	return err
+}
+
+func (p *pipeline) runCallbacks(ctx context.Context) error {
+	if p.pool == nil {
+		return p.runCallbacksSequential(ctx)
+	}
+	return p.runCallbacksInParallel(ctx)
+}
+
+func (p *pipeline) runCallbacksInParallel(ctx context.Context) error {
+	return p.pool.runBatch(ctx, p.callbacks, &p.multiCallbacks)
+}
+
+func (p *pipeline) runCallbacksSequential(ctx context.Context) error {
+	var err error
+	for _, c := range p.callbacks {
+		if e := c(ctx); e != nil {
+			err = errors.Join(err, e)
+		}
+	}
+	for e := p.multiCallbacks.Front(); e != nil; e = e.Next() {
+		f := e.Value.(multiCallback)
+		if e := f(ctx); e != nil {
+			err = errors.Join(err, e)
+		}
+	}
 	return err
 }
 
@@ -884,10 +917,11 @@ func newPipelines(
 	exemplarFilter exemplar.Filter,
 	cardinalityLimit int,
 	viewMatchingMode viewMatchingMode,
+	opts ...pipelineOpt,
 ) pipelines {
 	pipes := make([]*pipeline, 0, len(readers))
 	for _, r := range readers {
-		p := newPipeline(res, r, views, exemplarFilter, cardinalityLimit, viewMatchingMode)
+		p := newPipeline(res, r, views, exemplarFilter, cardinalityLimit, viewMatchingMode, opts...)
 		r.register(p)
 		pipes = append(pipes, p)
 	}

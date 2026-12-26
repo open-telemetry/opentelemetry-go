@@ -6,6 +6,7 @@ package metric
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync/atomic"
 
 	"go.opentelemetry.io/otel/internal/global"
@@ -14,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/internal/attrnorm"
+	"go.opentelemetry.io/otel/sdk/metric/internal/x"
 )
 
 // meterConfiguratorSnapshotFunc snapshots the currently installed configurator
@@ -44,7 +46,10 @@ func defaultMeterFactory(s instrumentation.Scope, p pipelines) metric.Meter {
 type MeterProvider struct {
 	embedded.MeterProvider
 
-	pipes  pipelines
+	pipes pipelines
+	// pool runs observable callbacks across pipes when the parallel-callbacks
+	// experiment is on. Shutdown stops it.
+	pool   *callbackPool
 	meters cache[instrumentation.Scope, metric.Meter]
 	// configurator is only written in NewMeterProvider before mp is returned to
 	// any caller (reset to nil if its handle claim was rejected), and never
@@ -82,6 +87,13 @@ func NewMeterProvider(options ...Option) *MeterProvider {
 		}
 	}
 
+	var pool *callbackPool
+	if x.ParallelCallbacks.Enabled() && len(conf.readers) > 0 {
+		// Callbacks are expected to be fast and local, so a small pool sized to
+		// GOMAXPROCS suffices.
+		pool = newCallbackPool(runtime.GOMAXPROCS(0))
+	}
+
 	mp := &MeterProvider{
 		pipes: newPipelines(
 			conf.res,
@@ -90,7 +102,9 @@ func NewMeterProvider(options ...Option) *MeterProvider {
 			conf.exemplarFilter,
 			conf.cardinalityLimit,
 			conf.viewMatchingMode,
+			withPool(pool),
 		),
+		pool:         pool,
 		meterFactory: factory,
 		forceFlush:   flush,
 		shutdown:     sdown,
@@ -252,6 +266,11 @@ func (mp *MeterProvider) Shutdown(ctx context.Context) error {
 	if mp.configuratorUnregister != nil {
 		mp.configuratorUnregister()
 	}
+	// Deferred so the pool stops after the readers' final collections, which
+	// still run in parallel, even if one of their callbacks panics or calls
+	// runtime.Goexit. stop never waits on an in-flight collection and is
+	// idempotent.
+	defer mp.pool.stop()
 	if mp.shutdown != nil {
 		return mp.shutdown(ctx)
 	}
