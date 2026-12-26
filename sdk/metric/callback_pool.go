@@ -135,10 +135,11 @@ type callbackBatch struct {
 
 	wg sync.WaitGroup
 
-	// mu guards err, panicVal, and goexited. ctx and cbs are set by begin,
-	// before runBatch hands b to any worker or fallback.
+	// mu guards err, panicked, panicVal, and goexited. ctx and cbs are set by
+	// begin, before runBatch hands b to any worker or fallback.
 	mu       sync.Mutex
 	err      error
+	panicked bool
 	panicVal any
 	goexited bool
 	ctx      context.Context
@@ -162,28 +163,40 @@ func (b *callbackBatch) runOne() {
 	defer b.wg.Done()
 	i := b.next.Add(1)
 	cb := b.cbs[i]
-	completedNormally := false
 	// Capture panic or runtime.Goexit so wait re-raises it on the caller; an
 	// unrecovered worker panic would otherwise crash the host.
+	var (
+		err                error
+		returned, panicked bool
+		panicVal           any
+	)
 	defer func() {
-		r := recover()
-		if completedNormally {
-			return
-		}
-		b.mu.Lock()
-		if r == nil {
+		if !returned && !panicked {
+			b.mu.Lock()
 			b.goexited = true
-		} else if b.panicVal == nil {
-			b.panicVal = r
+			b.mu.Unlock()
 		}
-		b.mu.Unlock()
 	}()
-	e := cb(b.ctx)
-	completedNormally = true
-	if e != nil {
-		b.mu.Lock()
-		b.err = errors.Join(b.err, e)
-		b.mu.Unlock()
+	func() {
+		defer func() {
+			if !returned {
+				panicVal = recover()
+			}
+		}()
+		err = cb(b.ctx)
+		returned = true
+	}()
+	// Only a recovered panic gets here without returning, even panic(nil) under
+	// GODEBUG=panicnil=1, where recover returns nil just as for runtime.Goexit.
+	panicked = !returned
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if panicked && !b.panicked {
+		b.panicked, b.panicVal = true, panicVal
+	}
+	if err != nil {
+		b.err = errors.Join(b.err, err)
 	}
 }
 
@@ -196,15 +209,15 @@ func (b *callbackBatch) wait() error {
 	b.wg.Wait()
 
 	b.mu.Lock()
-	panicVal, goexited, err := b.panicVal, b.goexited, b.err
-	b.ctx, b.panicVal, b.goexited, b.err = nil, nil, false, nil
+	panicked, panicVal, goexited, err := b.panicked, b.panicVal, b.goexited, b.err
+	b.ctx, b.panicked, b.panicVal, b.goexited, b.err = nil, false, nil, false, nil
 	// Clear before truncating so unregistered callbacks past a smaller
 	// reuse's prefix don't stay reachable through the backing array.
 	clear(b.cbs)
 	b.cbs = b.cbs[:0]
 	b.mu.Unlock()
 
-	if panicVal != nil {
+	if panicked {
 		panic(panicVal)
 	}
 	if goexited {

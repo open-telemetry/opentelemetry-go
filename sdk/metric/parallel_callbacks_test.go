@@ -257,6 +257,15 @@ func TestCallbackUnwind(t *testing.T) {
 			},
 		},
 		{
+			// Under panicnil=1, recover returns nil for panic(nil), as for Goexit.
+			name:   "PanicNil",
+			unwind: func() { panic(nil) },
+			assertFirst: func(t *testing.T, collect func()) {
+				t.Setenv("GODEBUG", "panicnil=1")
+				assert.Panics(t, collect)
+			},
+		},
+		{
 			name:   "Goexit",
 			unwind: runtime.Goexit,
 			assertFirst: func(t *testing.T, collect func()) {
