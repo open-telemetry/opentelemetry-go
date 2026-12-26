@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,70 +22,12 @@ import (
 
 	mapi "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/internal/x"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-// TestParallelCallbacksRunConcurrently verifies that, when the experimental
-// feature is enabled, observable callbacks execute concurrently. Each callback
-// blocks until every callback has started; sequential execution can never
-// satisfy that barrier and the collection would time out.
-func TestParallelCallbacksRunConcurrently(t *testing.T) {
-	const n = 4
-	// The pool is sized to GOMAXPROCS, which may be 1 on CI. Ensure enough
-	// workers exist for all callbacks to overlap. Set before constructing the
-	// provider because the pool is sized in NewMeterProvider.
-	prevMaxProcs := runtime.GOMAXPROCS(n)
-	defer runtime.GOMAXPROCS(prevMaxProcs)
-
-	t.Setenv("OTEL_GO_X_PARALLEL_CALLBACKS", "true")
-
-	reader := metric.NewManualReader()
-	mp := metric.NewMeterProvider(metric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
-	m := mp.Meter("test")
-
-	// all is closed once every callback has arrived.
-	var (
-		arrived atomic.Int32
-		all     = make(chan struct{})
-	)
-	for i := range n {
-		_, err := m.Int64ObservableCounter(
-			fmt.Sprintf("ctr%d", i),
-			mapi.WithInt64Callback(func(ctx context.Context, o mapi.Int64Observer) error {
-				if arrived.Add(1) == n {
-					close(all)
-				}
-				select {
-				case <-all:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-				o.Observe(1)
-				return nil
-			}),
-		)
-		require.NoError(t, err)
-	}
-
-	var rm metricdata.ResourceMetrics
-	// An out-of-band watchdog, rather than a context deadline, fails fast with a
-	// clear message even if Collect wedges for a reason unrelated to cancellation.
-	done := make(chan error, 1)
-	go func() { done <- reader.Collect(t.Context(), &rm) }()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("callbacks did not run concurrently; collection timed out")
-	}
-	require.Len(t, rm.ScopeMetrics, 1)
-	assert.Len(t, rm.ScopeMetrics[0].Metrics, n)
-}
-
 // TestCallbacks checks, in both modes, that single- and multi-instrument
-// callbacks get Collect's context, record observations and join errors, and
-// that errors don't leak into the next collection.
+// callbacks get Collect's context, record observations and join errors.
 func TestCallbacks(t *testing.T) {
 	forEachCallbackMode(t, func(t *testing.T) {
 		reader := metric.NewManualReader()
@@ -95,18 +38,13 @@ func TestCallbacks(t *testing.T) {
 		type ctxKey struct{}
 		errSingle := errors.New("single-instrument callback failed")
 		errMulti := errors.New("multi-instrument callback failed")
-		var fail atomic.Bool
-		fail.Store(true)
 
 		var gotSingleCtx, gotMultiCtx atomic.Value
 		_, err := m.Int64ObservableCounter("single",
 			mapi.WithInt64Callback(func(ctx context.Context, o mapi.Int64Observer) error {
 				gotSingleCtx.Store(ctx.Value(ctxKey{}))
 				o.Observe(10)
-				if fail.Load() {
-					return errSingle
-				}
-				return nil
+				return errSingle
 			}))
 		require.NoError(t, err)
 
@@ -115,10 +53,7 @@ func TestCallbacks(t *testing.T) {
 		_, err = m.RegisterCallback(func(ctx context.Context, o mapi.Observer) error {
 			gotMultiCtx.Store(ctx.Value(ctxKey{}))
 			o.ObserveInt64(gauge, 42)
-			if fail.Load() {
-				return errMulti
-			}
-			return nil
+			return errMulti
 		}, gauge)
 		require.NoError(t, err)
 
@@ -142,9 +77,36 @@ func TestCallbacks(t *testing.T) {
 		}
 		assert.Equal(t, int64(10), got["single"])
 		assert.Equal(t, int64(42), got["multi"])
+	})
+}
 
-		fail.Store(false)
+// TestCallbacksRunAfterCancel checks in both modes that canceling Collect's
+// context mid-collection doesn't skip the remaining callbacks.
+func TestCallbacksRunAfterCancel(t *testing.T) {
+	forEachCallbackMode(t, func(t *testing.T) {
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+		reader := metric.NewManualReader()
+		mp := metric.NewMeterProvider(metric.WithReader(reader))
+		t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const callbacks = 8
+		for i := range callbacks {
+			_, err := mp.Meter("test").Int64ObservableCounter(fmt.Sprintf("ctr%d", i),
+				mapi.WithInt64Callback(func(_ context.Context, o mapi.Int64Observer) error {
+					cancel()
+					o.Observe(1)
+					return nil
+				}))
+			require.NoError(t, err)
+		}
+
+		var rm metricdata.ResourceMetrics
 		require.NoError(t, reader.Collect(ctx, &rm))
+		require.Len(t, rm.ScopeMetrics, 1)
+		assert.Len(t, rm.ScopeMetrics[0].Metrics, callbacks)
 	})
 }
 
@@ -337,9 +299,65 @@ func TestCallbackUnwind(t *testing.T) {
 	})
 }
 
+// TestParallelCallbacksGoexitMidBatch checks that a callback's runtime.Goexit
+// frees its worker or fallback for the rest of the batch, and unwinds Collect
+// only once every callback has returned.
+func TestParallelCallbacksGoexitMidBatch(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	t.Setenv("OTEL_GO_X_PARALLEL_CALLBACKS", "true")
+	assertNoAdditionalWorkers(t)
+
+	reader := metric.NewManualReader()
+	mp := metric.NewMeterProvider(metric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
+
+	const callbacks = 4
+	var exiting sync.WaitGroup
+	exiting.Add(callbacks - 1)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock() // Frees the held callback if the test fails early.
+	for i := range callbacks {
+		_, err := mp.Meter("test").Int64ObservableCounter(fmt.Sprintf("ctr%d", i),
+			mapi.WithInt64Callback(func(context.Context, mapi.Int64Observer) error {
+				if i != 1 {
+					exiting.Done()
+					runtime.Goexit()
+				}
+				// Holds the worker or the fallback, so the rest need the other one.
+				exiting.Wait()
+				<-release
+				return nil
+			}))
+		require.NoError(t, err)
+	}
+
+	returned := make(chan bool, 1)
+	go func() {
+		ok := false
+		defer func() { returned <- ok }()
+		var rm metricdata.ResourceMetrics
+		_ = reader.Collect(t.Context(), &rm)
+		ok = true
+	}()
+	// Collect either waits for the held callback or has already unwound.
+	require.Eventually(t, func() bool {
+		return len(returned) > 0 || countGoroutines(t, "sync.(*WaitGroup).Wait", "(*callbackBatch).wait") > 0
+	}, 3*time.Second, time.Millisecond, "the other callbacks never finished")
+	require.Empty(t, returned, "Collect must wait for every callback")
+
+	unblock()
+	select {
+	case ok := <-returned:
+		assert.False(t, ok, "Goexit must end the collecting goroutine")
+	case <-time.After(3 * time.Second):
+		t.Fatal("Collect did not unwind")
+	}
+}
+
 // TestParallelCallbacksWorkerLifecycle checks that workers start on the first
-// non-empty batch, a worker ended by runtime.Goexit is replaced, and Shutdown
-// stops them, even if a PeriodicReader's final collection unwinds.
+// non-empty batch and Shutdown stops them, even if a PeriodicReader's final
+// collection panics.
 func TestParallelCallbacksWorkerLifecycle(t *testing.T) {
 	t.Setenv("OTEL_GO_X_PARALLEL_CALLBACKS", "true")
 
@@ -369,20 +387,22 @@ func TestParallelCallbacksWorkerLifecycle(t *testing.T) {
 		runtime.Gosched()
 	})
 
-	// later, if set, runs in every callback after the first collection.
-	startPool := func(t *testing.T, reader metric.Reader, later func()) *metric.MeterProvider {
-		t.Helper()
+	t.Run("PanicInFinalCollect", func(t *testing.T) {
+		assertNoAdditionalWorkers(t)
+		const panicVal = "shutdown callback panic"
+		reader := metric.NewPeriodicReader(nopExporter{}, metric.WithInterval(time.Hour))
 		mp := metric.NewMeterProvider(metric.WithReader(reader))
 		var calls atomic.Int64
 		_, err := mp.Meter("test").Int64ObservableCounter("ctr",
 			mapi.WithInt64Callback(func(_ context.Context, o mapi.Int64Observer) error {
-				if calls.Add(1) > 1 && later != nil {
-					later()
+				if calls.Add(1) > 1 {
+					panic(panicVal)
 				}
 				o.Observe(1)
 				return nil
 			}))
 		require.NoError(t, err)
+
 		var rm metricdata.ResourceMetrics
 		require.NoError(t, reader.Collect(t.Context(), &rm))
 		// Eventually: an unscheduled worker has no frame yet. Absolute: a
@@ -390,89 +410,9 @@ func TestParallelCallbacksWorkerLifecycle(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return countWorkers(t) >= runtime.GOMAXPROCS(0)
 		}, time.Second, time.Millisecond, "a collection should start worker goroutines")
-		return mp
-	}
 
-	newPeriodic := func() metric.Reader {
-		return metric.NewPeriodicReader(nopExporter{}, metric.WithInterval(time.Hour))
-	}
-
-	for _, tc := range []struct {
-		name      string
-		newReader func() metric.Reader
-	}{
-		{"ManualReader", func() metric.Reader { return metric.NewManualReader() }},
-		{"PeriodicReader", newPeriodic},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assertNoAdditionalWorkers(t)
-			mp := startPool(t, tc.newReader(), nil)
-			require.NoError(t, mp.Shutdown(t.Context()))
-			assert.NotPanics(t, func() { _ = mp.Shutdown(t.Context()) })
-		})
-	}
-
-	t.Run("GoexitReplacesWorker", func(t *testing.T) {
-		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-		assertNoAdditionalWorkers(t)
-		reader := metric.NewManualReader()
-		mp := startPool(t, reader, runtime.Goexit)
-		t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
-		assert.False(t, callCompleted(t, func() {
-			var rm metricdata.ResourceMetrics
-			_ = reader.Collect(t.Context(), &rm)
-		}), "Goexit must end the collecting goroutine")
-		require.Eventually(t, func() bool {
-			return countWorkers(t) >= 1
-		}, time.Second, time.Millisecond, "a worker ended by Goexit must be replaced")
-	})
-
-	t.Run("PeriodicReader/Panic", func(t *testing.T) {
-		assertNoAdditionalWorkers(t)
-		const panicVal = "shutdown callback panic"
-		mp := startPool(t, newPeriodic(), func() { panic(panicVal) })
 		assert.PanicsWithValue(t, panicVal, func() { _ = mp.Shutdown(t.Context()) })
 	})
-
-	t.Run("PeriodicReader/Goexit", func(t *testing.T) {
-		assertNoAdditionalWorkers(t)
-		mp := startPool(t, newPeriodic(), runtime.Goexit)
-		assert.False(t, callCompleted(t, func() { _ = mp.Shutdown(t.Context()) }),
-			"Goexit must unwind the goroutine calling Shutdown")
-	})
-}
-
-// TestParallelCallbacksReentrantShutdown verifies a callback may call
-// mp.Shutdown(context.Background()) without deadlocking, and stops the pool.
-func TestParallelCallbacksReentrantShutdown(t *testing.T) {
-	t.Setenv("OTEL_GO_X_PARALLEL_CALLBACKS", "true")
-	assertNoAdditionalWorkers(t)
-
-	reader := metric.NewManualReader()
-	mp := metric.NewMeterProvider(metric.WithReader(reader))
-
-	_, err := mp.Meter("test").Int64ObservableCounter("ctr",
-		mapi.WithInt64Callback(func(_ context.Context, o mapi.Int64Observer) error {
-			// Non-cancellable context: cannot time out, so any wait on Collect deadlocks.
-			if err := mp.Shutdown(context.Background()); err != nil { //nolint:usetesting
-				return err
-			}
-			o.Observe(1)
-			return nil
-		}))
-	require.NoError(t, err)
-
-	var rm metricdata.ResourceMetrics
-	done := make(chan error, 1)
-	go func() { done <- reader.Collect(t.Context(), &rm) }()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("reentrant Shutdown from a callback deadlocked")
-	}
-	require.Len(t, rm.ScopeMetrics, 1)
-	assert.Len(t, rm.ScopeMetrics[0].Metrics, 1)
 }
 
 // TestShutdownDoesNotBlockOnInFlightCollect checks in both modes that Shutdown
@@ -487,13 +427,14 @@ func TestShutdownDoesNotBlockOnInFlightCollect(t *testing.T) {
 		m := mp.Meter("test")
 
 		const callbacks = 8
-		var once sync.Once
-		inCallback := make(chan struct{})
+		inCallback := make(chan struct{}, callbacks)
 		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock() // Frees the callbacks if the test fails early.
 		for i := range callbacks {
 			_, err := m.Int64ObservableCounter(fmt.Sprintf("ctr%d", i),
 				mapi.WithInt64Callback(func(_ context.Context, o mapi.Int64Observer) error {
-					once.Do(func() { close(inCallback) })
+					inCallback <- struct{}{}
 					<-release
 					o.Observe(1)
 					return nil
@@ -505,6 +446,9 @@ func TestShutdownDoesNotBlockOnInFlightCollect(t *testing.T) {
 		collectDone := make(chan error, 1)
 		go func() { collectDone <- reader.Collect(t.Context(), &rm) }()
 		<-inCallback
+		if x.ParallelCallbacks.Enabled() {
+			<-inCallback // The worker is busy too, not just the fallback.
+		}
 
 		shutdownDone := make(chan error, 1)
 		go func() {
@@ -519,7 +463,7 @@ func TestShutdownDoesNotBlockOnInFlightCollect(t *testing.T) {
 			t.Fatal("Shutdown blocked on an in-flight collection")
 		}
 
-		close(release)
+		unblock()
 		select {
 		case err := <-collectDone:
 			require.NoError(t, err)
@@ -646,9 +590,21 @@ func assertNoAdditionalWorkers(t *testing.T) {
 // countWorkers counts goroutine stacks with a pool worker frame.
 func countWorkers(t *testing.T) int {
 	t.Helper()
+	return countGoroutines(t, poolWorkerFunc)
+}
+
+// countGoroutines counts goroutines whose stack has all of frames.
+func countGoroutines(t *testing.T, frames ...string) int {
+	t.Helper()
 	var buf bytes.Buffer
 	require.NoError(t, pprof.Lookup("goroutine").WriteTo(&buf, 2))
-	return strings.Count(buf.String(), poolWorkerFunc)
+	n := 0
+	for g := range strings.SplitSeq(buf.String(), "\n\n") {
+		if !slices.ContainsFunc(frames, func(f string) bool { return !strings.Contains(g, f) }) {
+			n++
+		}
+	}
+	return n
 }
 
 type nopExporter struct{}

@@ -22,7 +22,7 @@ environment variable to the case-insensitive string value of `true`.
 All other values or an empty value result in the default behavior of running callbacks
 sequentially.
 
-When enabled, callbacks no longer run one at a time in registration order.
+When enabled, callbacks no longer run one at a time in a fixed order.
 Any state shared between callbacks, or shared with the rest of the application and
 read during a callback, must be safe for concurrent access.
 

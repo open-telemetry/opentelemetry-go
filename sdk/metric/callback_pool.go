@@ -40,21 +40,21 @@ func newCallbackPool(workers int) *callbackPool {
 	return p
 }
 
-// runBatch runs every callback in cbs on a worker or the collection's
+// runBatch runs every callback in cbs and multi on a worker or the collection's
 // sequential fallback, then blocks until all have returned. A callback panic or
 // runtime.Goexit is re-raised on the caller.
 //
 // Each iteration starts exactly one callback, on a worker (a send pairs with
 // one receive) or on the fallback.
-func (p *callbackPool) runBatch(ctx context.Context, cbs *list.List) error {
-	if cbs.Len() == 0 {
+func (p *callbackPool) runBatch(ctx context.Context, cbs []func(context.Context) error, multi *list.List) error {
+	if len(cbs)+multi.Len() == 0 {
 		return nil
 	}
 	b := p.batches.Get().(*callbackBatch)
 	defer p.batches.Put(b)
 
 	p.ensureStarted()
-	b.begin(ctx, cbs)
+	b.begin(ctx, cbs, multi)
 
 	// fallback is one extra worker for this collection only, so one reader
 	// can't block another when every worker is busy.
@@ -126,7 +126,7 @@ func (p *callbackPool) stop() {
 
 // callbackBatch is one collection's work and accounting on a shared pool,
 // reused across collections to avoid per-collection allocations. cbs is the
-// flat view begin materializes from its list.List source (left truncated
+// flat view begin materializes from the pipeline's callbacks (left truncated
 // by wait so appends reuse the backing array); next is the atomic cursor
 // workers claim through.
 type callbackBatch struct {
@@ -144,10 +144,12 @@ type callbackBatch struct {
 	ctx      context.Context
 }
 
-// begin loads cbs for one collection under ctx; wait resets b for reuse.
-func (b *callbackBatch) begin(ctx context.Context, cbs *list.List) {
-	for e := cbs.Front(); e != nil; e = e.Next() {
-		b.cbs = append(b.cbs, e.Value.(func(context.Context) error))
+// begin loads cbs and multi for one collection under ctx; wait resets b for
+// reuse.
+func (b *callbackBatch) begin(ctx context.Context, cbs []func(context.Context) error, multi *list.List) {
+	b.cbs = append(b.cbs, cbs...)
+	for e := multi.Front(); e != nil; e = e.Next() {
+		b.cbs = append(b.cbs, e.Value.(multiCallback))
 	}
 	b.ctx = ctx
 	b.next.Store(-1)

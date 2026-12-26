@@ -93,13 +93,11 @@ type pipeline struct {
 	views  []View
 
 	sync.Mutex
-	int64Measures   map[observableID[int64]][]aggregate.Measure[int64]
-	float64Measures map[observableID[float64]][]aggregate.Measure[float64]
-	aggregations    map[instrumentation.Scope][]instrumentSync
-	// callbacks holds every registered instrument callback as plain
-	// func(context.Context) error; multi-instrument registrations retain their
-	// *list.Element to unregister later, single-instrument ones don't.
-	callbacks        list.List
+	int64Measures    map[observableID[int64]][]aggregate.Measure[int64]
+	float64Measures  map[observableID[float64]][]aggregate.Measure[float64]
+	aggregations     map[instrumentation.Scope][]instrumentSync
+	callbacks        []func(context.Context) error
+	multiCallbacks   list.List
 	exemplarFilter   exemplar.Filter
 	cardinalityLimit int
 	viewMatchingMode viewMatchingMode
@@ -139,15 +137,17 @@ func (p *pipeline) addSync(scope instrumentation.Scope, iSync instrumentSync) {
 	p.aggregations[scope] = append(p.aggregations[scope], iSync)
 }
 
+type multiCallback func(context.Context) error
+
 // addMultiCallback registers a multi-instrument callback to be run when
 // `produce()` is called.
-func (p *pipeline) addMultiCallback(c func(context.Context) error) (unregister func()) {
+func (p *pipeline) addMultiCallback(c multiCallback) (unregister func()) {
 	p.Lock()
 	defer p.Unlock()
-	e := p.callbacks.PushBack(c)
+	e := p.multiCallbacks.PushBack(c)
 	return func() {
 		p.Lock()
-		p.callbacks.Remove(e)
+		p.multiCallbacks.Remove(e)
 		p.Unlock()
 	}
 }
@@ -206,14 +206,20 @@ func (p *pipeline) runCallbacks(ctx context.Context) error {
 }
 
 func (p *pipeline) runCallbacksInParallel(ctx context.Context) error {
-	return p.pool.runBatch(ctx, &p.callbacks)
+	return p.pool.runBatch(ctx, p.callbacks, &p.multiCallbacks)
 }
 
 func (p *pipeline) runCallbacksSequential(ctx context.Context) error {
 	var err error
-	for e := p.callbacks.Front(); e != nil; e = e.Next() {
-		if e2 := e.Value.(func(context.Context) error)(ctx); e2 != nil {
-			err = errors.Join(err, e2)
+	for _, c := range p.callbacks {
+		if e := c(ctx); e != nil {
+			err = errors.Join(err, e)
+		}
+	}
+	for e := p.multiCallbacks.Front(); e != nil; e = e.Next() {
+		f := e.Value.(multiCallback)
+		if e := f(ctx); e != nil {
+			err = errors.Join(err, e)
 		}
 	}
 	return err
@@ -533,7 +539,7 @@ func (i *inserter[N]) composableInstrument(cfg streamConfig[N], matches []Stream
 func (i *inserter[N]) addCallback(cback func(context.Context) error) {
 	i.pipeline.Lock()
 	defer i.pipeline.Unlock()
-	i.pipeline.callbacks.PushBack(cback)
+	i.pipeline.callbacks = append(i.pipeline.callbacks, cback)
 }
 
 var aggIDCount atomic.Uint64
