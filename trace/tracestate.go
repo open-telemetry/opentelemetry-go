@@ -22,20 +22,50 @@ const (
 	errDuplicate     errorConst = "duplicate list-member in tracestate"
 )
 
+var (
+	errParseDuplicate    = fmt.Errorf("failed to parse tracestate: %w", errDuplicate)
+	errParseMemberNumber = fmt.Errorf("failed to parse tracestate: %w", errMemberNumber)
+)
+
 type member struct {
 	Key   string
 	Value string
 }
 
-// according to (chr = %x20 / (nblk-char = %x21-2B / %x2D-3C / %x3E-7E) )
-// means (chr = %x20-2B / %x2D-3C / %x3E-7E) .
-func checkValueChar(v byte) bool {
-	return v >= '\x20' && v <= '\x7e' && v != '\x2c' && v != '\x3d'
+// validKeyRemainChar reports whether a byte is allowed after the first
+// character of a W3C Trace Context key part: lcalpha / DIGIT / "_" / "-" / "*" / "/".
+var validKeyRemainChar = [256]bool{
+	'*': true, '-': true, '/': true,
+	'0': true, '1': true, '2': true, '3': true, '4': true,
+	'5': true, '6': true, '7': true, '8': true, '9': true,
+	'_': true,
+	'a': true, 'b': true, 'c': true, 'd': true, 'e': true,
+	'f': true, 'g': true, 'h': true, 'i': true, 'j': true,
+	'k': true, 'l': true, 'm': true, 'n': true, 'o': true,
+	'p': true, 'q': true, 'r': true, 's': true, 't': true,
+	'u': true, 'v': true, 'w': true, 'x': true, 'y': true,
+	'z': true,
 }
 
-// according to (nblk-chr = %x21-2B / %x2D-3C / %x3E-7E) .
-func checkValueLast(v byte) bool {
-	return v >= '\x21' && v <= '\x7e' && v != '\x2c' && v != '\x3d'
+// validValueChar reports whether a byte is a W3C Trace Context value chr:
+// %x20-2B / %x2D-3C / %x3E-7E (printable ASCII excluding ',' and '=').
+var validValueChar = [256]bool{
+	0x20: true, 0x21: true, 0x22: true, 0x23: true, 0x24: true, 0x25: true,
+	0x26: true, 0x27: true, 0x28: true, 0x29: true, 0x2a: true, 0x2b: true,
+	0x2d: true, 0x2e: true, 0x2f: true, 0x30: true, 0x31: true, 0x32: true,
+	0x33: true, 0x34: true, 0x35: true, 0x36: true, 0x37: true, 0x38: true,
+	0x39: true, 0x3a: true, 0x3b: true, 0x3c: true, 0x3e: true, 0x3f: true,
+	0x40: true, 0x41: true, 0x42: true, 0x43: true, 0x44: true, 0x45: true,
+	0x46: true, 0x47: true, 0x48: true, 0x49: true, 0x4a: true, 0x4b: true,
+	0x4c: true, 0x4d: true, 0x4e: true, 0x4f: true, 0x50: true, 0x51: true,
+	0x52: true, 0x53: true, 0x54: true, 0x55: true, 0x56: true, 0x57: true,
+	0x58: true, 0x59: true, 0x5a: true, 0x5b: true, 0x5c: true, 0x5d: true,
+	0x5e: true, 0x5f: true, 0x60: true, 0x61: true, 0x62: true, 0x63: true,
+	0x64: true, 0x65: true, 0x66: true, 0x67: true, 0x68: true, 0x69: true,
+	0x6a: true, 0x6b: true, 0x6c: true, 0x6d: true, 0x6e: true, 0x6f: true,
+	0x70: true, 0x71: true, 0x72: true, 0x73: true, 0x74: true, 0x75: true,
+	0x76: true, 0x77: true, 0x78: true, 0x79: true, 0x7a: true, 0x7b: true,
+	0x7c: true, 0x7d: true, 0x7e: true,
 }
 
 // based on the W3C Trace Context specification
@@ -50,28 +80,23 @@ func checkValue(val string) bool {
 	if n == 0 || n > 256 {
 		return false
 	}
-	for i := 0; i < n-1; i++ {
-		if !checkValueChar(val[i]) {
+	last := val[n-1]
+	if last == ' ' || !validValueChar[last] {
+		return false
+	}
+	for i := range n - 1 {
+		if !validValueChar[val[i]] {
 			return false
 		}
 	}
-	return checkValueLast(val[n-1])
+	return true
 }
 
 func checkKeyRemain(key string) bool {
-	// ( lcalpha / DIGIT / "_" / "-"/ "*" / "/" )
-	for _, v := range key {
-		if v > 127 {
+	for i := range len(key) {
+		if !validKeyRemainChar[key[i]] {
 			return false
 		}
-		if isAlphaNumASCII(v) {
-			continue
-		}
-		switch v {
-		case '_', '-', '*', '/':
-			continue
-		}
-		return false
 	}
 	return true
 }
@@ -83,20 +108,15 @@ func checkKeyRemain(key string) bool {
 //
 // param n is remain part length, should be 255 in simple-key or 13 in system-id.
 func checkKeyPart(key string, n int) bool {
-	if key == "" {
+	if key == "" || len(key)-1 > n {
 		return false
 	}
-	first := key[0] // key's first char
-	ret := len(key[1:]) <= n
-	ret = ret && first >= 'a' && first <= 'z'
-	return ret && checkKeyRemain(key[1:])
+	first := key[0]
+	return first >= 'a' && first <= 'z' && checkKeyRemain(key[1:])
 }
 
-func isAlphaNumASCII[T rune | byte](c T) bool {
-	if c >= 'a' && c <= 'z' {
-		return true
-	}
-	return c >= '0' && c <= '9'
+func isAlphaNumASCII(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
 // according to
@@ -105,10 +125,10 @@ func isAlphaNumASCII[T rune | byte](c T) bool {
 //
 // param n is remain part length, should be 240 exactly.
 func checkKeyTenant(key string, n int) bool {
-	if key == "" {
+	if key == "" || len(key)-1 > n {
 		return false
 	}
-	return isAlphaNumASCII(key[0]) && len(key[1:]) <= n && checkKeyRemain(key[1:])
+	return isAlphaNumASCII(key[0]) && checkKeyRemain(key[1:])
 }
 
 // based on the W3C Trace Context specification
@@ -137,20 +157,6 @@ func newMember(key, value string) (member, error) {
 		return member{}, errInvalidValue
 	}
 	return member{Key: key, Value: value}, nil
-}
-
-func parseMember(m string) (member, error) {
-	key, val, ok := strings.Cut(m, memberDelimiter)
-	if !ok {
-		return member{}, fmt.Errorf("%w: %s", errInvalidMember, m)
-	}
-	key = strings.TrimLeft(key, " \t")
-	val = strings.TrimRight(val, " \t")
-	result, e := newMember(key, val)
-	if e != nil {
-		return member{}, fmt.Errorf("%w: %s", errInvalidMember, m)
-	}
-	return result, nil
 }
 
 // String encodes member into a string compliant with the W3C Trace Context
@@ -184,37 +190,69 @@ func ParseTraceState(ts string) (TraceState, error) {
 	if ts == "" {
 		return TraceState{}, nil
 	}
-
-	wrapErr := func(err error) error {
-		return fmt.Errorf("failed to parse tracestate: %w", err)
-	}
-
-	var members []member
-	found := make(map[string]struct{})
-	for ts != "" {
-		var memberStr string
-		memberStr, ts, _ = strings.Cut(ts, listDelimiters)
-		if isOWS(memberStr) {
-			continue
-		}
-
-		m, err := parseMember(memberStr)
+	raw, rest, hasMore := strings.Cut(ts, listDelimiters)
+	if !hasMore {
+		m, ok, err := parseMemberRaw(raw)
 		if err != nil {
-			return TraceState{}, wrapErr(err)
+			return TraceState{}, err
 		}
+		if !ok {
+			return TraceState{}, nil
+		}
+		return TraceState{list: []member{m}}, nil
+	}
+	return parseTraceStateMulti(raw, rest)
+}
 
-		if _, ok := found[m.Key]; ok {
-			return TraceState{}, wrapErr(errDuplicate)
-		}
-		found[m.Key] = struct{}{}
+func parseMemberRaw(raw string) (member, bool, error) {
+	trimmed := trimLeftOWS(raw)
+	if trimmed == "" {
+		return member{}, false, nil
+	}
+	key, val, ok := strings.Cut(trimmed, memberDelimiter)
+	if !ok {
+		return member{}, false, fmt.Errorf("failed to parse tracestate: %w: %s", errInvalidMember, raw)
+	}
+	val = trimRightOWS(val)
+	if !checkKey(key) || !checkValue(val) {
+		return member{}, false, fmt.Errorf("failed to parse tracestate: %w: %s", errInvalidMember, raw)
+	}
+	return member{Key: key, Value: val}, true, nil
+}
 
-		members = append(members, m)
-		if n := len(members); n > maxListMembers {
-			return TraceState{}, wrapErr(errMemberNumber)
+func parseTraceStateMulti(raw, ts string) (TraceState, error) {
+	var members [maxListMembers]member
+	n := 0
+	for {
+		m, ok, err := parseMemberRaw(raw)
+		if err != nil {
+			return TraceState{}, err
 		}
+		if ok {
+			// maxListMembers is 32, so a linear scan avoids allocating a deduplication map.
+			for i := range n {
+				if members[i].Key == m.Key {
+					return TraceState{}, errParseDuplicate
+				}
+			}
+			if n == maxListMembers {
+				return TraceState{}, errParseMemberNumber
+			}
+			members[n] = m
+			n++
+		}
+		if ts == "" {
+			break
+		}
+		raw, ts, _ = strings.Cut(ts, listDelimiters)
 	}
 
-	return TraceState{list: members}, nil
+	if n == 0 {
+		return TraceState{}, nil
+	}
+	list := make([]member, n)
+	copy(list, members[:n])
+	return TraceState{list: list}, nil
 }
 
 // MarshalJSON marshals the TraceState into JSON.
@@ -295,7 +333,11 @@ func (ts TraceState) Insert(key, value string) (TraceState, error) {
 	for i := range ts.list {
 		if ts.list[i].Key == key {
 			found = i
+			break
 		}
+	}
+	if found == 0 && n > 0 && ts.list[0].Value == value {
+		return ts, nil
 	}
 	cTS := TraceState{}
 	if found == n && n < maxListMembers {
@@ -315,16 +357,19 @@ func (ts TraceState) Insert(key, value string) (TraceState, error) {
 // Delete returns a copy of the TraceState with the list-member identified by
 // key removed.
 func (ts TraceState) Delete(key string) TraceState {
-	members := make([]member, ts.Len())
-	copy(members, ts.list)
-	for i, member := range ts.list {
-		if member.Key == key {
-			members = append(members[:i], members[i+1:]...)
-			// TraceState should contain no duplicate members.
-			break
+	for i := range ts.list {
+		if ts.list[i].Key != key {
+			continue
 		}
+		if len(ts.list) == 1 {
+			return TraceState{}
+		}
+		members := make([]member, len(ts.list)-1)
+		copy(members, ts.list[:i])
+		copy(members[i:], ts.list[i+1:])
+		return TraceState{list: members}
 	}
-	return TraceState{list: members}
+	return ts
 }
 
 // Len returns the number of list-members in the TraceState.
@@ -332,11 +377,18 @@ func (ts TraceState) Len() int {
 	return len(ts.list)
 }
 
-func isOWS(s string) bool {
-	for i := range len(s) {
-		if s[i] != ' ' && s[i] != '\t' {
-			return false
-		}
+func trimLeftOWS(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
 	}
-	return true
+	return s[i:]
+}
+
+func trimRightOWS(s string) string {
+	i := len(s)
+	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+		i--
+	}
+	return s[:i]
 }
