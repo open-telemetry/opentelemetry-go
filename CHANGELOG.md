@@ -26,7 +26,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Changed
 
-- Reduce allocations and improve performance of `ParseTraceState`, `TraceState.Delete`, and `TraceState.Insert` in `go.opentelemetry.io/otel/trace`.
+- Reduce allocations and improve performance of `ParseTraceState`, `TraceState.Delete`, and `TraceState.Insert` in `go.opentelemetry.io/otel/trace`. (#9886)
 
 ### Fixed
 
