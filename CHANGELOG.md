@@ -9,6 +9,10 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Speed up `Set.ToSlice` and `Iterator.ToSlice` in `go.opentelemetry.io/otel/attribute` by copying attributes in bulk.
+
 ### Removed
 
 - Remove the deprecated `go.opentelemetry.io/otel/log/global` module and package from the repository.

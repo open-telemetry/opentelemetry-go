@@ -4,6 +4,7 @@
 package attribute_test
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -585,6 +586,22 @@ func benchmarkEquivalentMapAccess(b *testing.B, set *attribute.Set) {
 	b.ResetTimer()
 	for range b.N {
 		values[set.Equivalent()]++
+	}
+}
+
+func BenchmarkSetToSlice(b *testing.B) {
+	for _, n := range []int{1, 4, 10, 11, 32} {
+		b.Run(fmt.Sprintf("Len%d", n), func(b *testing.B) {
+			attrs := make([]attribute.KeyValue, n)
+			for i := range attrs {
+				attrs[i] = attribute.String(fmt.Sprintf("key%d", i), "value")
+			}
+			set := attribute.NewSet(attrs...)
+			b.ReportAllocs()
+			for b.Loop() {
+				set.ToSlice()
+			}
+		})
 	}
 }
 

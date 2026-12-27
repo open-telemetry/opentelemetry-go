@@ -70,16 +70,12 @@ func (i *Iterator) Len() int {
 // the passed iterator. The iterator is set up to start from the beginning
 // before creating the slice.
 func (i *Iterator) ToSlice() []KeyValue {
-	l := i.Len()
-	if l == 0 {
-		return nil
+	kvs := i.storage.ToSlice()
+	if len(kvs) > 0 {
+		// Leave the iterator exhausted, as if Next had returned false.
+		i.idx = len(kvs)
 	}
-	i.idx = -1
-	slice := make([]KeyValue, 0, l)
-	for i.Next() {
-		slice = append(slice, i.Attribute())
-	}
-	return slice
+	return kvs
 }
 
 // NewMergeIterator returns a MergeIterator for merging two attribute sets.
