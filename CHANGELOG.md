@@ -24,6 +24,10 @@ with further details in the [versioning policy](VERSIONING.md).
   Direct users of `go.opentelemetry.io/auto/sdk` need to update their import.
   Applications that use the default global tracer with an auto-instrumentation agent, such as OBI, need an agent release that supports the new package path. (#9703)
 
+### Changed
+
+- Reduce memory allocations when transforming log records to OTLP in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. (#9887)
+
 ### Fixed
 
 - Prevent deadlocks in `go.opentelemetry.io/otel` when a delegate's `Logger` method requests another logger through the global provider during delegate installation or logger lookup. (#9794)

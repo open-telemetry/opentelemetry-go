@@ -11,6 +11,7 @@ package transform
 import (
 	"math"
 	"time"
+	"unicode/utf8"
 
 	cpb "go.opentelemetry.io/proto/otlp/common/v1"
 	lpb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -87,28 +88,84 @@ func ResourceLogs(records []log.Record) []*lpb.ResourceLogs {
 	return resLogs
 }
 
+// recordStorage holds a LogRecord together with the values it references so
+// they are all allocated at once.
+type recordStorage struct {
+	record  lpb.LogRecord
+	body    valueStorage
+	traceID [16]byte
+	spanID  [8]byte
+}
+
+// attrStorage holds a KeyValue together with its value.
+type attrStorage struct {
+	kv    cpb.KeyValue
+	value valueStorage
+}
+
+func (s *attrStorage) set(kv attribute.KeyValue) *cpb.KeyValue {
+	s.kv.Key = validUTF8(string(kv.Key))
+	s.kv.Value = s.value.set(kv.Value)
+	return &s.kv
+}
+
+// valueStorage holds an AnyValue together with the wrappers of the most common
+// value types.
+type valueStorage struct {
+	value  cpb.AnyValue
+	str    cpb.AnyValue_StringValue
+	number cpb.AnyValue_IntValue
+}
+
+func (s *valueStorage) set(v attribute.Value) *cpb.AnyValue {
+	switch v.Type() {
+	case attribute.STRING:
+		str := v.AsString()
+		if !utf8.ValidString(str) {
+			setString(&s.value, str)
+			break
+		}
+		s.str.StringValue = str
+		s.value.Value = &s.str
+	case attribute.INT64:
+		s.number.IntValue = v.AsInt64()
+		s.value.Value = &s.number
+	default:
+		return AttrValue(v)
+	}
+	return &s.value
+}
+
 // LogRecord returns an OTLP LogRecord generated from record.
 func LogRecord(record log.Record) *lpb.LogRecord {
-	r := &lpb.LogRecord{
-		TimeUnixNano:           timeUnixNano(record.Timestamp()),
-		ObservedTimeUnixNano:   timeUnixNano(record.ObservedTimestamp()),
-		EventName:              validUTF8(record.EventName()),
-		SeverityNumber:         SeverityNumber(record.Severity()),
-		SeverityText:           validUTF8(record.SeverityText()),
-		Body:                   AttrValue(record.Body()),
-		Attributes:             make([]*cpb.KeyValue, 0, record.AttributesLen()),
-		DroppedAttributesCount: clampUint32(record.DroppedAttributes()),
-		Flags:                  uint32(record.TraceFlags()),
+	s := new(recordStorage)
+	r := &s.record
+	r.TimeUnixNano = timeUnixNano(record.Timestamp())
+	r.ObservedTimeUnixNano = timeUnixNano(record.ObservedTimestamp())
+	r.EventName = validUTF8(record.EventName())
+	r.SeverityNumber = SeverityNumber(record.Severity())
+	r.SeverityText = validUTF8(record.SeverityText())
+	r.Body = s.body.set(record.Body())
+	r.DroppedAttributesCount = clampUint32(record.DroppedAttributes())
+	r.Flags = uint32(record.TraceFlags())
+
+	n := record.AttributesLen()
+	r.Attributes = make([]*cpb.KeyValue, 0, n)
+	if n > 0 {
+		attrs := make([]attrStorage, n)
+		record.WalkAttributes(func(kv attribute.KeyValue) bool {
+			i := len(r.Attributes)
+			r.Attributes = append(r.Attributes, attrs[i].set(kv))
+			return true
+		})
 	}
-	record.WalkAttributes(func(kv attribute.KeyValue) bool {
-		r.Attributes = append(r.Attributes, Attr(kv))
-		return true
-	})
 	if tID := record.TraceID(); tID.IsValid() {
-		r.TraceId = tID[:]
+		s.traceID = tID
+		r.TraceId = s.traceID[:]
 	}
 	if sID := record.SpanID(); sID.IsValid() {
-		r.SpanId = sID[:]
+		s.spanID = sID
+		r.SpanId = s.spanID[:]
 	}
 	return r
 }

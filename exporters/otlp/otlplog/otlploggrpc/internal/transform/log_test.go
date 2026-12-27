@@ -7,6 +7,7 @@
 package transform
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -412,4 +413,65 @@ func BenchmarkResourceLogs(b *testing.B) {
 		}
 		_ = out
 	})
+}
+
+// TestLogRecordValues verifies the values stored next to their KeyValue are the
+// same as the ones returned by AttrValue.
+func TestLogRecordValues(t *testing.T) {
+	kvs := []attribute.KeyValue{
+		attribute.String("string", "value"),
+		attribute.String("empty string", ""),
+		attribute.String("invalid string", "a\xff"),
+		attribute.String("invalid\xffkey", "value"),
+		attribute.Int64("int64", 42),
+		attribute.Int64("zero int64", 0),
+		attribute.Bool("bool", true),
+		attribute.Float64("float64", 1.5),
+		attribute.StringSlice("string slice", []string{"a", "b"}),
+		attribute.Slice("slice", attribute.StringValue("a"), attribute.IntValue(1)),
+		attribute.Map("map", attribute.String("a", "b")),
+		{Key: "empty"},
+	}
+
+	for _, kv := range kvs {
+		got := LogRecord(logtest.RecordFactory{
+			Body:       kv.Value,
+			Attributes: []attribute.KeyValue{kv},
+		}.NewRecord())
+
+		assert.True(t, proto.Equal(AttrValue(kv.Value), got.Body), "body %s", kv.Key)
+		require.Len(t, got.Attributes, 1)
+		assert.True(t, proto.Equal(Attr(kv), got.Attributes[0]), "attribute %s", kv.Key)
+	}
+}
+
+func TestLogRecordAllocsDoNotGrowWithAttributes(t *testing.T) {
+	allocs := func(n int) float64 {
+		record := benchRecords(1, n)[0]
+		return testing.AllocsPerRun(100, func() { _ = LogRecord(record) })
+	}
+	assert.Equal(t, allocs(1), allocs(64))
+}
+
+func benchRecords(n, attrs int) []log.Record {
+	kvs := make([]attribute.KeyValue, attrs)
+	for i := range kvs {
+		key := fmt.Sprintf("key%d", i)
+		if i%3 == 2 {
+			kvs[i] = attribute.Int(key, i)
+		} else {
+			kvs[i] = attribute.String(key, "some value")
+		}
+	}
+	out := make([]log.Record, n)
+	for i := range out {
+		out[i] = logtest.RecordFactory{
+			Timestamp:  time.Unix(1, 0),
+			Body:       attribute.StringValue("request handled"),
+			Attributes: kvs,
+			TraceID:    [16]byte{1},
+			SpanID:     [8]byte{1},
+		}.NewRecord()
+	}
+	return out
 }
