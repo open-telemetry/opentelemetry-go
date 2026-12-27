@@ -26,7 +26,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Changed
 
-- Reduce memory allocations when transforming log records to OTLP in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. (#PR_NUMBER)
+- Reduce memory allocations when transforming log records to OTLP in `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`. (#9887)
 
 ### Fixed
 
