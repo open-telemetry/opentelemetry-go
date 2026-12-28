@@ -517,12 +517,15 @@ func BenchmarkSpanWithAttributesAndProcessor(b *testing.B) {
 			tp := sdktrace.NewTracerProvider(
 				sdktrace.WithSpanProcessor(noopSpanProcessor{}),
 			)
-			b.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+			b.Cleanup(func() {
+				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+				_ = tp.Shutdown(context.Background())
+			})
 			tracer := tp.Tracer("bench")
 			ctx := b.Context()
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				_, span := tracer.Start(ctx, "/foo")
 				span.SetAttributes(attrs...)
 				span.End()

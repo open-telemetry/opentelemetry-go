@@ -163,6 +163,121 @@ func TestRecordingSpanSnapshotAttributesStable(t *testing.T) {
 	assert.Equal(t, int64(1), after.Attributes()[0].Value.AsInt64())
 }
 
+func TestRecordingSpanAttributeDeduplicationBoundaries(t *testing.T) {
+	uniqueAttrs := func(n int) []attribute.KeyValue {
+		attrs := make([]attribute.KeyValue, n)
+		for i := range attrs {
+			attrs[i] = attribute.Int(fmt.Sprintf("key-%d", i), i)
+		}
+		return attrs
+	}
+
+	tests := []struct {
+		name      string
+		calls     [][]attribute.KeyValue
+		wantDirty bool
+		want      map[attribute.Key]int64
+	}{
+		{
+			name:      "16 unique attributes stay clean",
+			calls:     [][]attribute.KeyValue{uniqueAttrs(16)},
+			wantDirty: false,
+		},
+		{
+			name:      "17 unique attributes are marked dirty",
+			calls:     [][]attribute.KeyValue{uniqueAttrs(17)},
+			wantDirty: true,
+		},
+		{
+			name: "unique attributes across calls stay clean",
+			calls: [][]attribute.KeyValue{
+				uniqueAttrs(8),
+				func() []attribute.KeyValue {
+					attrs := uniqueAttrs(16)
+					return attrs[8:]
+				}(),
+			},
+			wantDirty: false,
+		},
+		{
+			name: "duplicate within one call, last value wins",
+			calls: [][]attribute.KeyValue{
+				{attribute.Int("key", 1), attribute.Int("other", 2), attribute.Int("key", 3)},
+			},
+			wantDirty: true,
+			want:      map[attribute.Key]int64{"key": 3, "other": 2},
+		},
+		{
+			name: "duplicate across calls, last value wins",
+			calls: [][]attribute.KeyValue{
+				{attribute.Int("key", 1), attribute.Int("other", 2)},
+				{attribute.Int("key", 3)},
+			},
+			wantDirty: true,
+			want:      map[attribute.Key]int64{"key": 3, "other": 2},
+		},
+		{
+			name: "duplicate at 16 total attributes, linear dedupe",
+			calls: [][]attribute.KeyValue{
+				append(uniqueAttrs(15), attribute.Int("key-0", 100)),
+			},
+			wantDirty: true,
+			want:      map[attribute.Key]int64{"key-0": 100},
+		},
+		{
+			name: "duplicate at 17 total attributes, map dedupe",
+			calls: [][]attribute.KeyValue{
+				append(uniqueAttrs(16), attribute.Int("key-0", 100)),
+			},
+			wantDirty: true,
+			want:      map[attribute.Key]int64{"key-0": 100},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := NewSpanLimits()
+			limits.AttributeCountLimit = 128
+			tp := NewTracerProvider(WithSpanLimits(limits))
+			_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
+			t.Cleanup(func() { span.End() })
+			s := span.(*recordingSpan)
+
+			total := 0
+			for _, call := range tc.calls {
+				s.SetAttributes(call...)
+				total += len(call)
+			}
+			assert.Equal(t, tc.wantDirty, s.attributesDirty)
+
+			attrs := s.Attributes()
+			assert.False(t, s.attributesDirty, "deduplication should clear the dirty flag")
+
+			wantLen := total
+			if tc.want != nil {
+				wantLen = total - 1
+			}
+			require.Len(t, attrs, wantLen)
+
+			got := make(map[attribute.Key]int64, len(attrs))
+			for _, a := range attrs {
+				_, dup := got[a.Key]
+				assert.False(t, dup, "duplicate key %q after deduplication", a.Key)
+				got[a.Key] = a.Value.AsInt64()
+			}
+			for k, v := range tc.want {
+				assert.Equal(t, v, got[k], "last value should win for %q", k)
+			}
+
+			snapshotAttrs := s.snapshot().Attributes()
+			require.Len(t, snapshotAttrs, wantLen)
+			for _, a := range snapshotAttrs {
+				assert.Equal(t, got[a.Key], a.Value.AsInt64())
+			}
+		})
+	}
+}
+
 func TestRecordingSpanAndEndedSnapshotConcurrentSafeAttributes(t *testing.T) {
 	const attrCount = 8_192
 	exporter := NewTestExporter()
