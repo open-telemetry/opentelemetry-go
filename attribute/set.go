@@ -169,8 +169,13 @@ func (l *Set) Iter() Iterator {
 // ToSlice returns the set of attributes belonging to this set, sorted, where
 // keys appear no more than once.
 func (l *Set) ToSlice() []KeyValue {
-	iter := l.Iter()
-	return iter.ToSlice()
+	n := l.Len()
+	if n == 0 {
+		return nil
+	}
+	kvs := make([]KeyValue, n)
+	reflect.Copy(reflect.ValueOf(kvs), l.reflectValue())
+	return kvs
 }
 
 // Equivalent returns a value that may be used as a map key. Equal Distinct

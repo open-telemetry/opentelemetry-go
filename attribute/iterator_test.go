@@ -37,6 +37,32 @@ func TestIterator(t *testing.T) {
 	require.Equal(t, 2, iter.Len())
 }
 
+func TestIteratorToSlice(t *testing.T) {
+	for _, set := range []*attribute.Set{nil, {}, attribute.EmptySet()} {
+		iter := set.Iter()
+		require.Nil(t, iter.ToSlice())
+	}
+
+	for _, n := range []int{2, 11} {
+		t.Run(fmt.Sprintf("Len%d", n), func(t *testing.T) {
+			want := make([]attribute.KeyValue, n)
+			for i := range want {
+				want[i] = attribute.Int(fmt.Sprintf("key%02d", i), i)
+			}
+			set := attribute.NewSet(want...)
+			iter := set.Iter()
+			require.True(t, iter.Next())
+
+			got := iter.ToSlice()
+			require.Equal(t, want, got)
+			require.False(t, iter.Next())
+
+			got[0] = attribute.String("changed", "value")
+			require.Equal(t, want, iter.ToSlice())
+		})
+	}
+}
+
 func TestEmptyIterator(t *testing.T) {
 	lbl := attribute.NewSet()
 	iter := lbl.Iter()
