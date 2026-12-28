@@ -159,11 +159,21 @@ type Stream struct {
 	// If unspecified, [DefaultExemplarReservoirProviderSelector] is used.
 	ExemplarReservoirProviderSelector ExemplarReservoirProviderSelector
 
-	// CardinalityLimit is the maximum number of distinct attribute
-	// combinations retained by the stream's aggregators.
+	// CardinalityLimit is the maximum number of data points the stream
+	// exports per collection, including the overflow data point used for
+	// measurements beyond the limit. It does not bound the attribute sets
+	// retained internally; delta aggregators may keep inactive attribute
+	// sets for reuse.
 	//
-	// A value of zero means the limit is unspecified and the existing
-	// defaults apply. A negative value disables the limit.
+	// A value of zero means the limit is unspecified: the Reader's
+	// cardinality limit selector is used, falling back to the
+	// MeterProvider's limit (see WithCardinalityLimit) and then the default.
+	// A negative value disables the limit.
+	//
+	// Aggregators are cached by stream identity. When views are matched
+	// independently, an earlier view that produces the same stream identity
+	// creates the aggregator, and a later view's limit for that stream has no
+	// effect.
 	CardinalityLimit int
 
 	// enabled controls whether the stream is enabled when configured via

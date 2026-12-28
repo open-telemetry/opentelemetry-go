@@ -798,7 +798,12 @@ func TestOptInWithFinishAndMeterConfigurator(t *testing.T) {
 }
 
 func TestViewCardinalityLimitComposableLastWins(t *testing.T) {
-	const uniqueAttributesCount = 10
+	const (
+		uniqueAttributesCount = 10
+		// providerLimit is below uniqueAttributesCount so a stream that falls
+		// back to the provider limit can be told apart from an unlimited one.
+		providerLimit = 5
+	)
 
 	tests := []struct {
 		name       string
@@ -807,7 +812,7 @@ func TestViewCardinalityLimitComposableLastWins(t *testing.T) {
 	}{
 		{
 			name:       "last positive limit wins",
-			limits:     []int{5, 3},
+			limits:     []int{4, 3},
 			wantPoints: 3,
 		},
 		{
@@ -827,6 +832,7 @@ func TestViewCardinalityLimitComposableLastWins(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			opts := []sdkmetric.Option{
 				sdkmetric.WithReader(reader),
+				sdkmetric.WithCardinalityLimit(providerLimit),
 				x.WithViewMatchingMode(x.ViewMatchingModeComposable),
 			}
 			for _, limit := range tt.limits {
@@ -854,4 +860,39 @@ func TestViewCardinalityLimitComposableLastWins(t *testing.T) {
 			assert.Len(t, sumData.DataPoints, tt.wantPoints, "unexpected number of data points")
 		})
 	}
+}
+
+func TestViewCardinalityLimitComposableStreamGroups(t *testing.T) {
+	const uniqueAttributesCount = 10
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(reader),
+		x.WithViewMatchingMode(x.ViewMatchingModeComposable),
+		x.WithView(x.NewView(sdkmetric.Instrument{Name: "metric"}, x.Stream{Name: "a"})),
+		x.WithView(x.NewView(sdkmetric.Instrument{Name: "metric"}, x.Stream{Name: "b"})),
+		// Shared limit applied to every stream group.
+		x.WithView(x.NewView(sdkmetric.Instrument{Name: "metric"}, x.Stream{CardinalityLimit: 3})),
+		// Later override that only targets stream "b".
+		x.WithView(x.NewView(sdkmetric.Instrument{Name: "metric"}, x.Stream{Name: "b", CardinalityLimit: 5})),
+	)
+
+	counter, err := mp.Meter("test-meter").Int64Counter("metric")
+	require.NoError(t, err, "failed to create counter")
+
+	for i := range uniqueAttributesCount {
+		counter.Add(t.Context(), 1, metric.WithAttributes(attribute.Int("key", i)))
+	}
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &rm), "failed to collect metrics")
+	require.Len(t, rm.ScopeMetrics, 1, "expected 1 ScopeMetrics")
+
+	got := make(map[string]int)
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		sumData, ok := m.Data.(metricdata.Sum[int64])
+		require.True(t, ok, "expected metricdata.Sum[int64] for %q", m.Name)
+		got[m.Name] = len(sumData.DataPoints)
+	}
+	assert.Equal(t, map[string]int{"a": 3, "b": 5}, got, "unexpected data points per stream")
 }

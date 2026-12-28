@@ -42,11 +42,14 @@ type Stream struct {
 	//
 	// If unspecified, [sdkmetric.DefaultExemplarReservoirProviderSelector] is used.
 	ExemplarReservoirProviderSelector sdkmetric.ExemplarReservoirProviderSelector
-	// CardinalityLimit is the maximum number of distinct attribute
-	// combinations retained by the stream's aggregators.
+	// CardinalityLimit is the maximum number of data points the stream
+	// exports per collection, including the overflow data point. It does not
+	// bound the attribute sets retained internally.
 	//
-	// A value of zero means the limit is unspecified and the existing
-	// defaults apply. A negative value disables the limit.
+	// A value of zero means the limit is unspecified and the Reader, then
+	// MeterProvider, limits apply. A negative value disables the limit. In
+	// composable mode the last non-zero limit among the views matching a
+	// stream wins.
 	CardinalityLimit int
 	// Enabled controls whether the stream is enabled.
 	//
