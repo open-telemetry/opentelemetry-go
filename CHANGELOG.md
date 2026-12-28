@@ -11,7 +11,7 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ### Changed
 
-- Speed up `Set.ToSlice` and `Iterator.ToSlice` in `go.opentelemetry.io/otel/attribute` by copying attributes in bulk.
+- Speed up `Set.ToSlice` and `Iterator.ToSlice` in `go.opentelemetry.io/otel/attribute` by copying attributes in bulk. (#9888)
 
 ### Removed
 
