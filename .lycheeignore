@@ -56,3 +56,6 @@ http://go\.opentelemetry\.io/test
 https://pkg\.go\.dev/go\.opentelemetry\.io/otel/auto/sdk$
 # Host with userinfo split across a Go string concatenation in OTLP envconfig tests.
 https?://user/?
+# Fake endpoints used in otlploggrpc config_test.go tests
+https?://ignored:9090.*
+https?://test(:8080)?/.*
