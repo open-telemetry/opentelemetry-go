@@ -702,7 +702,7 @@ func hasAttributesExemplars[T int64 | float64](
 	exemplar metricdata.Exemplar[T],
 	attrs ...attribute.KeyValue,
 ) (reasons []string) {
-	s := attribute.NewSet(exemplar.FilteredAttributes...)
+	s := attribute.NewSet(slices.Clone(exemplar.FilteredAttributes)...)
 	for _, attr := range attrs {
 		val, ok := s.Value(attr.Key)
 		if !ok {

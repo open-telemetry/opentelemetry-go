@@ -1289,6 +1289,23 @@ func TestAssertAggregationsEqual(t *testing.T) {
 	assert.Empty(t, r, "value should be ignored: %v == %v", summaryA, summaryD)
 }
 
+func TestAssertHasAttributesPreservesExemplarAttributes(t *testing.T) {
+	attrs := []attribute.KeyValue{
+		attribute.String("z", "first"),
+		attribute.String("z", "last"),
+		attribute.String("a", "value"),
+	}
+	want := append([]attribute.KeyValue(nil), attrs...)
+
+	intExemplar := metricdata.Exemplar[int64]{FilteredAttributes: attrs}
+	assert.True(t, AssertHasAttributes(t, intExemplar, attribute.String("z", "last")))
+	assert.Equal(t, want, attrs)
+
+	floatExemplar := metricdata.Exemplar[float64]{FilteredAttributes: attrs}
+	assert.True(t, AssertHasAttributes(t, floatExemplar, attribute.String("a", "value")))
+	assert.Equal(t, want, attrs)
+}
+
 func TestAssertAttributes(t *testing.T) {
 	AssertHasAttributes(t, minFloat64A, attribute.Bool("A", true)) // No-op, always pass.
 	AssertHasAttributes(t, exemplarInt64A, attribute.Bool("filter A", true))
