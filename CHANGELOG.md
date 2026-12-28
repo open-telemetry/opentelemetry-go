@@ -9,6 +9,12 @@ with further details in the [versioning policy](VERSIONING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Speed up span attribute handling in `go.opentelemetry.io/otel/sdk/trace`.
+  Scalar attributes skip normalization when no attribute value length limit is set,
+  and spans with up to 16 unique attribute keys skip de-duplication when read.
+
 ### Removed
 
 - Remove the deprecated `go.opentelemetry.io/otel/log/global` module and package from the repository.
