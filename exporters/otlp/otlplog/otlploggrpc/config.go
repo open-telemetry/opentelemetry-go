@@ -430,7 +430,7 @@ func loadInsecureFromEnv(keys []string) resolver[bool] {
 				insecure := strings.EqualFold(value, "true")
 				if !insecure && !strings.EqualFold(value, "false") {
 					otel.Handle(
-						fmt.Errorf("invalid %s value %q: expected \"true\" or \"false\", using false", key, value),
+						fmt.Errorf("invalid value for %s: invalid boolean, using false", key),
 					)
 				}
 				return newSetting(insecure)
