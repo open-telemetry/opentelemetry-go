@@ -49,7 +49,8 @@ type Stream struct {
 	// A value of zero means the limit is unspecified and the Reader, then
 	// MeterProvider, limits apply. A negative value disables the limit. In
 	// composable mode the last non-zero limit among the views matching a
-	// stream wins.
+	// stream wins, but only for a newly created aggregator; an existing
+	// aggregator for the same stream identity keeps its original limit.
 	CardinalityLimit int
 	// Enabled controls whether the stream is enabled.
 	//
