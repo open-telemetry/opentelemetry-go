@@ -68,8 +68,9 @@ func newHTTPClient(ctx context.Context, cfg config) (*client, error) {
 		// timeout is applied only for the client constructed here.
 		exportTimeout = cfg.timeout.Value
 		hc = &http.Client{
-			Transport: ourTransport,
-			Timeout:   exportTimeout,
+			Transport:     ourTransport,
+			Timeout:       exportTimeout,
+			CheckRedirect: checkRedirect,
 		}
 
 		if cfg.tlsCfg.Value != nil || cfg.proxy.Value != nil {
@@ -328,6 +329,24 @@ func (c *httpClient) newRequest(ctx context.Context, body []byte) (request, erro
 	}
 
 	return req, nil
+}
+
+// checkRedirect follows only a redirect that stays on the configured endpoint
+// host without downgrading an HTTPS endpoint to plain HTTP. Any other target
+// would receive the telemetry payload along with the configured headers, which
+// commonly carry collector credentials.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	orig := via[0].URL
+	if req.URL.Host != orig.Host || (orig.Scheme == "https" && req.URL.Scheme != "https") {
+		return fmt.Errorf(
+			"refusing redirect to %s: outside the configured endpoint %s",
+			req.URL.Redacted(), orig.Redacted(),
+		)
+	}
+	return nil
 }
 
 // bodyReader returns a closure returning a new reader for buf.

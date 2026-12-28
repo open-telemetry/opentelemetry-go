@@ -49,6 +49,9 @@ with further details in the [versioning policy](VERSIONING.md).
   The value of `OTEL_BSP_MAX_QUEUE_SIZE` or `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, or the default, is used instead. (#9758)
 - Warn about and ignore an unsupported `OTEL_EXPORTER_OTLP_PROTOCOL` or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` value in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` and `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, and interpret these variables case-insensitively in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`. (#9769)
   Previously, `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp` used `http/protobuf` for an unsupported value, so a misspelled `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` overrode a valid `OTEL_EXPORTER_OTLP_PROTOCOL`.
+- Follow only the redirects that stay on the configured endpoint host without downgrading HTTPS to plain HTTP in `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp`, `go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp`, and `go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp`.
+  A redirect to any other target previously resent the telemetry payload together with the headers set by `WithHeaders` or `OTEL_EXPORTER_OTLP_HEADERS`, which commonly carry collector credentials. It is now reported as an export failure.
+  A client passed to `WithHTTPClient` keeps its own redirect policy.
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable -->
