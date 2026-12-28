@@ -271,6 +271,34 @@ func (s *recordingSpan) SetAttributes(attributes ...attribute.KeyValue) {
 
 	// Otherwise, add without deduplication. When attributes are read they
 	// will be deduplicated, optimizing the operation.
+	//
+	// For a small total, checking for duplicate keys here is cheaper than
+	// hashing every key into a map when the attributes are read, and lets
+	// the read path skip deduplication entirely when keys are unique.
+	unique := false
+	if !s.attributesDirty && len(s.attributes)+len(attributes) <= 16 {
+		unique = true
+	outer:
+		for i, a := range attributes {
+			if !a.Valid() {
+				continue
+			}
+			for _, e := range s.attributes {
+				if e.Key == a.Key {
+					unique = false
+					break outer
+				}
+			}
+			for _, e := range attributes[:i] {
+				if e.Valid() && e.Key == a.Key {
+					unique = false
+					break outer
+				}
+			}
+		}
+	}
+	depthLimit := s.tracer.provider.spanLimits.AttributeValueDepthLimit
+	lengthLimit := s.tracer.provider.spanLimits.AttributeValueLengthLimit
 	s.attributes = slices.Grow(s.attributes, len(attributes))
 	for _, a := range attributes {
 		if !a.Valid() {
@@ -278,13 +306,14 @@ func (s *recordingSpan) SetAttributes(attributes ...attribute.KeyValue) {
 			s.addDroppedAttr(1)
 			continue
 		}
-		a = normAttr(
-			a,
-			s.tracer.provider.spanLimits.AttributeValueDepthLimit,
-			s.tracer.provider.spanLimits.AttributeValueLengthLimit,
-		)
+		if lengthLimit >= 0 || a.Value.Type() == attribute.SLICE ||
+			a.Value.Type() == attribute.MAP {
+			a = normAttr(a, depthLimit, lengthLimit)
+		}
 		s.attributes = append(s.attributes, a)
-		s.attributesDirty = true
+		if !unique {
+			s.attributesDirty = true
+		}
 	}
 }
 
@@ -389,6 +418,9 @@ func normAttr(attr attribute.KeyValue, depthLimit, lengthLimit int) attribute.Ke
 		} else {
 			attr, _, _ = attrnorm.KeyValueDedupLimitDepth(attr, depthLimit)
 		}
+	}
+	if lengthLimit < 0 {
+		return attr
 	}
 	return attrnorm.Truncate(lengthLimit, attr)
 }
@@ -660,6 +692,29 @@ func (s *recordingSpan) dedupeAttrs() {
 		return
 	}
 	s.ensureAttrsWritable(len(s.attributes))
+	if len(s.attributes) <= 16 {
+		// Most spans carry few attributes. A linear scan avoids hashing
+		// every key and allocating a map; the quadratic term is bounded
+		// by the threshold.
+		unique := s.attributes[:0]
+		for _, a := range s.attributes {
+			found := false
+			for i := range unique {
+				if unique[i].Key == a.Key {
+					unique[i] = a
+					found = true
+					break
+				}
+			}
+			if !found {
+				unique = append(unique, a)
+			}
+		}
+		clear(s.attributes[len(unique):])
+		s.attributes = unique
+		s.attributesDirty = false
+		return
+	}
 	// Do not set a capacity when creating this map. Benchmark testing has
 	// showed this to only add unused memory allocations in general use.
 	exists := make(map[attribute.Key]int, len(s.attributes))

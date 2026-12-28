@@ -503,3 +503,33 @@ func BenchmarkSpanProcessorDispatch(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkSpanWithAttributesAndProcessor measures span creation with
+// attributes when a span processor is registered, so ending the span
+// snapshots (and deduplicates) its attributes.
+func BenchmarkSpanWithAttributesAndProcessor(b *testing.B) {
+	for _, n := range []int{4, 8, 16} {
+		attrs := make([]attribute.KeyValue, n)
+		for i := range attrs {
+			attrs[i] = attribute.String(fmt.Sprintf("key%d", i), "value")
+		}
+		b.Run(fmt.Sprintf("attrs=%d", n), func(b *testing.B) {
+			tp := sdktrace.NewTracerProvider(
+				sdktrace.WithSpanProcessor(noopSpanProcessor{}),
+			)
+			b.Cleanup(func() {
+				//nolint:usetesting // required to avoid getting a canceled context at cleanup.
+				_ = tp.Shutdown(context.Background())
+			})
+			tracer := tp.Tracer("bench")
+			ctx := b.Context()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, span := tracer.Start(ctx, "/foo")
+				span.SetAttributes(attrs...)
+				span.End()
+			}
+		})
+	}
+}
