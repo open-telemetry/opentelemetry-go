@@ -185,8 +185,8 @@ func TestMeterProviderCardinalityLimit(t *testing.T) {
 		{
 			name:                  "default limit",
 			options:               nil,
-			uniqueAttributesCount: defaultCardinalityLimit + 5,
-			wantDataPoints:        defaultCardinalityLimit,
+			uniqueAttributesCount: DefaultCardinalityLimit + 5,
+			wantDataPoints:        DefaultCardinalityLimit,
 			wantOverflowPoints:    1,
 		},
 		{
