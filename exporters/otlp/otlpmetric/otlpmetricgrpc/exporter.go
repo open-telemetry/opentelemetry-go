@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"sync/atomic"
 
 	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	"google.golang.org/grpc/codes"
@@ -24,9 +24,11 @@ import (
 
 // Exporter is a OpenTelemetry metric Exporter using gRPC.
 type Exporter struct {
-	// Ensure synchronous access to the client across all functionality.
-	clientMu sync.Mutex
-	client   interface {
+	// clientSem is a one-slot semaphore that ensures synchronous access to the
+	// client across all functionality. Unlike a mutex, Shutdown can stop
+	// waiting for it when its context is done.
+	clientSem chan struct{}
+	client    interface {
 		uploadMetrics(context.Context, *metricpb.ResourceMetrics) (codes.Code, error)
 		Shutdown(context.Context) error
 	}
@@ -34,7 +36,14 @@ type Exporter struct {
 	temporalitySelector metric.TemporalitySelector
 	aggregationSelector metric.AggregationSelector
 
-	shutdownOnce sync.Once
+	// shutdownStarted is set by the first call to Shutdown. shutdownDone is
+	// closed when that call has finished.
+	shutdownStarted atomic.Bool
+	shutdownDone    chan struct{}
+
+	// stop is closed to abort an in-flight export when the context passed to
+	// Shutdown is done before that export completes.
+	stop chan struct{}
 
 	// Self-observability metrics
 	inst *observ.Instrumentation
@@ -67,7 +76,11 @@ func newExporter(c *client, cfg oconf.Config) (*Exporter, error) {
 	}
 
 	return &Exporter{
-		client: c,
+		clientSem: make(chan struct{}, 1),
+		client:    c,
+		stop:      make(chan struct{}),
+
+		shutdownDone: make(chan struct{}),
 
 		temporalitySelector: ts,
 		aggregationSelector: as,
@@ -103,9 +116,19 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 	defer func() { op.End(upErr, code) }()
 
 	// Best effort upload of transformable metrics.
-	e.clientMu.Lock()
-	code, upErr = e.client.uploadMetrics(ctx, otlpRm)
-	e.clientMu.Unlock()
+	e.clientSem <- struct{}{}
+	select {
+	case <-e.stop:
+		// Shutdown's context expired and it closed stop. Return errShutdown
+		// rather than the context.Canceled that Shutdown used to abort an
+		// earlier export, which this export did not cause.
+		upErr = errShutdown
+	default:
+		uploadCtx, release := e.cancelOnStop(ctx)
+		code, upErr = e.client.uploadMetrics(uploadCtx, otlpRm)
+		release()
+	}
+	<-e.clientSem
 
 	if upErr != nil {
 		if err == nil {
@@ -115,6 +138,20 @@ func (e *Exporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) e
 		return fmt.Errorf("failed to upload incomplete metrics (%w): %w", err, upErr)
 	}
 	return err
+}
+
+// cancelOnStop returns a copy of ctx that is also canceled when stop is
+// closed. The returned function releases the associated resources.
+func (e *Exporter) cancelOnStop(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-e.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 // ForceFlush flushes any metric data held by an exporter.
@@ -134,17 +171,57 @@ func (*Exporter) ForceFlush(ctx context.Context) error {
 // This method returns an error if called after Shutdown.
 // This method returns an error if the method is canceled by the passed context.
 //
+// Shutdown waits for an in-flight Export to complete. If ctx is done first,
+// that Export is canceled and the context error is returned once the Exporter
+// has released its resources. Shutdown cannot release them until that Export
+// returns, so it can still block past ctx if the in-flight upload does not
+// honor cancellation.
+//
+// A Shutdown call made while another is in progress waits for it to finish, or
+// returns its own context error if ctx is done first.
+//
 // This method is safe to call concurrently.
 func (e *Exporter) Shutdown(ctx context.Context) error {
-	err := errShutdown
-	e.shutdownOnce.Do(func() {
-		e.clientMu.Lock()
-		client := e.client
-		e.client = shutdownClient{}
-		e.clientMu.Unlock()
-		err = client.Shutdown(ctx)
-	})
-	return err
+	if e.shutdownStarted.Swap(true) {
+		// Check shutdownDone first: if it and ctx.Done() are both ready, the
+		// select below picks at random and could report ctx.Err() for a
+		// shutdown that has already finished.
+		select {
+		case <-e.shutdownDone:
+			return errShutdown
+		default:
+		}
+		// Another call is shutting down. Wait for it, but not past ctx.
+		select {
+		case <-e.shutdownDone:
+			return errShutdown
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	defer close(e.shutdownDone)
+
+	// Try to acquire the semaphore before looking at ctx: if both are ready, a
+	// single select picks at random and could cancel an export needlessly.
+	select {
+	case e.clientSem <- struct{}{}:
+	default:
+		// An export is in flight. Wait for it, but cancel it if ctx is done
+		// first.
+		select {
+		case e.clientSem <- struct{}{}:
+		case <-ctx.Done():
+			// Only the first Shutdown call gets here, so stop is closed once.
+			close(e.stop)
+			// The client cannot be released until the canceled export returns
+			// and gives up the semaphore.
+			e.clientSem <- struct{}{}
+		}
+	}
+	client := e.client
+	e.client = shutdownClient{}
+	<-e.clientSem
+	return client.Shutdown(ctx)
 }
 
 var errShutdown = errors.New("gRPC exporter is shutdown")

@@ -380,7 +380,7 @@ func TestWithCardinalityLimit(t *testing.T) {
 	}{
 		{
 			name:          "default limit",
-			expectedLimit: defaultCardinalityLimit,
+			expectedLimit: DefaultCardinalityLimit,
 		},
 		{
 			name:          "cardinality limit from option",
