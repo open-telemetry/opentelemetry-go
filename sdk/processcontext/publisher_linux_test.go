@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -349,9 +350,24 @@ func TestNextTSForcedIncrement(t *testing.T) {
 	assert.Equal(t, future+2, ts2, "must keep incrementing")
 }
 
+// stubMemfd backs memfdCreateFunc with a temporary file. Tests of the memfd
+// error paths then do not depend on kernel support for memfd_create.
+func stubMemfd(t *testing.T) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "memfd")
+	orig := memfdCreateFunc
+	memfdCreateFunc = func(_ string, _ int) (int, error) {
+		// Return a raw descriptor because allocMapping closes it.
+		return unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC, 0o600)
+	}
+	t.Cleanup(func() { memfdCreateFunc = orig })
+}
+
 // TestAllocMappingFtruncateError exercises the ftruncate-failure branch in
 // allocMapping by injecting a ftruncate error.
 func TestAllocMappingFtruncateError(t *testing.T) {
+	stubMemfd(t)
+
 	orig := ftruncateFunc
 	ftruncateFunc = func(_ int, _ int64) error { return unix.ENOSPC }
 	defer func() { ftruncateFunc = orig }()
@@ -364,6 +380,8 @@ func TestAllocMappingFtruncateError(t *testing.T) {
 // TestAllocMappingMmapMemfdError exercises the mmap-failure branch in
 // allocMapping when memfd is available.
 func TestAllocMappingMmapMemfdError(t *testing.T) {
+	stubMemfd(t)
+
 	orig := mmapFunc
 	mmapFunc = func(_ int, _ int64, _, _, _ int) ([]byte, error) {
 		return nil, unix.ENOMEM
