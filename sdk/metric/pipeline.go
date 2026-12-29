@@ -474,6 +474,9 @@ func (i *inserter[N]) composableInstrument(cfg streamConfig[N], matches []Stream
 			if s.enabled != nil {
 				resolved.enabled = s.enabled
 			}
+			if s.CardinalityLimit != 0 {
+				resolved.CardinalityLimit = s.CardinalityLimit
+			}
 		}
 
 		resolved.Aggregation = resolveAggregation(inst, groupStreams)
@@ -642,7 +645,7 @@ func (i *inserter[N]) cachedAggregator( // nolint:revive // optIn is not a contr
 		b.Filter = stream.AttributeFilter
 		// A value less than or equal to zero will disable the aggregation
 		// limits for the builder (an all the created aggregates).
-		b.AggregationLimit = i.getCardinalityLimit(kind)
+		b.AggregationLimit = i.getCardinalityLimit(kind, stream.CardinalityLimit)
 		funcs, err := newAggregation(b, stream.Aggregation, kind)
 		if err != nil {
 			return aggVal[N]{Err: err}
@@ -679,11 +682,16 @@ func (i *inserter[N]) cachedAggregator( // nolint:revive // optIn is not a contr
 	return cv
 }
 
-// getCardinalityLimit returns the cardinality limit for the given instrument kind.
-// When the reader's selector returns fallback = true, the pipeline's global
-// limit is used, then the default if global is unset. When fallback is false,
-// the selector's limit is used (0 or less means unlimited).
-func (i *inserter[N]) getCardinalityLimit(kind InstrumentKind) int {
+// getCardinalityLimit returns the cardinality limit for the given instrument
+// kind and stream. A non-zero stream limit takes precedence over the reader
+// selector and the pipeline's global limit. When the reader's selector returns
+// fallback = true, the pipeline's global limit is used, then the default if
+// global is unset. When fallback is false, the selector's limit is used (0 or
+// less means unlimited).
+func (i *inserter[N]) getCardinalityLimit(kind InstrumentKind, streamLimit int) int {
+	if streamLimit != 0 {
+		return streamLimit
+	}
 	limit, fallback := i.pipeline.reader.cardinalityLimit(kind)
 	if fallback {
 		return i.pipeline.cardinalityLimit

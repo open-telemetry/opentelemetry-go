@@ -159,6 +159,30 @@ type Stream struct {
 	// If unspecified, [DefaultExemplarReservoirProviderSelector] is used.
 	ExemplarReservoirProviderSelector ExemplarReservoirProviderSelector
 
+	// CardinalityLimit is the maximum number of data points the stream
+	// exports per collection, including the overflow data point used for
+	// measurements beyond the limit. It does not bound the attribute sets
+	// retained internally; delta aggregators may keep inactive attribute
+	// sets for reuse.
+	//
+	// A value of zero means the limit is unspecified, and the Reader's
+	// cardinality limit selector decides the limit. If the selector returns
+	// fallback true, the MeterProvider limit is used (see
+	// WithCardinalityLimit). That limit is [DefaultCardinalityLimit] only
+	// when WithCardinalityLimit is not used; setting it to zero or a
+	// negative value disables the limit instead of restoring the default.
+	// If the selector returns fallback false, its limit is used directly,
+	// so (0, false) means no limit and does not fall through to the
+	// MeterProvider. A negative CardinalityLimit disables the limit.
+	//
+	// Aggregators are cached by stream identity in both independent and
+	// composable view matching, and an aggregator's limit is set when it is
+	// created. If another view or instrument later resolves to the same
+	// stream identity, the existing aggregator keeps its original limit.
+	// This includes an aggregator first created for a default stream, when
+	// no views matched the instrument that created it.
+	CardinalityLimit int
+
 	// enabled controls whether the stream is enabled when configured via
 	// experimental views in go.opentelemetry.io/otel/sdk/metric/x.
 	enabled *bool

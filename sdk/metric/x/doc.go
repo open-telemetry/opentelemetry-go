@@ -19,13 +19,12 @@
 //     unspecified; a direct View function can explicitly alter or zero
 //     Description and Unit by returning different values.
 //   - Scalar properties (Description, Unit, ExemplarReservoirProviderSelector,
-//     Enabled) follow last-wins precedence among matching views.
+//     CardinalityLimit, Enabled) follow last-wins precedence among matching
+//     views. A zero CardinalityLimit is ignored, and a negative limit disables
+//     the cardinality limit for the stream.
 //   - Aggregations follow last-wins precedence. If an invalid or incompatible
 //     aggregation is specified, the SDK logs an error and falls back to
 //     preceding matching views or the reader default.
-//   - Per-view cardinality limits (aggregation_cardinality_limit) are not yet
-//     supported on [go.opentelemetry.io/otel/sdk/metric.Stream]; cardinality
-//     limits continue to be configured at the Reader or MeterProvider level.
 //   - Attribute filters across matching views in a group are combined using logical
 //     AND. If no matching view in the group specifies an AttributeFilter, any
 //     instrument-level default attributes (e.g. from WithDefaultAttributes) act as
