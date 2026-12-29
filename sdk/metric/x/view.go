@@ -47,10 +47,16 @@ type Stream struct {
 	// bound the attribute sets retained internally.
 	//
 	// A value of zero means the limit is unspecified and the Reader, then
-	// MeterProvider, limits apply. A negative value disables the limit. In
-	// composable mode the last non-zero limit among the views matching a
-	// stream wins, but only for a newly created aggregator; an existing
-	// aggregator for the same stream identity keeps its original limit.
+	// MeterProvider, limits apply. A negative value disables the limit.
+	// In composable mode, the last non-zero limit among the views matching a
+	// stream determines the limit for that stream.
+	//
+	// In both independent and composable mode, aggregators are cached by
+	// stream identity. The selected limit only applies when a new aggregator
+	// is created. If an aggregator already exists for the same stream
+	// identity, it keeps its original limit. For example, a later negative
+	// limit does not remove the limit of an existing aggregator. This applies
+	// even if the existing aggregator was created for a default stream.
 	CardinalityLimit int
 	// Enabled controls whether the stream is enabled.
 	//
