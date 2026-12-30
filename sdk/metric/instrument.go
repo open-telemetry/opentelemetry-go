@@ -124,7 +124,8 @@ func (i Instrument) matchesUnit(other Instrument) bool {
 func (i Instrument) matchesScope(other Instrument) bool {
 	return (i.Scope.Name == "" || i.Scope.Name == other.Scope.Name) &&
 		(i.Scope.Version == "" || i.Scope.Version == other.Scope.Version) &&
-		(i.Scope.SchemaURL == "" || i.Scope.SchemaURL == other.Scope.SchemaURL)
+		(i.Scope.SchemaURL == "" || i.Scope.SchemaURL == other.Scope.SchemaURL) &&
+		(i.Scope.Attributes.Len() == 0 || i.Scope.Attributes.Equals(&other.Scope.Attributes))
 }
 
 // Stream describes the stream of data an instrument produces.
