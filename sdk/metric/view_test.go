@@ -35,6 +35,35 @@ func scope(name, ver, url string) instrumentation.Scope {
 	return instrumentation.Scope{Name: name, Version: ver, SchemaURL: url}
 }
 
+func TestNewViewScopeAttributes(t *testing.T) {
+	internal := attribute.NewSet(attribute.String("audience", "internal"))
+	public := attribute.NewSet(attribute.String("audience", "public"))
+	extra := attribute.NewSet(attribute.String("audience", "internal"), attribute.String("region", "east"))
+	for _, name := range []string{"requests", "req*"} {
+		t.Run(name, func(t *testing.T) {
+			view := NewView(Instrument{Name: name, Scope: instrumentation.Scope{Attributes: internal}}, Stream{})
+			for _, tc := range []struct {
+				name  string
+				attrs attribute.Set
+				want  bool
+			}{
+				{"equal", internal, true},
+				{"different", public, false},
+				{"extra", extra, false},
+				{"empty", attribute.Set{}, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					_, matched := view(Instrument{Name: "requests", Scope: instrumentation.Scope{Attributes: tc.attrs}})
+					assert.Equal(t, tc.want, matched)
+				})
+			}
+		})
+	}
+	view := NewView(Instrument{Name: "requests"}, Stream{})
+	_, matched := view(Instrument{Name: "requests", Scope: instrumentation.Scope{Attributes: public}})
+	assert.True(t, matched)
+}
+
 func testNewViewMatchName() func(t *testing.T) {
 	tests := []struct {
 		name     string
