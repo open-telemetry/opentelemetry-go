@@ -106,10 +106,13 @@ func NewBatchSpanProcessor(exporter SpanExporter, options ...BatchSpanProcessorO
 		opt(&o)
 	}
 	// Negative sizes would make the queue and batch allocations below panic.
+	// A zero MaxQueueSize is valid (unbuffered queue), but a zero
+	// MaxExportBatchSize would export every span on its own, so it falls
+	// back like a negative size (matching the environment variable).
 	if o.MaxQueueSize < 0 {
 		o.MaxQueueSize = maxQueueSize
 	}
-	if o.MaxExportBatchSize < 0 {
+	if o.MaxExportBatchSize <= 0 {
 		o.MaxExportBatchSize = maxExportBatchSize
 	}
 	bsp := &batchSpanProcessor{
@@ -266,9 +269,9 @@ func WithMaxQueueSize(size int) BatchSpanProcessorOption {
 // WithMaxExportBatchSize returns a BatchSpanProcessorOption that configures
 // the maximum export batch size allowed for a BatchSpanProcessor.
 //
-// If size is negative, the value of the OTEL_BSP_MAX_EXPORT_BATCH_SIZE
-// environment variable is used, or the default if that is not set or
-// invalid.
+// If size is zero or negative, the value of the
+// OTEL_BSP_MAX_EXPORT_BATCH_SIZE environment variable is used, or the
+// default if that is not set or invalid.
 func WithMaxExportBatchSize(size int) BatchSpanProcessorOption {
 	return func(o *BatchSpanProcessorOptions) {
 		o.MaxExportBatchSize = size
