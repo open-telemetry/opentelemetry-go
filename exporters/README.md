@@ -19,7 +19,10 @@ The following exporter packages are provided with the following OpenTelemetry si
 | [go.opentelemetry.io/otel/exporters/stdout/stdoutlog](./stdout/stdoutlog)                             |   ✓  |         |        |
 | [go.opentelemetry.io/otel/exporters/stdout/stdoutmetric](./stdout/stdoutmetric)                       |      |   ✓     |        |
 | [go.opentelemetry.io/otel/exporters/stdout/stdouttrace](./stdout/stdouttrace)                         |      |         |   ✓    |
-| [go.opentelemetry.io/otel/exporters/zipkin](./zipkin)                                                 |      |         |   ✓    |
+| [go.opentelemetry.io/otel/exporters/zipkin](./zipkin) (deprecated)                                    |      |         |   ✓    |
+
+`go.opentelemetry.io/otel/exporters/zipkin` is deprecated.
+Migrate to [OTLP](./otlp/); see [Deprecating Zipkin Exporter](https://opentelemetry.io/blog/2025/deprecating-zipkin-exporters/) for details and timeline.
 
 See the [OpenTelemetry registry] for 3rd-party exporters compatible with this project.
 

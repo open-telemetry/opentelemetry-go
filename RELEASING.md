@@ -112,7 +112,7 @@ Update go.mod for submodules to depend on the new release which will happen in t
    - Make sure the new section is under the comment for released section, like `<!-- Released section -->`, so it is protected from being overwritten in the future.
    - Update all the appropriate links at the bottom.
 
-4. Push the changes to upstream and create a Pull Request on GitHub.
+4. Push the pre-release branch to your personal fork (not `upstream`) and create a Pull Request on GitHub.
     Be sure to include the curated changes from the [Changelog](./CHANGELOG.md) in the description.
 
 ## Tag

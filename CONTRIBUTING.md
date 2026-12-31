@@ -97,20 +97,21 @@ git remote add <YOUR_FORK> git@github.com:<YOUR_GITHUB_USERNAME>/opentelemetry-g
 ```
 
 Check out a new branch, make modifications, run linters and tests, update
-`CHANGELOG.md`, and push the branch to your fork:
+`CHANGELOG.md` for user-visible changes, and push the branch to your fork:
 
 ```sh
 git checkout -b <YOUR_BRANCH_NAME>
 # edit files
-# update changelog
+# update CHANGELOG.md if the change is user-visible
 make precommit
 git add -p
 git commit
 git push <YOUR_FORK> <YOUR_BRANCH_NAME>
 ```
 
-Open a pull request against the main `opentelemetry-go` repo. Be sure to add the pull
-request ID to the entry you added to `CHANGELOG.md`.
+Open a pull request against the main `opentelemetry-go` repo.
+If you added an entry to `CHANGELOG.md`, include the pull request ID at the end of the entry (for example, `(#1234)`).
+Leave `CHANGELOG.md` untouched for changes that do not affect user-visible behavior (such as documentation-only, example, test-only, or routine dependency update pull requests); add `[chore]` to the PR title (or rely on a triager or maintainer to apply the `Skip Changelog` or `dependencies` label) to skip the changelog check.
 
 Avoid rebasing and force-pushing to your branch to facilitate reviewing the pull request.
 Rewriting Git history makes it difficult to keep track of iterations during code review.
@@ -1120,21 +1121,39 @@ See [stdouttrace exporter example](./exporters/stdout/stdouttrace/internal/gen.g
 
 #### Testing
 
-Use deterministic testing with isolated state:
+Use deterministic testing with isolated global state:
 
 ```go
+var initMeterProviderOnce sync.Once
+
+func setMeterProvider(t testing.TB, mp metric.MeterProvider) {
+	t.Helper()
+	orig := otel.GetMeterProvider()
+	initMeterProviderOnce.Do(func() {
+		// Bind the initial delegating MeterProvider to a stateless no-op so
+		// restoring orig does not leave it delegating to a test-scoped mp.
+		otel.SetMeterProvider(noop.NewMeterProvider())
+	})
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() { otel.SetMeterProvider(orig) })
+}
+
 func TestObservability(t *testing.T) {
-	// Restore state after test to ensure this does not affect other tests.
-    prev := otel.GetMeterProvider()
-    t.Cleanup(func() { otel.SetMeterProvider(prev) })
+	// Disable observability while creating the test reader so ManualReader
+	// does not attach self-observability metrics to the prior global provider.
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "false")
 
-    // Isolate the meter provider for deterministic testing
-    reader := metric.NewManualReader()
-    meterProvider := metric.NewMeterProvider(metric.WithReader(reader))
-    otel.SetMeterProvider(meterProvider)
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	// Register Shutdown before setMeterProvider so t.Cleanup (LIFO) restores
+	// the global MeterProvider before shutting down meterProvider.
+	t.Cleanup(func() {
+		assert.NoError(t, meterProvider.Shutdown(context.WithoutCancel(t.Context())))
+	})
+	setMeterProvider(t, meterProvider)
 
-	// Use t.Setenv to ensure environment variable is restored after test.
-    t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
+	// Enable observability only after the test MeterProvider is installed.
+	t.Setenv("OTEL_GO_X_OBSERVABILITY", "true")
 
 	// Reset component ID counter to ensure deterministic component names.
 	componentIDCounter.Store(0)
@@ -1143,7 +1162,10 @@ func TestObservability(t *testing.T) {
 }
 ```
 
-Test order should not affect results.
+The default global `MeterProvider` delegates only on the first `otel.SetMeterProvider` call, so saving and restoring `otel.GetMeterProvider()` directly without pre-binding it to a stateless no-op leaves it bound to the test or shut-down provider.
+Tests that specifically exercise one-time global delegation must run in an isolated subprocess (see [`sdk/metric/util_test.go`](./sdk/metric/util_test.go)).
+
+Test order should not affect results; verify with `go test -shuffle=on`.
 Ensure that any global state (e.g. component ID counters) is reset between tests.
 
 ### Experimental Features

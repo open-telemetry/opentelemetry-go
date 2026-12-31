@@ -57,6 +57,7 @@ For docs-only, test-only, or review-only tasks, still start with the required re
   - Always put the PR number at the end of the line (e.g., `(#1234)`), NOT the issue number.
   - If the PR number is not yet known, omit it until the PR is created, then update the changelog entry before merging.
   - Always use references to the go module that is updated (e.g., `go.opentelemetry.io/otel/sdk/metric`), instead of just the path (e.g., `sdk/metric`).
+- For changes that do not affect user-visible behavior (such as documentation-only, example, test-only, or routine dependency update PRs), leave `CHANGELOG.md` untouched and add `[chore]` to the PR title (or rely on a triager or maintainer applying the `Skip Changelog` or `dependencies` label).
 
 ## Repository habits
 

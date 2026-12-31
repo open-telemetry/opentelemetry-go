@@ -100,12 +100,15 @@ export pipeline to send that telemetry to an observability platform.
 
 All officially supported exporters for the OpenTelemetry project are contained in the [exporters directory](./exporters).
 
-| Exporter                              | Logs | Metrics | Traces |
-|---------------------------------------|:----:|:-------:|:------:|
-| [OTLP](./exporters/otlp/)             |  ✓   |    ✓    |   ✓    |
-| [Prometheus](./exporters/prometheus/) |      |    ✓    |        |
-| [stdout](./exporters/stdout/)         |  ✓   |    ✓    |   ✓    |
-| [Zipkin](./exporters/zipkin/)         |      |         |   ✓    |
+| Exporter                                   | Logs | Metrics | Traces |
+|--------------------------------------------|:----:|:-------:|:------:|
+| [OTLP](./exporters/otlp/)                  |  ✓   |    ✓    |   ✓    |
+| [Prometheus](./exporters/prometheus/)      |      |    ✓    |        |
+| [stdout](./exporters/stdout/)              |  ✓   |    ✓    |   ✓    |
+| [Zipkin](./exporters/zipkin/) (deprecated) |      |         |   ✓    |
+
+The [Zipkin exporter](./exporters/zipkin/) is deprecated.
+Migrate to [OTLP](./exporters/otlp/); see [Deprecating Zipkin Exporter](https://opentelemetry.io/blog/2025/deprecating-zipkin-exporters/) for details and timeline.
 
 ## Contributing
 
