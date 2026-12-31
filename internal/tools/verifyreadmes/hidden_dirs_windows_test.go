@@ -26,23 +26,3 @@ func TestVerifyReadmeIgnoresHiddenDotDirectories(t *testing.T) {
 		t.Fatalf("verifyReadme(%q) error = %v, want nil", goMod, err)
 	}
 }
-
-func dirEntry(t *testing.T, path string) os.DirEntry {
-	t.Helper()
-
-	dir := filepath.Dir(path)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("ReadDir(%q) error = %v", dir, err)
-	}
-
-	base := filepath.Base(path)
-	for _, entry := range entries {
-		if entry.Name() == base {
-			return entry
-		}
-	}
-
-	t.Fatalf("ReadDir(%q) missing %q", dir, base)
-	return nil
-}
