@@ -145,16 +145,18 @@ func (m *meter) int64ObservableInstrument(
 	}
 	return m.int64ObservableInsts.Lookup(key, func() (int64Observable, error) {
 		inst := newInt64Observable(m, id.Kind, id.Name, id.Description, id.Unit)
+		var err error
 		for _, insert := range m.int64Resolver.inserters {
 			// Connect the measure functions for instruments in this pipeline with the
 			// callbacks for this pipeline.
-			in, err := insert.Instrument(id, allowedKeys, optIn, insert.readerDefaultAggregation(id.Kind))
-			if err != nil {
-				return inst, err
+			in, e := insert.Instrument(id, allowedKeys, optIn, insert.readerDefaultAggregation(id.Kind))
+			if e != nil {
+				err = errors.Join(err, e)
 			}
-			// Drop aggregation
 			if len(in) == 0 {
-				inst.dropAggregation = true
+				if e == nil { // Drop aggregation.
+					inst.dropAggregation = true
+				}
 				continue
 			}
 			inst.appendMeasures(in)
@@ -168,6 +170,9 @@ func (m *meter) int64ObservableInstrument(
 				fn := cback
 				insert.addCallback(func(ctx context.Context) error { return fn(ctx, inst) })
 			}
+		}
+		if err != nil {
+			return inst, err
 		}
 		return inst, validateInstrumentName(id.Name)
 	})
@@ -329,16 +334,18 @@ func (m *meter) float64ObservableInstrument(
 	}
 	return m.float64ObservableInsts.Lookup(key, func() (float64Observable, error) {
 		inst := newFloat64Observable(m, id.Kind, id.Name, id.Description, id.Unit)
+		var err error
 		for _, insert := range m.float64Resolver.inserters {
 			// Connect the measure functions for instruments in this pipeline with the
 			// callbacks for this pipeline.
-			in, err := insert.Instrument(id, allowedKeys, optIn, insert.readerDefaultAggregation(id.Kind))
-			if err != nil {
-				return inst, err
+			in, e := insert.Instrument(id, allowedKeys, optIn, insert.readerDefaultAggregation(id.Kind))
+			if e != nil {
+				err = errors.Join(err, e)
 			}
-			// Drop aggregation
 			if len(in) == 0 {
-				inst.dropAggregation = true
+				if e == nil { // Drop aggregation.
+					inst.dropAggregation = true
+				}
 				continue
 			}
 			inst.appendMeasures(in)
@@ -352,6 +359,9 @@ func (m *meter) float64ObservableInstrument(
 				fn := cback
 				insert.addCallback(func(ctx context.Context) error { return fn(ctx, inst) })
 			}
+		}
+		if err != nil {
+			return inst, err
 		}
 		return inst, validateInstrumentName(id.Name)
 	})

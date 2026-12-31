@@ -2691,6 +2691,124 @@ func TestObservableDropAggregation(t *testing.T) {
 	}
 }
 
+func TestObservablePartialAggregationError(t *testing.T) {
+	const name = "gauge"
+	fromOption := attribute.NewSet(attribute.String("callback", "option"))
+	fromRegister := attribute.NewSet(attribute.String("callback", "register"))
+
+	instruments := []struct {
+		name string
+		// create returns a gauge with a callback that increments calls.
+		create  func(m metric.Meter, calls *int) (metric.Observable, error)
+		lookup  func(metric.Meter) (metric.Observable, error)
+		observe func(metric.Observer, metric.Observable)
+		want    metricdata.Aggregation
+	}{
+		{
+			name: "Int64",
+			create: func(m metric.Meter, calls *int) (metric.Observable, error) {
+				return m.Int64ObservableGauge(name, metric.WithInt64Callback(
+					func(_ context.Context, o metric.Int64Observer) error {
+						*calls++
+						o.Observe(1, metric.WithAttributeSet(fromOption))
+						return nil
+					},
+				))
+			},
+			lookup: func(m metric.Meter) (metric.Observable, error) {
+				return m.Int64ObservableGauge(name)
+			},
+			observe: func(o metric.Observer, inst metric.Observable) {
+				o.ObserveInt64(inst.(metric.Int64Observable), 2, metric.WithAttributeSet(fromRegister))
+			},
+			want: metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{
+				{Attributes: fromOption, Value: 1},
+				{Attributes: fromRegister, Value: 2},
+			}},
+		},
+		{
+			name: "Float64",
+			create: func(m metric.Meter, calls *int) (metric.Observable, error) {
+				return m.Float64ObservableGauge(name, metric.WithFloat64Callback(
+					func(_ context.Context, o metric.Float64Observer) error {
+						*calls++
+						o.Observe(1, metric.WithAttributeSet(fromOption))
+						return nil
+					},
+				))
+			},
+			lookup: func(m metric.Meter) (metric.Observable, error) {
+				return m.Float64ObservableGauge(name)
+			},
+			observe: func(o metric.Observer, inst metric.Observable) {
+				o.ObserveFloat64(inst.(metric.Float64Observable), 2, metric.WithAttributeSet(fromRegister))
+			},
+			want: metricdata.Gauge[float64]{DataPoints: []metricdata.DataPoint[float64]{
+				{Attributes: fromOption, Value: 1},
+				{Attributes: fromRegister, Value: 2},
+			}},
+		},
+	}
+
+	for _, tt := range instruments {
+		// setup creates the instrument, which must return an error, and
+		// registers another callback for it.
+		setup := func(t *testing.T, calls *int, opts ...Option) {
+			m := NewMeterProvider(opts...).Meter("TestObservablePartialAggregationError")
+			inst, err := tt.create(m, calls)
+			require.ErrorIs(t, err, errIncompatibleAggregation)
+
+			cached, err := tt.lookup(m)
+			require.ErrorIs(t, err, errIncompatibleAggregation)
+			require.Equal(t, inst, cached)
+
+			_, err = m.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+				tt.observe(o, cached)
+				return nil
+			}, cached)
+			require.NoError(t, err)
+		}
+		assertExported := func(t *testing.T, r Reader) {
+			var rm metricdata.ResourceMetrics
+			require.NoError(t, r.Collect(t.Context(), &rm))
+			require.Len(t, rm.ScopeMetrics, 1)
+			require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
+			got := rm.ScopeMetrics[0].Metrics[0]
+			assert.Equal(t, name, got.Name)
+			metricdatatest.AssertAggregationsEqual(t, tt.want, got.Data, metricdatatest.IgnoreTimestamp())
+		}
+
+		t.Run(tt.name+"/Views", func(t *testing.T) {
+			var calls int
+			r := NewManualReader()
+			setup(t, &calls, WithReader(r), WithView(
+				NewView(Instrument{Name: name}, Stream{Name: "incompatible", Aggregation: AggregationSum{}}),
+				NewView(Instrument{Name: name}, Stream{}),
+			))
+
+			assertExported(t, r)
+			assert.Equal(t, 1, calls)
+		})
+
+		t.Run(tt.name+"/Readers", func(t *testing.T) {
+			var calls int
+			incompatible := NewManualReader(WithAggregationSelector(func(InstrumentKind) Aggregation {
+				return AggregationSum{}
+			}))
+			r := NewManualReader()
+			setup(t, &calls, WithReader(incompatible), WithReader(r))
+
+			var rm metricdata.ResourceMetrics
+			require.NoError(t, incompatible.Collect(t.Context(), &rm))
+			assert.Empty(t, rm.ScopeMetrics)
+			assert.Zero(t, calls, "callback called for a reader without measures")
+
+			assertExported(t, r)
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
+
 func TestDuplicateInstrumentCreation(t *testing.T) {
 	for _, tt := range []struct {
 		desc             string
