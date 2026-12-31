@@ -1,8 +1,9 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package verifyreadmes is used to verify that all go modules in the repository
-// have a README.md file.
+// Package verifyreadmes verifies that all Go modules in the repository have a
+// README.md file and that pkg.go.dev fragment links in README.md files match
+// local package symbols, sections, and examples.
 package main
 
 import (
@@ -67,17 +68,28 @@ func main() {
 
 	fmt.Println("Verifying READMEs in", root)
 
-	var errs []error
+	var missingErrs []error
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err := verifyReadme(path, d, err); err != nil {
-			errs = append(errs, err)
+			missingErrs = append(missingErrs, err)
 		}
 		return nil // continue walking
 	})
 
-	if err := errors.Join(errs...); err != nil {
+	failed := false
+	if err := errors.Join(missingErrs...); err != nil {
 		fmt.Println("Some readme files couldn't be found.")
 		fmt.Println(err.Error())
+		failed = true
+	}
+
+	if err := verifyAnchors(root, repoModule); err != nil {
+		fmt.Println("Invalid pkg.go.dev anchors found in README files.")
+		fmt.Println(err.Error())
+		failed = true
+	}
+
+	if failed {
 		os.Exit(1)
 	}
 }
