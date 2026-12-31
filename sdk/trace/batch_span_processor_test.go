@@ -302,6 +302,21 @@ func TestNewBatchSpanProcessorNegativeOptionSizes(t *testing.T) {
 			options:   []BatchSpanProcessorOption{WithMaxQueueSize(7), WithMaxQueueSize(-1)},
 			wantQueue: 100, wantBatch: 100,
 		},
+		{
+			name:      "zero batch uses default",
+			options:   []BatchSpanProcessorOption{WithMaxExportBatchSize(0)},
+			wantQueue: DefaultMaxQueueSize, wantBatch: DefaultMaxExportBatchSize,
+		},
+		{
+			name: "zero batch uses environment", batch: "64",
+			options:   []BatchSpanProcessorOption{WithMaxExportBatchSize(0)},
+			wantQueue: DefaultMaxQueueSize, wantBatch: 64,
+		},
+		{
+			name:      "zero queue stays unbuffered",
+			options:   []BatchSpanProcessorOption{WithMaxQueueSize(0)},
+			wantQueue: 0, wantBatch: DefaultMaxExportBatchSize,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv(env.BatchSpanProcessorMaxQueueSizeKey, test.queue)
