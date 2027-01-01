@@ -158,6 +158,10 @@ func Float64Value(v float64) Value {
 // additional performance overhead. Prefer primitive values when
 // possible.
 func Float64SliceValue(v []float64) Value {
+	// Store raw IEEE 754 bit patterns (uint64) instead of float64 (unlike
+	// attribute.SliceValue) so Value equality remains reflexive (val == val)
+	// when slices contain NaN. Otherwise a Value, Set, or struct containing
+	// them used as a Go map key cannot be looked up or deleted.
 	var bits any
 	switch len(v) {
 	case 0:

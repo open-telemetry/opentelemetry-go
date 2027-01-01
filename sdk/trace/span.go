@@ -523,6 +523,10 @@ func (s *recordingSpan) RecordError(err error, opts ...trace.EventOption) {
 // reflect.ValueOf(err). Only when err is a typed nil pointer is a panic from
 // Error recovered, and then ok is false. Other panics are propagated.
 func errorMessage(err error, v reflect.Value) (msg string, ok bool) {
+	// Check for a typed nil pointer before installing defer recover().
+	// Deferring recover() unconditionally and re-panicking when recover() != nil
+	// would swallow panic(nil) under GODEBUG=panicnil=1 (where recover() returns
+	// nil) and add defer overhead to normal error calls.
 	if v.Kind() != reflect.Pointer || !v.IsNil() {
 		return err.Error(), true
 	}
