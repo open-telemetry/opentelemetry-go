@@ -211,6 +211,14 @@ should have `go test -bench` output in their description.
 should have [`benchstat`](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat)
 output in their description.
 
+See the Go [`testing` benchmarks
+documentation](https://pkg.go.dev/testing#hdr-Benchmarks) for general benchmark
+guidelines. When collecting benchmark results for `benchstat` on hot-path
+changes, run `go test -bench` with `-benchmem` across multiple samples (for
+example, `-count=10`) and cover the relevant scenarios, such as `-cpu=1`
+alongside multi-core or `b.RunParallel` contention, no-op and recording
+providers, and common vs. worst-case inputs.
+
 ## Dependencies
 
 This project uses [Go Modules] for dependency management. All modules will use
@@ -657,6 +665,18 @@ absence of race conditions. The top-level tests with this term will be run
 many times in the `test-concurrent-safe` CI job to increase the chance of
 catching concurrency issues. This does not apply to subtests when this term
 is not in their root name.
+
+Keep concurrency and asynchronous tests deterministic by synchronizing with
+channels or using `assert.EventuallyWithT` / `require.EventuallyWithT` (so
+timeouts report the underlying assertion failure) rather than fixed
+`time.Sleep` calls, and keep stress iteration counts bounded so tests complete
+well within CI `-race` timeouts.
+
+Prefer order-independent metric assertions using
+[`metricdatatest`](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest)
+or `slices.IndexFunc` rather than indexing collected `ScopeMetrics`,
+`Metrics`, or `DataPoints` slices directly. Use `attribute.NewSet` with
+`Set.Equals` for order-independent attribute set comparisons.
 
 ### Internal packages
 

@@ -116,6 +116,10 @@ func IgnoreValue() Option {
 
 // AssertEqual asserts that the two concrete data-types from the metricdata
 // package are equal.
+//
+// ScopeMetrics, Metrics, DataPoints, Exemplars, and QuantileValues slices are
+// compared without regard to order. Other slices (such as Bounds,
+// BucketCounts, Counts, and FilteredAttributes) are compared in order.
 func AssertEqual[T Datatypes](t TestingT, expected, actual T, opts ...Option) bool {
 	t.Helper()
 
@@ -190,6 +194,10 @@ func AssertEqual[T Datatypes](t TestingT, expected, actual T, opts ...Option) bo
 }
 
 // AssertAggregationsEqual asserts that two Aggregations are equal.
+//
+// DataPoints, Exemplars, and QuantileValues slices are compared without regard
+// to order. Other slices (such as Bounds, BucketCounts, Counts, and
+// FilteredAttributes) are compared in order.
 func AssertAggregationsEqual(t TestingT, expected, actual metricdata.Aggregation, opts ...Option) bool {
 	t.Helper()
 
@@ -212,6 +220,11 @@ func AssertAggregationsEqual(t TestingT, expected, actual metricdata.Aggregation
 // histograms, exponential histograms, summaries, and their data points.
 // Types that carry no attributes, such as [metricdata.Extrema],
 // [metricdata.ExponentialBucket], and [metricdata.QuantileValue], always pass.
+// Containers with no data points (a [metricdata.ResourceMetrics] with no
+// ScopeMetrics, a [metricdata.ScopeMetrics] with no Metrics, or a
+// [metricdata.Metrics] or aggregation with no DataPoints) also pass, while a
+// [metricdata.Metrics] with a nil Data fails. Check that at least one data
+// point was collected when non-empty output is expected.
 func AssertHasAttributes[T Datatypes](t TestingT, actual T, attrs ...attribute.KeyValue) bool {
 	t.Helper()
 
