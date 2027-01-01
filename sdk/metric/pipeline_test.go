@@ -245,6 +245,52 @@ func TestIndependentViewsWithSameName(t *testing.T) {
 	}, data.ScopeMetrics[0].Metrics[1], metricdatatest.IgnoreTimestamp())
 }
 
+func TestIndependentViewRenameCollisionMergesWithDefaultInstrument(t *testing.T) {
+	reader := NewManualReader()
+	views := []View{
+		NewView(Instrument{Name: "a"}, Stream{Name: "Y"}),
+	}
+	pipe := newPipeline(nil, reader, views, exemplar.AlwaysOffFilter, 0, viewMatchingModeIndependent)
+	reader.register(pipe)
+
+	var viewCache cache[string, instID]
+	ins := newInserter[int64](pipe, &viewCache)
+	aMeasures, err := ins.Instrument(
+		Instrument{Name: "a", Kind: InstrumentKindCounter},
+		nil,
+		false,
+		DefaultAggregationSelector(InstrumentKindCounter),
+	)
+	require.NoError(t, err)
+	yMeasures, err := ins.Instrument(
+		Instrument{Name: "Y", Kind: InstrumentKindCounter},
+		nil,
+		false,
+		DefaultAggregationSelector(InstrumentKindCounter),
+	)
+	require.NoError(t, err)
+
+	for _, m := range aMeasures {
+		m(t.Context(), 1, attribute.NewSet())
+	}
+	for _, m := range yMeasures {
+		m(t.Context(), 10, attribute.NewSet())
+	}
+
+	var data metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &data))
+	require.Len(t, data.ScopeMetrics, 1)
+	require.Len(t, data.ScopeMetrics[0].Metrics, 1)
+	metricdatatest.AssertEqual(t, metricdata.Metrics{
+		Name: "Y",
+		Data: metricdata.Sum[int64]{
+			Temporality: metricdata.CumulativeTemporality,
+			IsMonotonic: true,
+			DataPoints:  []metricdata.DataPoint[int64]{{Attributes: attribute.NewSet(), Value: 11}},
+		},
+	}, data.ScopeMetrics[0].Metrics[0], metricdatatest.IgnoreTimestamp())
+}
+
 func TestLogConflictName(t *testing.T) {
 	testcases := []struct {
 		existing, name string

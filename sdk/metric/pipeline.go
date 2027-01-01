@@ -324,6 +324,17 @@ func (i *inserter[N]) independentInstrument(cfg streamConfig[N]) error {
 			continue
 		}
 		matched = true
+		streamID := i.instID(cfg.inst.Kind, stream).normalize()
+		viewKey := noViewIndex
+		warned, seen := seenStreams[streamID]
+		_, isDrop := stream.Aggregation.(AggregationDrop)
+		if seen && !isDrop {
+			// Only separate cache entries when multiple Views matching the
+			// same instrument resolve to the same stream identity. Keeping the
+			// first match at noViewIndex preserves merging when a renamed
+			// stream collides with another instrument's stream.
+			viewKey = viewIndex
+		}
 		agg := i.cachedAggregator(
 			cfg.inst.Scope,
 			cfg.inst.Kind,
@@ -332,7 +343,7 @@ func (i *inserter[N]) independentInstrument(cfg streamConfig[N]) error {
 			cfg.optIn,
 			cfg.readerAggregation,
 			cfg.newAggregation,
-			viewIndex,
+			viewKey,
 		)
 		if agg.Err != nil {
 			err = errors.Join(err, agg.Err)
@@ -340,15 +351,14 @@ func (i *inserter[N]) independentInstrument(cfg streamConfig[N]) error {
 		if agg.Measure == nil { // Drop aggregation.
 			continue
 		}
-		streamID := i.instID(cfg.inst.Kind, stream)
-		if warned, ok := seenStreams[streamID]; ok && !warned {
+		if seen && !warned {
 			global.Warn(
 				"multiple Views produce metric streams with conflicting identities",
 				"instrument", cfg.inst.Name,
 				"stream", stream.Name,
 			)
 			seenStreams[streamID] = true
-		} else if !ok {
+		} else if !seen {
 			seenStreams[streamID] = false
 		}
 		cfg.yield(agg)

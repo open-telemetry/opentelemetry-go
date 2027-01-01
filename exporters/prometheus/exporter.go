@@ -602,6 +602,7 @@ func addExponentialHistogramMetric[N int64 | float64](
 		}
 		m = addExemplars(m, dp.Exemplars, labelNamer)
 		if !series.accept(name, keys, values) {
+			err = errors.Join(err, errDuplicateSeries)
 			continue
 		}
 		ch <- m
@@ -664,6 +665,7 @@ func addHistogramMetric[N int64 | float64](
 		}
 		pm = addExemplars(pm, dp.Exemplars, labelNamer)
 		if !series.accept(name, keys, values) {
+			err = errors.Join(err, errDuplicateSeries)
 			continue
 		}
 		ch <- pm
@@ -731,6 +733,7 @@ func addSumMetric[N int64 | float64](
 			pm = addExemplars(pm, dp.Exemplars, labelNamer)
 		}
 		if !series.accept(name, keys, values) {
+			err = errors.Join(err, errDuplicateSeries)
 			continue
 		}
 		ch <- pm
@@ -773,6 +776,7 @@ func addGaugeMetric[N int64 | float64](
 			continue
 		}
 		if !series.accept(name, keys, values) {
+			err = errors.Join(err, errDuplicateSeries)
 			continue
 		}
 		ch <- m
