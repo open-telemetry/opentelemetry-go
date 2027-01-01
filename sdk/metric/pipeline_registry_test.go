@@ -518,11 +518,11 @@ func TestPipelineRegistryCreateAggregators(t *testing.T) {
 			wantCount: 4,
 		},
 		{
-			name:      "An instrument is duplicated in two views share the same aggregator",
+			name:      "each matching view has its own aggregator",
 			inst:      Instrument{Name: "foo"},
 			readers:   []Reader{testRdr},
 			views:     []View{defaultView, defaultView},
-			wantCount: 1,
+			wantCount: 2,
 		},
 	}
 
