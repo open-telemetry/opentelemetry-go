@@ -147,7 +147,14 @@ breaking downstream builds that upgrade the parent module. When retiring a
 deprecated package from a stable module while keeping its import path
 compiling, follow Go's
 [module-move guidance](https://github.com/golang/go/issues/27858#issuecomment-425089484)
-across two releases:
+across two releases.
+
+This process requires the deprecated package's import path to be a valid `v1`
+Go module path. Go rejects module paths ending in `/v0`, `/v1`, or a dotted
+version (such as `semconv/v1.x.y`), and requires module paths ending in `/v2+`
+to use a matching major version. Those packages can only use this process when
+an entire valid ancestor directory is retired together as one compatibility
+module.
 
 1. **Split into a deprecated compatibility module (release N):**
    * Move the deprecated package into its own submodule, attach a
