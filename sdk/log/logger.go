@@ -229,6 +229,10 @@ func (l *logger) newRecord(ctx context.Context, r log.Record) Record {
 // err is a typed nil pointer is a panic from f recovered, and then it returns
 // an empty string. Other panics are propagated.
 func callOnError(err error, f func() string) (s string) {
+	// Check for a typed nil pointer before installing defer recover().
+	// Deferring recover() unconditionally and re-panicking when recover() != nil
+	// would swallow panic(nil) under GODEBUG=panicnil=1 (where recover() returns
+	// nil) and add defer overhead to normal error calls.
 	if v := reflect.ValueOf(err); v.Kind() != reflect.Pointer || !v.IsNil() {
 		return f()
 	}
