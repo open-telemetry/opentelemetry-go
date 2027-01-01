@@ -139,6 +139,55 @@ is designed so the following goals can be achieved.
 
 [security-related changes]: https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/versioning-and-stability.md#security-related-changes
 
+## Removing Deprecated Packages from Stable Modules
+
+Because stable (`v1+`) modules maintain Go 1 backwards compatibility, a
+deprecated package inside a stable module cannot simply be deleted without
+breaking downstream builds that upgrade the parent module. When retiring a
+deprecated package from a stable module while keeping its import path
+compiling, follow Go's
+[module-move guidance](https://github.com/golang/go/issues/27858#issuecomment-425089484)
+across two releases:
+
+1. **Split into a deprecated compatibility module (release N):**
+   * Move the deprecated package into its own submodule, attach a
+     `// Deprecated:` comment to the `module` directive in its `go.mod`, and
+     include a `Deprecated:` paragraph in its package documentation.
+   * Include the shim in `versions.yaml` for a one-time `v1` release tagged on
+     the same commit as the parent's release N (even for `v2+` parents, because
+     the shim module path preserves the deprecated import path and cannot end
+     in `/vN`): use the existing `stable-v1` module set when present (since
+     `multimod verify` allows only one `v1` module set), or a one-time `v1`
+     module set (such as `v1.0.0`) if no `stable-v1` module set exists.
+   * Add bidirectional `go.mod` requirements: the shim module requires the
+     parent module at release N (preventing ambiguous imports when another
+     dependency still requires an older parent version that contained the
+     package), and the parent module requires the shim's one-time release (so
+     upgrading the parent automatically selects the shim).
+   * Add local `replace` directives across repository `go.mod` files (for
+     example, via `make crosslink`) for local development. Add an external test
+     in the parent module (for example, in `package <pkg>_test` or a dedicated
+     `internal/` test package) that imports the shim to verify compatibility
+     behavior without creating a package import cycle and to keep `go mod tidy`
+     from pruning the parent-to-shim requirement. If the shim package does not
+     already import a package from the parent module, also add a test import of
+     a parent package in the shim module so `go mod tidy` retains the
+     shim-to-parent requirement.
+2. **Remove the shim source from the repository (release N+1, after release N is
+   published):**
+   * Keep the published shim Git tag available. Remove the shim module
+     directory, remove it from `versions.yaml`, and remove its local `replace`
+     directives across all repository `go.mod` files so `go mod tidy` records
+     the published shim's checksums in the parent's `go.sum`.
+   * Retain the parent module's `go.mod` requirement on the published shim so
+     downstream builds continue resolving the deprecated import path, and keep
+     the external compatibility test so `go mod tidy` retains that requirement
+     and tests continue verifying compatibility.
+
+Downstream projects that continue importing the deprecated package (directly or
+through a dependency) after upgrading the parent module should run
+`go mod tidy` once to record the shim module and its checksums.
+
 ## Example Versioning Lifecycle
 
 To better understand the implementation of the above policy the following
