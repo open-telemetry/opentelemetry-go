@@ -268,7 +268,7 @@ func TestExtractValidMultipleBaggageHeaders(t *testing.T) {
 				generateFixedWidthBaggageHeader(maxMembers/2, "b"),
 				generateFixedWidthBaggageHeader(1, "c"),
 			},
-			want:      nil, // Non-deterministic truncation by baggage.New()
+			want:      nil, // The parser guard keeps the first 64 members; count and encoded size are unchanged.
 			wantCount: maxMembers,
 			wantBytes: maxMembers*7 + maxMembers - 1, // 64 uniform "xNN=vNN" members + 63 commas
 		},
@@ -369,6 +369,24 @@ func TestExtractValidMultipleBaggageHeaders(t *testing.T) {
 				assert.Len(t, got.String(), tt.wantBytes, "expected baggage size")
 			}
 		})
+	}
+}
+
+func TestExtractMultiBaggageMemberLimitAtCapacity(t *testing.T) {
+	const maxMembers = 64
+
+	prop := propagation.TextMapPropagator(propagation.Baggage{})
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://example.com", http.NoBody)
+	req.Header["Baggage"] = []string{
+		generateBaggageHeader(maxMembers, "a"),
+		generateBaggageHeader(1, "b"),
+	}
+	want := generateMembers(maxMembers, "a").Baggage(t)
+
+	for range 32 {
+		ctx := prop.Extract(t.Context(), propagation.HeaderCarrier(req.Header))
+		got := baggage.FromContext(ctx)
+		assertBaggageEqual(t, want, got)
 	}
 }
 
