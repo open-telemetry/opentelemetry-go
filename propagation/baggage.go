@@ -108,8 +108,8 @@ func extractMultiBaggage(parent context.Context, carrier ValuesGetter) context.C
 			return parent
 		}
 
-		// If members exceed the limit, stop parsing baggage.
-		if len(members) <= maxMembers {
+		// Stop parsing additional headers once the member limit is reached.
+		if len(members) < maxMembers {
 			currBag, err := baggage.Parse(bStr)
 			if err != nil {
 				parseErrors++
