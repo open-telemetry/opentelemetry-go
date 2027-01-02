@@ -4,6 +4,7 @@
 package otlptracehttp_test
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -59,4 +60,35 @@ func TestClientRefusesRedirectDowngradingTransport(t *testing.T) {
 
 	err := client.UploadTraces(t.Context(), []*tracepb.ResourceSpans{{}})
 	assert.ErrorContains(t, err, "refusing redirect to http://")
+}
+
+func TestClientFollowsRedirectDifferingOnlyInHostCase(t *testing.T) {
+	var reached atomic.Int32
+	mux := http.NewServeMux()
+	srv := httptest.NewUnstartedServer(mux)
+	require.NoError(t, srv.Listener.Close())
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "localhost:0")
+	require.NoError(t, err)
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	mux.HandleFunc("/v1/traces", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://localhost:"+port+"/redirected", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/redirected", func(w http.ResponseWriter, _ *http.Request) {
+		reached.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	client := otlptracehttp.NewClient(
+		otlptracehttp.WithEndpointURL("http://LOCALHOST:" + port + "/v1/traces"),
+	)
+	require.NoError(t, client.Start(t.Context()))
+	t.Cleanup(func() { _ = client.Stop(t.Context()) })
+
+	require.NoError(t, client.UploadTraces(t.Context(), []*tracepb.ResourceSpans{{}}))
+	assert.Equal(t, int32(1), reached.Load(), "the redirect must be followed")
 }

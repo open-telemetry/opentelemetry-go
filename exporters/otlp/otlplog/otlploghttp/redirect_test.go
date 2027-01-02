@@ -4,6 +4,7 @@
 package otlploghttp
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -57,4 +58,33 @@ func TestClientRefusesRedirectDowngradingTransport(t *testing.T) {
 
 	err = client.UploadLogs(t.Context(), []*lpb.ResourceLogs{{}})
 	assert.ErrorContains(t, err, "refusing redirect to http://")
+}
+
+func TestClientFollowsRedirectDifferingOnlyInHostCase(t *testing.T) {
+	var reached atomic.Int32
+	mux := http.NewServeMux()
+	srv := httptest.NewUnstartedServer(mux)
+	require.NoError(t, srv.Listener.Close())
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "localhost:0")
+	require.NoError(t, err)
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	mux.HandleFunc("/v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://localhost:"+port+"/redirected", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/redirected", func(w http.ResponseWriter, _ *http.Request) {
+		reached.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	opts := []Option{WithEndpointURL("http://LOCALHOST:" + port + "/v1/logs")}
+	client, err := newHTTPClient(t.Context(), newConfig(opts))
+	require.NoError(t, err)
+
+	require.NoError(t, client.UploadLogs(t.Context(), []*lpb.ResourceLogs{{}}))
+	assert.Equal(t, int32(1), reached.Load(), "the redirect must be followed")
 }

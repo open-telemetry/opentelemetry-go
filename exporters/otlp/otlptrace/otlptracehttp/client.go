@@ -380,13 +380,25 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 		return errors.New("stopped after 10 redirects")
 	}
 	orig := via[0].URL
-	if req.URL.Host != orig.Host || (orig.Scheme == "https" && req.URL.Scheme != "https") {
+	if !sameHost(req.URL, orig) || (orig.Scheme == "https" && req.URL.Scheme != "https") {
 		return fmt.Errorf(
 			"refusing redirect to %s: outside the configured endpoint %s",
 			req.URL.Redacted(), orig.Redacted(),
 		)
 	}
 	return nil
+}
+
+// sameHost reports whether a and b address the same host and port. Host names
+// are compared case-insensitively, as DNS is; an IPv6 zone identifier names a
+// local interface and is compared exactly.
+func sameHost(a, b *url.URL) bool {
+	if a.Port() != b.Port() {
+		return false
+	}
+	aHost, aZone, _ := strings.Cut(a.Hostname(), "%")
+	bHost, bZone, _ := strings.Cut(b.Hostname(), "%")
+	return aZone == bZone && strings.EqualFold(aHost, bHost)
 }
 
 // bodyReader returns a closure returning a new reader for buf.
